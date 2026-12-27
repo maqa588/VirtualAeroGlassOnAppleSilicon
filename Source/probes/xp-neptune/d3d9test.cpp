@@ -1333,7 +1333,24 @@ int main(int argc, char **argv) {
         if (vs16) vs16->Release();
     }
     passed += (ok16 ? 1 : 0);
-    printf("SUMMARY: %d/16 PASS\n", passed);
+
+    /* Test 17: 3DMark06 probes D32 as a depth texture before trying to create it. */
+    const HRESULT depthTextureCaps = d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE, D3DFMT_D32);
+    IDirect3DTexture9 *depthTexture = NULL;
+    const HRESULT depthTextureCreate = dev->CreateTexture(2048, 2048, 1, D3DUSAGE_DEPTHSTENCIL,
+        D3DFMT_D32, D3DPOOL_DEFAULT, &depthTexture, NULL);
+    const HRESULT depthSurfaceCaps = d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE, D3DFMT_D24S8);
+    const bool ok17 = depthTextureCaps == D3DERR_NOTAVAILABLE &&
+                      depthTextureCreate == D3DERR_NOTAVAILABLE && !depthTexture &&
+                      depthSurfaceCaps == D3D_OK;
+    if (depthTexture) depthTexture->Release();
+    printf("Test17(DepthTextureCaps): D32 query=0x%08lx create=0x%08lx D24S8 surface=0x%08lx %s\n",
+           (DWORD)depthTextureCaps, (DWORD)depthTextureCreate, (DWORD)depthSurfaceCaps,
+           ok17 ? "PASS" : "FAIL");
+    passed += (ok17 ? 1 : 0);
+    printf("SUMMARY: %d/17 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1357,5 +1374,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 16) ? 0 : 5;
+    return (passed == 17) ? 0 : 5;
 }

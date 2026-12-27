@@ -1363,7 +1363,14 @@ public:
         g_lastApi = "CreateTexture";
         g_lastTexW = w; g_lastTexH = h; g_lastTexLvls = levels;
         g_lastTexFmt = (DWORD)fmt; g_lastTexUsage = usage;
-        if (!ppTex || !w || !h) return D3DERR_INVALIDCALL;
+        if (!ppTex) return D3DERR_INVALIDCALL;
+        *ppTex = NULL;
+        if (!w || !h) return D3DERR_INVALIDCALL;
+        if (usage & D3DUSAGE_DEPTHSTENCIL) {
+            trace_limited(&traceNotImplCount, 12, "CreateTexture NOTAVAIL depth/stencil %ux%u fmt=%u\n",
+                          w, h, (unsigned)fmt);
+            return D3DERR_NOTAVAILABLE;
+        }
         XpTexture *t = new XpTexture(this, w, h, levels, usage, fmt, pool);
         if (!t->texId || !t->srvId) {
             trace_limited(&traceNotImplCount, 12, "CreateTexture FAIL %ux%u lvls=%u usage=0x%lx fmt=%u\n",
@@ -1380,6 +1387,7 @@ public:
         if (!ppVolTex) return D3DERR_INVALIDCALL;
         *ppVolTex = NULL;
         if (!w || !h || !d) return D3DERR_INVALIDCALL;
+        if (usage & D3DUSAGE_DEPTHSTENCIL) return D3DERR_NOTAVAILABLE;
         XpTexFmtInfo fi;
         if (!map_tex_format(fmt, &fi)) {
             trace_limited(&traceNotImplCount, 12, "CreateVolumeTexture UNSUP %ux%ux%u lvls=%u fmt=%u\n",
@@ -4019,10 +4027,11 @@ public:
             ((usage & ~(DWORD)(D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP)) ||
              !supports_cube_format(fmt))) {
             result = D3DERR_NOTAVAILABLE;
-        } else if ((resource == D3DRTYPE_TEXTURE || resource == D3DRTYPE_VOLUMETEXTURE) &&
-                   !(usage & D3DUSAGE_DEPTHSTENCIL)) {
+        } else if (resource == D3DRTYPE_TEXTURE || resource == D3DRTYPE_VOLUMETEXTURE) {
+            // Depth-stencil surfaces have a DSV path, but textures cannot be sampled as depth.
             XpTexFmtInfo tmp;
-            if (!map_tex_format(fmt, &tmp)) result = D3DERR_NOTAVAILABLE;
+            if ((usage & D3DUSAGE_DEPTHSTENCIL) || !map_tex_format(fmt, &tmp))
+                result = D3DERR_NOTAVAILABLE;
         }
         trace_adapter("CheckDeviceFormat adapter=%u usage=0x%lx resource=%u format=%u -> 0x%08lx\n",
                       (unsigned)adapter, usage, (unsigned)resource, (unsigned)fmt, (DWORD)result);

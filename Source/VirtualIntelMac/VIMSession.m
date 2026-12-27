@@ -2250,6 +2250,27 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(!windowsGuest&&[config[@"SSHEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:22",[config[@"SSHPort"] integerValue]];
     if(!windowsGuest&&[config[@"FileSharingEnabled"] boolValue])[network appendFormat:@",hostfwd=tcp:127.0.0.1:%ld-:445",[config[@"FileSharingPort"] integerValue]];
     if(![VIMNetworkMode(config) isEqual:@"shared"])network=[NSMutableString stringWithString:@"socket,id=net0,fd=0"];
+    // Windows XP (pre-WDDM) WebClient/MRxDAV rejects non-port-80 WebDAV URLs
+    // without even opening a TCP connection. Expose VIMSharedFolderServer on
+    // guest-side 10.0.2.4:80 via QEMU slirp guestfwd (no host root required).
+    BOOL windowsPreWDDMWebDAV=windowsGuest&&
+        !VIMWindowsCapabilitiesForConfiguration(self.machine.guest,config).hasWDDM&&
+        [VIMNetworkMode(config) isEqual:@"shared"]&&
+        (VIMSharedFoldersEnabled()||VIMDragAndDropEnabled());
+    if(windowsPreWDDMWebDAV) {
+        NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
+        self.sharedFolderServer=[[VIMSharedFolderServer alloc] initWithFolders:folders];
+        __weak VIMSession *sfWeak=self;
+        self.sharedFolderServer.onDropBytesServed=^(NSString *token,uint64_t bytesServed,uint64_t totalBytes,NSString *currentRelativePath){
+            [sfWeak updateFileTransferProgressForDropID:token bytesTransferred:bytesServed totalBytes:totalBytes currentName:currentRelativePath];
+        };
+        NSError *sfError=nil;
+        if([self.sharedFolderServer start:&sfError]&&self.sharedFolderServer.port>0) {
+            [network appendFormat:@",guestfwd=tcp:10.0.2.4:80-cmd:/usr/bin/nc 127.0.0.1 %u",self.sharedFolderServer.port];
+        } else {
+            [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] SharedFolderServer failed: %@\n",sfError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+    }
     NSString *cpu=VIMEmulatedCPUModel(self.machine.guest,appleSilicon);
     // Use one virtual timestamp rate on ARM. At the default 1 GHz, early
     // XNU releases can wrap their nanotime multiplier or have no matching
@@ -3341,7 +3362,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         NSError *sharingError=nil;
         if(![self.smbService start:&sharingError])[self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Intel Mac] %@\n",sharingError.localizedDescription] dataUsingEncoding:NSUTF8StringEncoding]];
     }
-    if(windowsGuest&&(VIMSharedFoldersEnabled()||VIMDragAndDropEnabled())) {
+    if(windowsGuest&&!self.sharedFolderServer&&(VIMSharedFoldersEnabled()||VIMDragAndDropEnabled())) {
         NSArray *folders=[config[@"SharedFolders"] isKindOfClass:NSArray.class]?config[@"SharedFolders"]:@[];
         // Keep HTTP server alive for /_vag_drop/; only expose WebDAV folders immediately when VirtIO-FS is not attached.
         self.sharedFolderServer=[[VIMSharedFolderServer alloc] initWithFolders:self.virtioFsDeviceAttached?@[] : folders];
@@ -7841,7 +7862,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         s.sharedFolderServer.folders=wdFolders;
         BOOL enabled=wdFolders.count>0&&s.sharedFolderServer.port>0&&s.networkLinkConnected&&[VIMNetworkMode(s.machine.configuration) isEqual:@"shared"];
-        NSString *url=enabled?[NSString stringWithFormat:@"http://10.0.2.2:%u/",s.sharedFolderServer.port]:nil;
+        BOOL preWDDM=!VIMWindowsCapabilitiesForConfiguration(s.machine.guest,wdCfg).hasWDDM;
+        NSString *url=enabled?(preWDDM?@"http://10.0.2.4/DavWWWRoot":[NSString stringWithFormat:@"http://10.0.2.2:%u/",s.sharedFolderServer.port]):nil;
         if(!s.windowsAgent.isConnected) {
             s.windowsSharesSyncInFlight=NO;
             s.windowsSharesSyncPending=YES;

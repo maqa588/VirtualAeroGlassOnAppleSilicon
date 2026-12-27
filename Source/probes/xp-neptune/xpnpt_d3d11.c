@@ -284,13 +284,10 @@ static BOOL ring_notify(NPT11_CLIENT *c)
     return submit_3d(c, &cmd, sizeof(cmd));
 }
 
-static BOOL ring_reserve(NPT11_CLIENT *c, ULONG needed)
+static BOOL ring_wait_for_space(NPT11_CLIENT *c, ULONG needed)
 {
     ULONG start;
     ULONG spins = 0;
-    if (needed > RING_BUF_SIZE) return FALSE;
-    if (c->cur_tail + needed - *c->head <= RING_BUF_SIZE) return TRUE;
-    if (*c->status & NPT_RING_STATUS_FATAL_BIT) return FALSE;
     /* Publish pending complete commands and wake the host before waiting. */
     full_barrier();
     *c->tail = c->cur_tail;
@@ -311,6 +308,24 @@ static BOOL ring_reserve(NPT11_CLIENT *c, ULONG needed)
         }
         ++spins;
     }
+}
+
+static BOOL ring_reserve(NPT11_CLIENT *c, ULONG needed)
+{
+    LARGE_INTEGER start, end;
+    BOOL timed, ok;
+    if (needed > RING_BUF_SIZE) return FALSE;
+    if (c->cur_tail + needed - *c->head <= RING_BUF_SIZE) return TRUE;
+    if (*c->status & NPT_RING_STATUS_FATAL_BIT) return FALSE;
+    timed = c->profile_ring_wait && QueryPerformanceCounter(&start);
+    ok = ring_wait_for_space(c, needed);
+    if (timed && QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart) {
+        LONGLONG elapsed = end.QuadPart - start.QuadPart;
+        ++c->ring_wait_count;
+        c->ring_wait_ticks += elapsed;
+        if (elapsed > c->ring_wait_max_ticks) c->ring_wait_max_ticks = elapsed;
+    }
+    return ok;
 }
 
 static BOOL ring_write(NPT11_CLIENT *c, const void *data, ULONG len)

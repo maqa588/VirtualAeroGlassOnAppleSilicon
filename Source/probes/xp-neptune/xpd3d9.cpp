@@ -18,7 +18,7 @@
 #include <stdarg.h>
 
 // Optional startup diagnostics. The launcher sets an absolute log path.
-static void trace_adapter(const char *format, ...)
+static const char *adapter_trace_path()
 {
     static int s_checked = 0;
     static char s_path[MAX_PATH];
@@ -27,8 +27,14 @@ static void trace_adapter(const char *format, ...)
         if (!length || length >= MAX_PATH) s_path[0] = '\0';
         s_checked = 1;
     }
-    if (!s_path[0]) return;
-    FILE *file = fopen(s_path, "a");
+    return s_path;
+}
+
+static void trace_adapter(const char *format, ...)
+{
+    const char *path = adapter_trace_path();
+    if (!path[0]) return;
+    FILE *file = fopen(path, "a");
     if (!file) return;
     va_list args;
     va_start(args, format);
@@ -37,6 +43,82 @@ static void trace_adapter(const char *format, ...)
     fflush(file);
     fclose(file);
 }
+
+struct FormatQueryTrace {
+    DWORD adapterFormat, usage, resource, format, result, adapter, type;
+};
+
+static const char kFormatTraceLine[] =
+    "CheckDeviceFormat adapter=%lu usage=0x%lx resource=%lu format=%lu -> 0x%08lx ordinal=%lu type=%lu";
+
+class FormatTraceCache {
+    struct Entry { FormatQueryTrace key; Entry *next; };
+    Entry *buckets[256];
+    CRITICAL_SECTION lock;
+    bool seeded;
+
+    bool Insert(const FormatQueryTrace &key) {
+        const UINT bucket = (key.format ^ key.resource * 31u ^ key.usage ^ (key.usage >> 16) ^ key.type) & 255u;
+        for (Entry *entry = buckets[bucket]; entry; entry = entry->next) {
+            if (memcmp(&entry->key, &key, sizeof(key)) == 0) return false;
+        }
+        Entry *entry = (Entry *)malloc(sizeof(Entry));
+        if (entry) {
+            entry->key = key;
+            entry->next = buckets[bucket];
+            buckets[bucket] = entry;
+        }
+        return true;
+    }
+public:
+    FormatTraceCache() : seeded(false) {
+        memset(buckets, 0, sizeof(buckets));
+        InitializeCriticalSection(&lock);
+    }
+    ~FormatTraceCache() {
+        for (UINT i = 0; i < 256; ++i) {
+            Entry *entry = buckets[i];
+            while (entry) {
+                Entry *next = entry->next;
+                free(entry);
+                entry = next;
+            }
+        }
+        DeleteCriticalSection(&lock);
+    }
+    void Record(const FormatQueryTrace &key) {
+        const char *path = adapter_trace_path();
+        if (!path[0]) return;
+        EnterCriticalSection(&lock);
+        if (!seeded) {
+            // A benchmark may unload and reload d3d9.dll during capability detection.
+            FILE *prior = fopen(path, "r");
+            if (prior) {
+                char line[512];
+                while (fgets(line, sizeof(line), prior)) {
+                    FormatQueryTrace old;
+                    if (sscanf(line, "CheckDeviceFormat adapter=%lu usage=0x%lx resource=%lu format=%lu -> 0x%lx ordinal=%lu type=%lu",
+                               &old.adapterFormat, &old.usage, &old.resource, &old.format, &old.result,
+                               &old.adapter, &old.type) == 7) Insert(old);
+                }
+                fclose(prior);
+            }
+            seeded = true;
+        }
+        if (Insert(key)) {
+            FILE *out = fopen(path, "a");
+            if (out) {
+                fprintf(out, kFormatTraceLine, key.adapterFormat, key.usage, key.resource, key.format,
+                        key.result, key.adapter, key.type);
+                fputc('\n', out);
+                fclose(out);
+            }
+        }
+        LeaveCriticalSection(&lock);
+    }
+};
+
+static FormatTraceCache g_formatTrace;
 
 static void trace_limited(UINT *counter, UINT limit, const char *format, ...)
 {
@@ -1250,6 +1332,37 @@ struct FfPsCacheEntry { TR9_FF_PS_KEY key; ULONGLONG id; };
 struct IlCacheEntry   { UINT64 vdeclHash; UINT64 sigHash; ULONGLONG id; };
 struct StateCacheEntry{ UINT64 hash; ULONGLONG id; };
 
+enum { DRAW_TAIL_COUNT = 16, DRAW_TAIL_VERTICES = 6, DRAW_TAIL_BYTES = 48 };
+
+static const D3DRENDERSTATETYPE kDrawTailStates[] = {
+    D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_ALPHABLENDENABLE,
+    D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP, D3DRS_ALPHATESTENABLE,
+    D3DRS_ALPHAFUNC, D3DRS_ALPHAREF, D3DRS_COLORWRITEENABLE, D3DRS_STENCILENABLE,
+    D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE,
+    D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA
+};
+
+struct DrawTailTexture {
+    ULONGLONG id, srv;
+    UINT format, width, height, levels;
+    DWORD usage, minFilter, magFilter, srgb;
+};
+
+struct DrawTailEntry {
+    const char *api;
+    UINT number, topology, prims, stride, count, elementCount;
+    bool posT;
+    ULONGLONG rtv, dsv, vs, ps;
+    D3DVIEWPORT9 viewport;
+    RECT scissor;
+    DWORD states[sizeof(kDrawTailStates) / sizeof(kDrawTailStates[0])];
+    DWORD colorOp, alphaOp, colorArg1, alphaArg1;
+    D3DVERTEXELEMENT9 elements[12];
+    DrawTailTexture textures[XP_SAMPLERS];
+    UINT vertex[DRAW_TAIL_VERTICES], bytes[DRAW_TAIL_VERTICES];
+    BYTE data[DRAW_TAIL_VERTICES][DRAW_TAIL_BYTES];
+};
+
 /* ---- IDirect3DDevice9 ---- */
 class XpD3D9Device : public IDirect3DDevice9 {
 public:
@@ -1330,7 +1443,11 @@ public:
     DWORD perfPresentTick;
     LARGE_INTEGER perfFrequency;
     UINT perfDrawCalls, perfFloatUploads, perfUnchangedFloats;
-    PerfSamples perfDraw, perfEnqueue, perfPresent, perfFlushWait;
+    PerfSamples perfDraw, perfEnqueue, perfPresent, perfFlushWait, perfFloatUpload;
+    LONGLONG perfFloatRingTicks;
+    bool tailEnabled, tailArmed, tailKeyDown;
+    UINT tailDrawMark, tailBusyFrames, tailEntries;
+    DrawTailEntry *drawTail;
     UINT64 lastIlDeclHash, lastIlSigHash;
     ULONGLONG lastIlId;
 
@@ -1347,12 +1464,17 @@ public:
     ULONGLONG GetBlendState();
     ULONGLONG GetSamplerState(UINT slot);
     ULONGLONG GetInputLayout(const void *sigDxbc, SIZE_T cbSig, UINT64 sigHash, const TRITON_SHADER9 *progVS);
-    BOOL PrepareDraw();
+    BOOL PrepareDraw(bool sample);
+    BOOL UploadFloatConstants(ULONGLONG buffer, const FLOAT *data, UINT bytes, bool sample);
     BOOL BindVertexTextures(UINT mask);
     bool SampleDrawTiming();
     BOOL SubmitDraw(UINT vertices, UINT start, bool sample);
     BOOL SubmitIndexedDraw(UINT indices, UINT start, INT base, bool sample);
     BOOL WaitForScanout();
+    void CaptureDrawTail(D3DPRIMITIVETYPE pt, UINT prims, UINT first, INT base,
+                         const void *indices, UINT indexBytes, UINT indexSize,
+                         const void *vertices = NULL, UINT vertexBytes = 0, UINT stride = 0);
+    void FinishDrawTail();
     BOOL ExpandFanIndices(UINT primCount, UINT startV, BOOL is32);
     BOOL ExpandIndexedFan(const void *idxSrc, UINT startI, UINT primCount, BOOL is32);
 
@@ -2745,7 +2867,9 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
       drawCount(0), presentCount(0), perfPresentTick(0), perfDrawCalls(0),
-      perfFloatUploads(0), perfUnchangedFloats(0),
+      perfFloatUploads(0), perfUnchangedFloats(0), perfFloatRingTicks(0),
+      tailEnabled(false), tailArmed(false), tailKeyDown(false), tailDrawMark(0), tailBusyFrames(0),
+      tailEntries(0), drawTail(NULL),
       lastIlDeclHash(0), lastIlSigHash(0), lastIlId(0),
       vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE),
       vsConstDirtyStart(0), vsConstDirtyEnd(TR9_MAX_VS_CONST_F),
@@ -2754,10 +2878,14 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     if (parentD3D) parentD3D->AddRef();
     perfFrequency.QuadPart = 0;
     if (perf_trace_path()[0] && !QueryPerformanceFrequency(&perfFrequency)) perfFrequency.QuadPart = 0;
+    char tailOption[8] = { 0 };
+    tailEnabled = adapter_trace_path()[0] &&
+        GetEnvironmentVariableA("VAG_XPD3D9_DRAW_TAIL", tailOption, sizeof(tailOption)) == 1 && tailOption[0] == '1';
     memset(&perfDraw, 0, sizeof(perfDraw));
     memset(&perfEnqueue, 0, sizeof(perfEnqueue));
     memset(&perfPresent, 0, sizeof(perfPresent));
     memset(&perfFlushWait, 0, sizeof(perfFlushWait));
+    memset(&perfFloatUpload, 0, sizeof(perfFloatUpload));
     presentLogged = presentFailureLogged = false;
     memset(&npt, 0, sizeof(npt));
     memset(scanoutTex, 0, sizeof(scanoutTex));
@@ -2799,6 +2927,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
         }
     }
     if (!npt11_open(&npt, "xpd3d9", width, height)) return;
+    npt.profile_ring_wait = perfFrequency.QuadPart != 0;
     lastFrame = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)width * height * 4);
     if (!lastFrame) return;
     ULONG fl = 0;
@@ -2837,6 +2966,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
 }
 
 XpD3D9Device::~XpD3D9Device() {
+    free(drawTail);
     ReleaseDirectScanout();
     if (curRT) curRT->Release();
     if (curDS) curDS->Release();
@@ -3349,7 +3479,18 @@ static UINT16 compute_active_ps_in_mask(const XpPS *curPS, const TR9_FF_PS_KEY *
     return mask;
 }
 
-BOOL XpD3D9Device::PrepareDraw() {
+BOOL XpD3D9Device::UploadFloatConstants(ULONGLONG buffer, const FLOAT *data, UINT bytes, bool sample)
+{
+    const LONGLONG ringBefore = sample ? npt.ring_wait_ticks : 0;
+    ScopedPerfTimer timer(perfFloatUpload, sample);
+    const BOOL uploaded = npt11_update_cb(&npt, buffer, data, bytes);
+    timer.Stop();
+    if (sample) perfFloatRingTicks += npt.ring_wait_ticks - ringBefore;
+    if (uploaded && perfFrequency.QuadPart) ++perfFloatUploads;
+    return uploaded;
+}
+
+BOOL XpD3D9Device::PrepareDraw(bool sample) {
     if (!ok || !curDecl) {
         trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: ok=%d curDecl=%p\n", ok, curDecl);
         return FALSE;
@@ -3536,11 +3677,10 @@ BOOL XpD3D9Device::PrepareDraw() {
         }
         progVS = &curVS->sh;
         if (vsConstDirtyStart < vsConstDirtyEnd) {
-            if (!npt11_update_cb(&npt, cbVSFloat, vsConstF, sizeof(vsConstF))) {
+            if (!UploadFloatConstants(cbVSFloat, vsConstF, sizeof(vsConstF), sample)) {
                 trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: VS float constants\n");
                 return FALSE;
             }
-            if (perfFrequency.QuadPart) ++perfFloatUploads;
             vsConstDirtyStart = vsConstDirtyEnd = 0;
         }
         if (vsIntBoolDirty) {
@@ -3733,11 +3873,10 @@ BOOL XpD3D9Device::PrepareDraw() {
             curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
         }
         if (psConstDirtyStart < psConstDirtyEnd) {
-            if (!npt11_update_cb(&npt, cbPSFloat, psConstF, sizeof(psConstF))) {
+            if (!UploadFloatConstants(cbPSFloat, psConstF, sizeof(psConstF), sample)) {
                 trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: PS float constants\n");
                 return FALSE;
             }
-            if (perfFrequency.QuadPart) ++perfFloatUploads;
             psConstDirtyStart = psConstDirtyEnd = 0;
         }
         if (psIntBoolDirty) {
@@ -3978,6 +4117,127 @@ BOOL XpD3D9Device::SubmitIndexedDraw(UINT indices, UINT start, INT base, bool sa
     return npt11_draw_indexed(&npt, indices, start, base);
 }
 
+void XpD3D9Device::CaptureDrawTail(D3DPRIMITIVETYPE pt, UINT prims, UINT first, INT base,
+                                  const void *indices, UINT indexBytes, UINT indexSize,
+                                  const void *vertices, UINT vertexBytes, UINT stride)
+{
+    DrawTailEntry &entry = drawTail[tailEntries++ % DRAW_TAIL_COUNT];
+    memset(&entry, 0, sizeof(entry));
+    entry.api = g_lastApi;
+    entry.number = drawCount + 1;
+    entry.topology = pt;
+    entry.prims = prims;
+    entry.rtv = boundRtv;
+    entry.dsv = boundDsv;
+    entry.vs = boundVs;
+    entry.ps = boundPs;
+    entry.viewport = ffState.viewport;
+    entry.scissor = scissorRect;
+    for (UINT i = 0; i < sizeof(kDrawTailStates) / sizeof(kDrawTailStates[0]); ++i)
+        entry.states[i] = ffState.rs[kDrawTailStates[i]];
+    entry.colorOp = tss[0][D3DTSS_COLOROP]; entry.colorArg1 = tss[0][D3DTSS_COLORARG1];
+    entry.alphaOp = tss[0][D3DTSS_ALPHAOP]; entry.alphaArg1 = tss[0][D3DTSS_ALPHAARG1];
+    for (UINT i = 0; i < XP_SAMPLERS; ++i) {
+        if (!textures[i]) continue;
+        XpTexture *tex = textures[i];
+        DrawTailTexture &record = entry.textures[i];
+        record.id = tex->texId;
+        record.srv = i < XP_PS_SAMPLERS ? boundSrvs[i] : boundVsSrvs[i - XP_PS_SAMPLERS];
+        record.format = tex->fmt; record.width = tex->width; record.height = tex->height;
+        record.levels = tex->levels; record.usage = tex->usage;
+        record.minFilter = sampState[i][D3DSAMP_MINFILTER];
+        record.magFilter = sampState[i][D3DSAMP_MAGFILTER];
+        record.srgb = sampState[i][D3DSAMP_SRGBTEXTURE];
+    }
+    entry.posT = curDecl->hasPosT != FALSE;
+    entry.elementCount = curDecl->count < 12 ? curDecl->count : 12;
+    memcpy(entry.elements, curDecl->elems, entry.elementCount * sizeof(entry.elements[0]));
+    if (!vertices && curVB[0] && curVB[0]->shadow && curVBOffset[0] < curVB[0]->length) {
+        vertices = curVB[0]->shadow + curVBOffset[0];
+        vertexBytes = curVB[0]->length - curVBOffset[0];
+        stride = curVBStride[0];
+    }
+    entry.stride = stride;
+    if (!vertices || !stride) return;
+    const UINT count = prim_vert_count(pt, prims);
+    for (UINT i = 0; i < count && i < DRAW_TAIL_VERTICES; ++i) {
+        LONGLONG vertex = (LONGLONG)first + i;
+        if (indices) {
+            const ULONGLONG offset = (ULONGLONG)vertex * indexSize;
+            if (!indexSize || offset + indexSize > indexBytes) break;
+            DWORD index = 0;
+            memcpy(&index, (const BYTE *)indices + (UINT)offset, indexSize);
+            vertex = (LONGLONG)base + index;
+        }
+        if (vertex < 0) continue;
+        const ULONGLONG offset = (ULONGLONG)vertex * stride;
+        const UINT bytes = stride < DRAW_TAIL_BYTES ? stride : DRAW_TAIL_BYTES;
+        if (offset > vertexBytes || bytes > vertexBytes - offset) continue;
+        const UINT slot = entry.count++;
+        entry.vertex[slot] = (UINT)vertex;
+        entry.bytes[slot] = bytes;
+        memcpy(entry.data[slot], (const BYTE *)vertices + (UINT)offset, bytes);
+    }
+}
+
+void XpD3D9Device::FinishDrawTail()
+{
+    if (!tailEnabled) return;
+    static bool autoCaptured = false;
+    const bool keyDown = hwnd == GetForegroundWindow() && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+    if (tailArmed) {
+        const UINT kept = tailEntries < DRAW_TAIL_COUNT ? tailEntries : DRAW_TAIL_COUNT;
+        trace_adapter("[drawtail] frame=%u draws=%u kept=%u\n", presentCount, tailEntries, kept);
+        for (UINT i = tailEntries - kept; i < tailEntries; ++i) {
+            const DrawTailEntry &d = drawTail[i % DRAW_TAIL_COUNT];
+            trace_adapter("[drawtail] draw=%u %s topology=%u prims=%u stride0=%u posT=%u rtv=%I64x dsv=%I64x vs=%I64x ps=%I64x\n",
+                          d.number, d.api, d.topology, d.prims, d.stride, (UINT)d.posT, d.rtv, d.dsv, d.vs, d.ps);
+            trace_adapter("  z=%lu zwrite=%lu zfunc=%lu blend=%lu src=%lu dst=%lu blendOp=%lu alphaTest=%lu alphaFunc=%lu alphaRef=%lu colorWrite=0x%lx stencil=%lu scissor=%lu srgbWrite=%lu separateAlpha=%lu srcAlpha=%lu dstAlpha=%lu alphaOp=%lu\n",
+                          d.states[0], d.states[1], d.states[2], d.states[3], d.states[4], d.states[5],
+                          d.states[6], d.states[7], d.states[8], d.states[9], d.states[10], d.states[11],
+                          d.states[12], d.states[13], d.states[14], d.states[15], d.states[16], d.states[17]);
+            trace_adapter("  viewport=%lu,%lu %lux%lu z=%g..%g scissorRect=%ld,%ld..%ld,%ld tss0 colorOp=%lu colorArg1=0x%lx alphaOp=%lu alphaArg1=0x%lx\n",
+                          d.viewport.X, d.viewport.Y, d.viewport.Width, d.viewport.Height, d.viewport.MinZ,
+                          d.viewport.MaxZ, d.scissor.left, d.scissor.top, d.scissor.right, d.scissor.bottom,
+                          d.colorOp, d.colorArg1, d.alphaOp, d.alphaArg1);
+            for (UINT s = 0; s < XP_SAMPLERS; ++s) {
+                const DrawTailTexture &t = d.textures[s];
+                if (t.id) trace_adapter("  tex %s%u id=%I64x boundSrv=%I64x fmt=%u %ux%u levels=%u usage=0x%lx min=%lu mag=%lu srgb=%lu\n",
+                    s < XP_PS_SAMPLERS ? "PS" : "VS", s < XP_PS_SAMPLERS ? s : s - XP_PS_SAMPLERS,
+                    t.id, t.srv, t.format, t.width, t.height, t.levels, t.usage, t.minFilter, t.magFilter, t.srgb);
+            }
+            for (UINT v = 0; v < d.elementCount; ++v) {
+                const D3DVERTEXELEMENT9 &e = d.elements[v];
+                trace_adapter("  decl stream=%u offset=%u type=%u usage=%u:%u\n", (UINT)e.Stream,
+                              (UINT)e.Offset, (UINT)e.Type, (UINT)e.Usage, (UINT)e.UsageIndex);
+            }
+            for (UINT v = 0; v < d.count; ++v) {
+                static const char hex[] = "0123456789abcdef";
+                char raw[DRAW_TAIL_BYTES * 2 + 1];
+                for (UINT b = 0; b < d.bytes[v]; ++b) {
+                    raw[b * 2] = hex[d.data[v][b] >> 4];
+                    raw[b * 2 + 1] = hex[d.data[v][b] & 15u];
+                }
+                raw[d.bytes[v] * 2] = '\0';
+                trace_adapter("  vertex stream=0 index=%u bytes=%s\n", d.vertex[v], raw);
+            }
+        }
+        trace_adapter("[drawtail] end frame=%u\n", presentCount);
+        tailArmed = false;
+    }
+    tailBusyFrames = (drawCount - tailDrawMark >= 100) ? tailBusyFrames + 1 : 0;
+    tailDrawMark = drawCount;
+    if ((!autoCaptured && tailBusyFrames >= 3) || (keyDown && !tailKeyDown)) {
+        if (!drawTail) drawTail = (DrawTailEntry *)malloc(DRAW_TAIL_COUNT * sizeof(DrawTailEntry));
+        if (drawTail) {
+            tailEntries = 0;
+            tailArmed = true;
+            autoCaptured = true;
+        }
+    }
+    tailKeyDown = keyDown;
+}
+
 STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT primCount) {
     const bool sample = SampleDrawTiming();
     ScopedPerfTimer timer(perfDraw, sample);
@@ -3989,7 +4249,8 @@ STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT 
             return D3DERR_INVALIDCALL;
         }
     }
-    if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+    if (!PrepareDraw(sample)) return D3DERR_INVALIDCALL;
+    if (tailArmed) CaptureDrawTail(pt, primCount, startV, 0, NULL, 0, 0);
     if (drawCount++ == 0) {
         trace_adapter("First Draw (DP pt=%u prims=%u progVS=%d progPS=%d)\n",
                       (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
@@ -4037,7 +4298,9 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, 
         trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitive FAIL: IB FlushDirty\n");
         return D3DERR_INVALIDCALL;
     }
-    if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+    if (!PrepareDraw(sample)) return D3DERR_INVALIDCALL;
+    if (tailArmed) CaptureDrawTail(pt, primCount, startI, baseV, curIB->shadow, curIB->length,
+                                  curIB->fmt == D3DFMT_INDEX32 ? 4 : 2);
     if (drawCount++ == 0) {
         trace_adapter("First Draw (DIP pt=%u prims=%u progVS=%d progPS=%d)\n",
                       (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
@@ -4092,7 +4355,8 @@ STDMETHODIMP XpD3D9Device::DrawPrimitiveUP(D3DPRIMITIVETYPE pt, UINT primCount, 
         return D3DERR_INVALIDCALL;
     }
     if (!npt11_update_subresource(&npt, upVB, pVerts, bytes)) return D3DERR_INVALIDCALL;
-    if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+    if (!PrepareDraw(sample)) return D3DERR_INVALIDCALL;
+    if (tailArmed) CaptureDrawTail(pt, primCount, 0, 0, NULL, 0, 0, pVerts, bytes, stride);
     if (drawCount++ == 0) {
         trace_adapter("First Draw (DPUP pt=%u prims=%u progVS=%d progPS=%d)\n",
                       (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
@@ -4132,6 +4396,7 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV
         return D3DERR_INVALIDCALL;
     }
     if (!npt11_update_subresource(&npt, upVB, pVerts, vbytes)) return D3DERR_INVALIDCALL;
+    const UINT indexSize = idxFmt == D3DFMT_INDEX32 ? 4 : 2;
     if (pt == D3DPT_TRIANGLEFAN) {
         static UINT s_dipupFan = 0;
         trace_limited(&s_dipupFan, 4, "DIPUP TRIANGLEFAN prims=%u minV=%u numV=%u is32=%d\n",
@@ -4140,7 +4405,8 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV
             trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitiveUP FAIL: ExpandIndexedFan\n");
             return D3DERR_INVALIDCALL;
         }
-        if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+        if (!PrepareDraw(sample)) return D3DERR_INVALIDCALL;
+        if (tailArmed) CaptureDrawTail(pt, primCount, 0, 0, pIdx, ibytes, indexSize, pVerts, vbytes, stride);
         if (drawCount++ == 0) {
             trace_adapter("First Draw (DIPUP-FAN pt=%u prims=%u progVS=%d progPS=%d)\n",
                           (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
@@ -4159,7 +4425,8 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV
         return D3D_OK;
     }
     if (!npt11_update_subresource(&npt, upIB, pIdx, ibytes)) return D3DERR_INVALIDCALL;
-    if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+    if (!PrepareDraw(sample)) return D3DERR_INVALIDCALL;
+    if (tailArmed) CaptureDrawTail(pt, primCount, 0, 0, pIdx, ibytes, indexSize, pVerts, vbytes, stride);
     if (drawCount++ == 0) {
         trace_adapter("First Draw (DIPUP pt=%u prims=%u progVS=%d progPS=%d)\n",
                       (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
@@ -4192,20 +4459,28 @@ void XpD3D9Device::TracePresentedFrame()
     if (!perf_trace_path()[0]) return;
     const DWORD tick = GetTickCount();
     if (!perfPresentTick || tick - perfPresentTick >= 5000) {
-        char details[384] = "";
+        char details[640] = "";
         if (perfFrequency.QuadPart) {
             const double usPerTick = 1000000.0 / (double)perfFrequency.QuadPart;
             _snprintf(details, sizeof(details) - 1,
                       " draw_calls=%u draw_samples=%u draw_sample_us=%.1f enqueue_samples=%u enqueue_sample_us=%.1f"
                       " present_calls=%u present_us=%.1f flush_wait_calls=%u flush_wait_us=%.1f flush_wait_max_us=%.1f"
-                      " float_uploads=%u unchanged_float_sets=%u",
+                      " float_uploads=%u unchanged_float_sets=%u"
+                      " cb_samples=%u cb_sample_us=%.1f cb_ring_sample_us=%.1f"
+                      " ring_wait_calls=%lu ring_wait_us=%.1f ring_wait_max_us=%.1f",
                       perfDrawCalls, perfDraw.count, perfDraw.ticks * usPerTick, perfEnqueue.count,
                       perfEnqueue.ticks * usPerTick, perfPresent.count, perfPresent.ticks * usPerTick,
                       perfFlushWait.count, perfFlushWait.ticks * usPerTick, perfFlushWait.maxTicks * usPerTick,
-                      perfFloatUploads, perfUnchangedFloats);
+                      perfFloatUploads, perfUnchangedFloats, perfFloatUpload.count,
+                      perfFloatUpload.ticks * usPerTick, perfFloatRingTicks * usPerTick,
+                      npt.ring_wait_count, npt.ring_wait_ticks * usPerTick, npt.ring_wait_max_ticks * usPerTick);
             details[sizeof(details) - 1] = '\0';
             perfDrawCalls = 0;
             perfFloatUploads = perfUnchangedFloats = 0;
+            perfFloatRingTicks = 0;
+            npt.ring_wait_count = 0;
+            npt.ring_wait_ticks = npt.ring_wait_max_ticks = 0;
+            memset(&perfFloatUpload, 0, sizeof(perfFloatUpload));
             memset(&perfDraw, 0, sizeof(perfDraw));
             memset(&perfEnqueue, 0, sizeof(perfEnqueue));
             memset(&perfPresent, 0, sizeof(perfPresent));
@@ -4249,6 +4524,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
         } else {
             scanoutCur = idx ^ 1u;
             timer.Stop();
+            FinishDrawTail();
             TracePresentedFrame();
             return D3D_OK;
         }
@@ -4290,6 +4566,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
         }
     }
     timer.Stop();
+    FinishDrawTail();
     TracePresentedFrame();
     return D3D_OK;
 }
@@ -4349,7 +4626,7 @@ public:
                       (unsigned)type, (unsigned)display, (unsigned)backbuffer, windowed);
         return D3D_OK;
     }
-    STDMETHOD(CheckDeviceFormat)(UINT, D3DDEVTYPE, D3DFORMAT adapter, DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT fmt) {
+    STDMETHOD(CheckDeviceFormat)(UINT ordinal, D3DDEVTYPE type, D3DFORMAT adapter, DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT fmt) {
         HRESULT result = D3D_OK;
         if ((usage & D3DUSAGE_QUERY_VERTEXTEXTURE) &&
             (resource != D3DRTYPE_TEXTURE || !supports_vertex_texture(fmt) ||
@@ -4366,8 +4643,9 @@ public:
             if ((usage & D3DUSAGE_DEPTHSTENCIL) || !map_tex_format(fmt, &tmp))
                 result = D3DERR_NOTAVAILABLE;
         }
-        trace_adapter("CheckDeviceFormat adapter=%u usage=0x%lx resource=%u format=%u -> 0x%08lx\n",
-                      (unsigned)adapter, usage, (unsigned)resource, (unsigned)fmt, (DWORD)result);
+        const FormatQueryTrace query = { (DWORD)adapter, usage, (DWORD)resource, (DWORD)fmt,
+                                        (DWORD)result, ordinal, (DWORD)type };
+        g_formatTrace.Record(query);
         return result;
     }
     STDMETHOD(CheckDeviceMultiSampleType)(UINT, D3DDEVTYPE, D3DFORMAT, BOOL, D3DMULTISAMPLE_TYPE ms, DWORD *pQ) {

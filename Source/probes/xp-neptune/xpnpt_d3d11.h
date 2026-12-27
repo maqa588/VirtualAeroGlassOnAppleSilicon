@@ -138,6 +138,10 @@ typedef struct _NPT11_CLIENT {
     unsigned char *reply_buf;
     ULONG cur_tail;
     BOOL ring_created;
+    BOOL profile_ring_wait;
+    ULONG ring_wait_count;
+    LONGLONG ring_wait_ticks;
+    LONGLONG ring_wait_max_ticks;
     ULONGLONG dev_id;
     ULONGLONG ctx_obj_id;
     ULONGLONG next_obj_id;

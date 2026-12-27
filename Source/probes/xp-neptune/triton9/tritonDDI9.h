@@ -31,6 +31,13 @@ extern "C" {
 #define D3DDDI_LIGHT D3DLIGHT9
 #endif
 
+#ifdef TR9_XP_STANDALONE
+void xpd3d9_tr9_log(const char *fmt, ...);
+#ifndef TR9_LOG
+#define TR9_LOG xpd3d9_tr9_log
+#endif
+#endif
+
 #ifndef TR9_LOG
 #define TR9_LOG(...) ((void)0)
 #endif

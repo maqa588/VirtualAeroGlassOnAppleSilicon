@@ -49,6 +49,12 @@ extern "C" {
 
 #define NPT11_CPU_ACCESS_READ         0x20000UL
 
+#define NPT11_MISC_SHARED             0x2UL
+#define NPT11_MISC_LINEAR_EXPORT      0x40000000UL
+
+#define NPT11_VIRTIO_FMT_B8G8R8A8_UNORM 1UL
+#define NPT11_VIRTIO_FMT_B8G8R8X8_UNORM 2UL
+
 #define NPT11_FILL_WIREFRAME          2UL
 #define NPT11_FILL_SOLID              3UL
 #define NPT11_CULL_NONE               1UL
@@ -134,6 +140,8 @@ typedef struct _NPT11_CLIENT {
     ULONG workaround_flags;
     ULONG caps_flags;
     ULONG hostmem_size;
+    ULONG abi_version;
+    ULONGLONG next_blob_id;
 } NPT11_CLIENT;
 
 BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name, ULONG width, ULONG height);
@@ -148,6 +156,10 @@ BOOL npt11_create_buffer(NPT11_CLIENT *c, ULONG byte_width, ULONG usage,
 BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG dxgi_fmt,
                         ULONG usage, ULONG bind_flags, ULONG cpu_access,
                         ULONGLONG *out_id);
+BOOL npt11_create_tex2d_misc(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG mips,
+                             ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
+                             ULONG cpu_access, ULONG misc_flags,
+                             ULONGLONG *out_id);
 BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG mips,
                              ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
                              ULONG cpu_access, ULONGLONG *out_id);
@@ -217,6 +229,16 @@ BOOL npt11_flush(NPT11_CLIENT *c);
 BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
                           ULONG w, ULONG h, unsigned char *out_bgra,
                           ULONG *out_pitch);
+
+/* Zero-copy host-side Metal scanout blob export & presentation */
+BOOL npt11_export_scanout_blob(NPT11_CLIENT *c, ULONGLONG tex_id,
+                               ULONG *out_res_id, ULONG *out_stride,
+                               ULONG *out_offset, ULONG *out_size);
+void npt11_destroy_scanout_blob(NPT11_CLIENT *c, ULONG res_id);
+BOOL npt11_set_scanout_blob(NPT11_CLIENT *c, ULONG res_id,
+                            ULONG w, ULONG h, ULONG virtio_fmt,
+                            ULONG stride, ULONG offset);
+BOOL npt11_flush_scanout(NPT11_CLIENT *c, ULONG res_id, ULONG w, ULONG h);
 
 #ifdef __cplusplus
 }

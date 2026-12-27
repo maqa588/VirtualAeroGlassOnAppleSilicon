@@ -46,10 +46,11 @@ void npt_set_host_workaround_flags(uint32_t flags)
 #define NPT_CMD_RING_DESTROY      0x00010001UL
 #define NPT_CMD_RING_NOTIFY       0x00010002UL
 #define NPT_CMD_COM_RELEASE       0x00020000UL
-#define NPT_CMD_RESOURCE_UPDATE   0x00030000UL
-#define NPT_CMD_RESOURCE_MAP      0x00030001UL
-#define NPT_CMD_RESOURCE_UNMAP    0x00030002UL
-#define NPT_CMD_D3D11_CREATE_DEV  0x02000000UL
+#define NPT_CMD_RESOURCE_UPDATE      0x00030000UL
+#define NPT_CMD_RESOURCE_MAP         0x00030001UL
+#define NPT_CMD_RESOURCE_UNMAP       0x00030002UL
+#define NPT_CMD_SHARED_EXPORT_BLOB   0x00040000UL
+#define NPT_CMD_D3D11_CREATE_DEV     0x02000000UL
 
 #define NPT_IFACE_D3D11_DEV       87UL
 #define NPT_IFACE_D3D11_CTX       76UL
@@ -159,6 +160,13 @@ typedef struct _NPT_CMD_UNMAP {
     ULONG shmem_offset;
 } NPT_CMD_UNMAP;
 
+typedef struct _NPT_CMD_SHARED_EXPORT_BLOB {
+    NPT_HDR header;
+    ULONGLONG blob_id;
+    ULONG shmem_res_id;
+    ULONG shmem_offset;
+} NPT_CMD_SHARED_EXPORT_BLOB;
+
 typedef char chk_hdr[(sizeof(NPT_HDR) == 24) ? 1 : -1];
 typedef char chk_set_reply[(sizeof(NPT_CMD_SET_REPLY) == 40) ? 1 : -1];
 typedef char chk_create_ring[(sizeof(NPT_CMD_CREATE_RING) == 88) ? 1 : -1];
@@ -166,6 +174,7 @@ typedef char chk_res_update[(sizeof(NPT_CMD_RES_UPDATE) == 80) ? 1 : -1];
 typedef char chk_map[(sizeof(NPT_CMD_MAP) == 96) ? 1 : -1];
 typedef char chk_map_reply[(sizeof(NPT_MAP_REPLY) == 24) ? 1 : -1];
 typedef char chk_unmap[(sizeof(NPT_CMD_UNMAP) == 80) ? 1 : -1];
+typedef char chk_export_blob[(sizeof(NPT_CMD_SHARED_EXPORT_BLOB) == 40) ? 1 : -1];
 
 typedef struct _WRITER {
     unsigned char *buf;
@@ -434,6 +443,8 @@ BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name, ULONG width, ULONG height
     }
     c->caps_flags = info.caps_flags;
     c->hostmem_size = info.hostmem_size;
+    c->abi_version = info.abi_version;
+    c->next_blob_id = 1ULL;
 
     memset(&cin, 0, sizeof(cin));
     if (ctx_name && ctx_name[0])
@@ -643,12 +654,21 @@ static BOOL create_tex2d_array(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mi
 }
 
 
+BOOL npt11_create_tex2d_misc(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips,
+                             ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
+                             ULONG cpu_access, ULONG misc_flags,
+                             ULONGLONG *out_id)
+{
+    return create_tex2d_array(c, w_px, h_px, mips, dxgi_fmt, usage, bind_flags,
+                              cpu_access, 1, misc_flags, out_id);
+}
+
 BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips,
                             ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
                             ULONG cpu_access, ULONGLONG *out_id)
 {
-    return create_tex2d_array(c, w_px, h_px, mips, dxgi_fmt, usage, bind_flags,
-                              cpu_access, 1, 0, out_id);
+    return npt11_create_tex2d_misc(c, w_px, h_px, mips, dxgi_fmt, usage, bind_flags,
+                                   cpu_access, 0, out_id);
 }
 
 BOOL npt11_create_cube(NPT11_CLIENT *c, ULONG edge, ULONG mips, ULONG format,
@@ -1310,4 +1330,124 @@ BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
     unmap_cmd.resource_id = stg_tex_id;
     unmap_cmd.shmem_res_id = c->read_res_id;
     return ring_sync(c, &unmap_cmd, sizeof(unmap_cmd), &unmap_rep, sizeof(unmap_rep));
+}
+
+BOOL npt11_export_scanout_blob(NPT11_CLIENT *c, ULONGLONG tex_id,
+                               ULONG *out_res_id, ULONG *out_stride,
+                               ULONG *out_offset, ULONG *out_size)
+{
+    NPT_CMD_SHARED_EXPORT_BLOB cmd;
+    NPT_REPLY_HDR rep;
+    XPNPT_SCANOUT_BLOB_CREATE_IN cin;
+    XPNPT_SCANOUT_BLOB_CREATE_OUT cout;
+    ULONGLONG blob_id, total_size, plane0_offset, plane0_pitch, full_size;
+    ULONG num_planes;
+    unsigned char meta[88];
+    DWORD bytes = 0;
+
+    if (!c || !c->ring_created || c->abi_version < 2UL || !tex_id || !c->read_va)
+        return FALSE;
+    if (c->read_size < 88UL)
+        return FALSE;
+
+    blob_id = c->next_blob_id++;
+    if (!blob_id) blob_id = c->next_blob_id++;
+
+    memset(c->read_va, 0, 88);
+    full_barrier();
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.header.cmd_type = NPT_CMD_SHARED_EXPORT_BLOB;
+    cmd.header.cmd_flags = NPT_CMD_FLAG_REPLY;
+    cmd.header.object_id = tex_id;
+    cmd.header.cmd_size = sizeof(cmd);
+    cmd.blob_id = blob_id;
+    cmd.shmem_res_id = c->read_res_id;
+    cmd.shmem_offset = 0UL;
+
+    if (!ring_sync(c, &cmd, sizeof(cmd), &rep, sizeof(rep)))
+        return FALSE;
+
+    full_barrier();
+    memcpy(meta, c->read_va, sizeof(meta));
+    /* Verified layout written by _npt_shared_export_blob (88 bytes):
+     * +0x00 u64 drm_modifier
+     * +0x08 u64 size
+     * +0x10 u32 num_planes
+     * +0x14 u32 flags
+     * +0x18 u64 planes[0].offset
+     * +0x20 u64 planes[0].pitch
+     */
+    memcpy(&total_size, meta + 8, 8);
+    memcpy(&num_planes, meta + 16, 4);
+    memcpy(&plane0_offset, meta + 24, 8);
+    memcpy(&plane0_pitch, meta + 32, 8);
+
+    if (num_planes < 1UL || !plane0_pitch || !total_size)
+        return FALSE;
+    full_size = plane0_offset + total_size;
+    if (full_size < total_size || full_size > 0xFFFFFFFFULL)
+        return FALSE;
+
+    memset(&cin, 0, sizeof(cin));
+    cin.size = (ULONG)full_size;
+    cin.blob_id = blob_id;
+    memset(&cout, 0, sizeof(cout));
+    if (!DeviceIoControl(c->dev, IOCTL_XPNPT_SCANOUT_BLOB_CREATE,
+                         &cin, sizeof(cin), &cout, sizeof(cout), &bytes, NULL))
+        return FALSE;
+
+    if (out_res_id) *out_res_id = cout.res_id;
+    if (out_stride) *out_stride = (ULONG)plane0_pitch;
+    if (out_offset) *out_offset = (ULONG)plane0_offset;
+    if (out_size)   *out_size   = (ULONG)total_size;
+    return TRUE;
+}
+
+void npt11_destroy_scanout_blob(NPT11_CLIENT *c, ULONG res_id)
+{
+    XPNPT_BLOB_DESTROY_IN bd;
+    DWORD bytes = 0;
+    if (!c || !c->dev || c->dev == INVALID_HANDLE_VALUE || !res_id) return;
+    bd.res_id = res_id;
+    (void)DeviceIoControl(c->dev, IOCTL_XPNPT_BLOB_DESTROY,
+                          &bd, sizeof(bd), NULL, 0, &bytes, NULL);
+}
+
+BOOL npt11_set_scanout_blob(NPT11_CLIENT *c, ULONG res_id,
+                            ULONG w, ULONG h, ULONG virtio_fmt,
+                            ULONG stride, ULONG offset)
+{
+    XPNPT_SET_SCANOUT_BLOB_IN in;
+    DWORD bytes = 0;
+    if (!c || !c->dev || c->dev == INVALID_HANDLE_VALUE || c->abi_version < 2UL)
+        return FALSE;
+    memset(&in, 0, sizeof(in));
+    in.scanout_id = 0UL;
+    in.res_id = res_id;
+    in.x = 0UL;
+    in.y = 0UL;
+    in.width = w;
+    in.height = h;
+    in.format = virtio_fmt;
+    in.stride = stride;
+    in.offset = offset;
+    return DeviceIoControl(c->dev, IOCTL_XPNPT_SET_SCANOUT_BLOB,
+                           &in, sizeof(in), NULL, 0, &bytes, NULL);
+}
+
+BOOL npt11_flush_scanout(NPT11_CLIENT *c, ULONG res_id, ULONG w, ULONG h)
+{
+    XPNPT_FLUSH_SCANOUT_IN in;
+    DWORD bytes = 0;
+    if (!c || !c->dev || c->dev == INVALID_HANDLE_VALUE || c->abi_version < 2UL)
+        return FALSE;
+    memset(&in, 0, sizeof(in));
+    in.res_id = res_id;
+    in.x = 0UL;
+    in.y = 0UL;
+    in.width = w;
+    in.height = h;
+    return DeviceIoControl(c->dev, IOCTL_XPNPT_FLUSH_SCANOUT,
+                           &in, sizeof(in), NULL, 0, &bytes, NULL);
 }

@@ -13,10 +13,13 @@
 #define REQ_DATA_DWORDS    1024
 #define REPLY_DATA_DWORDS  64
 
-#define CMD_RES_UNREF      0x102UL
-#define CMD_GET_CAPSETINFO 0x108UL
-#define CMD_GET_CAPSET     0x109UL
-#define CMD_RES_CREATEBLOB 0x10cUL
+#define CMD_RES_UNREF        0x102UL
+#define CMD_SET_SCANOUT      0x103UL
+#define CMD_RES_FLUSH        0x104UL
+#define CMD_GET_CAPSETINFO   0x108UL
+#define CMD_GET_CAPSET       0x109UL
+#define CMD_RES_CREATEBLOB   0x10cUL
+#define CMD_SET_SCANOUT_BLOB 0x10dUL
 #define CMD_CTX_CREATE     0x200UL
 #define CMD_CTX_DESTROY    0x201UL
 #define CMD_SUBMIT_3D      0x207UL
@@ -89,8 +92,9 @@ typedef struct _DEVICE {
     BOOLEAN ready;
     BOOLEAN queueDead;
     BOOLEAN dmaPinned;
+    BOOLEAN scanoutActive;
 
-    PUCHAR bar2Base, common, config, notify;
+    PUCHAR bar2Base, common, config, notifyBase, notify;
     ULONG barMapLen;
     ULONG multiplier, notifyLength;
     PHYSICAL_ADDRESS hostmem;
@@ -144,6 +148,12 @@ static BOOLEAN ConfigureQueue(DEVICE *dev)
     PUCHAR c = dev->common;
     ULONG high, low, index;
     if (!ResetDevice(c)) return FALSE;
+    if (dev->queue) {
+        RtlZeroMemory(dev->queue, DMA_SIZE);
+        dev->queue->flags = 1; /* poll, suppress completion interrupts */
+    }
+    dev->queueDead = FALSE;
+    dev->scanoutActive = FALSE;
     WRITE_REGISTER_UCHAR(c + 20, 1);
     WRITE_REGISTER_UCHAR(c + 20, 3);
     WRITE32(c, 0, 0);
@@ -163,7 +173,7 @@ static BOOLEAN ConfigureQueue(DEVICE *dev)
     if (READ16(c, 24) < QUEUE_SIZE || READ16(c, 28)) return FALSE;
     index = READ16(c, 30);
     if ((ULONGLONG)index * dev->multiplier > dev->notifyLength - 2) return FALSE;
-    dev->notify += index * dev->multiplier;
+    dev->notify = dev->notifyBase + index * dev->multiplier;
     dev->queue->flags = 1; /* poll, suppress completion interrupts */
     WRITE16(c, 24, QUEUE_SIZE);
     WRITE32(c, 32, dev->dma.LowPart);
@@ -175,6 +185,11 @@ static BOOLEAN ConfigureQueue(DEVICE *dev)
     WRITE16(c, 28, 1);
     WRITE_REGISTER_UCHAR(c + 20, 15);
     return TRUE;
+}
+
+static BOOLEAN InitVirtioDeviceLocked(DEVICE *dev)
+{
+    return ConfigureQueue(dev);
 }
 
 // Single outstanding descriptor chain. Never recycle after a timeout.
@@ -226,9 +241,11 @@ static VOID DestroyBlobEntry(DEVICE *dev, BLOB_ENTRY *b)
     ULONG *d;
     ULONG resId;
     BOOLEAN attached = FALSE;
+    BOOLEAN wasMapped;
 
     if (!b->used) return;
     resId = b->resId;
+    wasMapped = (b->uva != NULL || b->kva != NULL || b->mdl != NULL);
 
     // Always unmap user VA before freeing MDL, kernel VA, or VirtIO blob.
     if (b->uva && b->mdl) {
@@ -255,9 +272,11 @@ static VOID DestroyBlobEntry(DEVICE *dev, BLOB_ENTRY *b)
 
     if (dev->queue && !dev->queueDead && dev->ctxId) {
         d = dev->queue->request.data;
-        d[0] = resId;
-        d[1] = 0;
-        (VOID)SendCmd(dev, CMD_RES_UNMAPBLOB, dev->ctxId, 32, RESP_OK, 24);
+        if (wasMapped) {
+            d[0] = resId;
+            d[1] = 0;
+            (VOID)SendCmd(dev, CMD_RES_UNMAPBLOB, dev->ctxId, 32, RESP_OK, 24);
+        }
         d[0] = resId;
         d[1] = 0;
         (VOID)SendCmd(dev, CMD_RES_UNREF, dev->ctxId, 32, RESP_OK, 24);
@@ -269,6 +288,7 @@ static VOID DestroyBlobEntry(DEVICE *dev, BLOB_ENTRY *b)
 static VOID DestroySessionLocked(DEVICE *dev)
 {
     ULONG i;
+    BOOLEAN hadScanout = dev->scanoutActive;
     for (i = 0; i < XPNPT_MAX_BLOBS; ++i) {
         if (dev->blobs[i].used) DestroyBlobEntry(dev, &dev->blobs[i]);
     }
@@ -276,6 +296,16 @@ static VOID DestroySessionLocked(DEVICE *dev)
         if (dev->queue && !dev->queueDead)
             (VOID)SendCmd(dev, CMD_CTX_DESTROY, dev->ctxId, 24, RESP_OK, 24);
         dev->ctxId = 0;
+    }
+    /* In QEMU virtio-vga-gl, SET_SCANOUT_BLOB sets parent_obj.enable=1 and
+     * SET_SCANOUT(res_id=0) does not clear it. Resetting the VirtIO device
+     * triggers virtio_gpu_gl_reset -> enable=0 + vim_gl_scanout_disable,
+     * immediately restoring XP's Bochs VBE 2D desktop, then re-initializes
+     * the control queue so subsequent 3D sessions run without reboot. */
+    if (hadScanout && dev->common && dev->queue) {
+        dev->scanoutActive = FALSE;
+        if (!InitVirtioDeviceLocked(dev))
+            dev->queueDead = TRUE;
     }
 }
 
@@ -290,7 +320,7 @@ static BOOLEAN AllocBar4Offset(DEVICE *dev, ULONG alignedSize, ULONG *outOffset)
         overlap = FALSE;
         for (i = 0; i < XPNPT_MAX_BLOBS; ++i) {
             BLOB_ENTRY *b = &dev->blobs[i];
-            if (!b->used) continue;
+            if (!b->used || !b->alignedSize) continue;
             if (cand < b->offset + b->alignedSize && cand + alignedSize > b->offset) {
                 overlap = TRUE;
                 break;
@@ -450,7 +480,8 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
             break;
         case 2:
             if (span >= 2 && pos <= 236 && pci[pos + 2] >= 20) {
-                dev->notify = dev->bar2Base + offset;
+                dev->notifyBase = dev->bar2Base + offset;
+                dev->notify = dev->notifyBase;
                 dev->notifyLength = span;
                 dev->multiplier = *(PULONG)(pci + pos + 16);
             }
@@ -506,9 +537,11 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
     }
     dev->common = NULL;
     dev->config = NULL;
+    dev->notifyBase = NULL;
     dev->notify = NULL;
     dev->hostmem.QuadPart = 0;
     dev->hostmemSize = 0;
+    dev->scanoutActive = FALSE;
 }
 
 static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
@@ -555,7 +588,7 @@ static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
         goto fail;
 
     dev->stage = 3;
-    if (!ConfigureQueue(dev)) goto fail;
+    if (!InitVirtioDeviceLocked(dev)) goto fail;
 
     dev->stage = 5;
     dev->capsets = READ32(dev->config, 12);
@@ -924,6 +957,118 @@ static NTSTATUS HandleDeviceControl(PDEVICE_OBJECT device, PIRP irp)
         d[1] = 0;
         RtlCopyMemory(d + 2, buf, inLen);
         if (!SendCmd(dev, CMD_SUBMIT_3D, dev->ctxId, 32 + inLen, RESP_OK, 24)) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case IOCTL_XPNPT_SCANOUT_BLOB_CREATE: {
+        XPNPT_SCANOUT_BLOB_CREATE_IN *in = (XPNPT_SCANOUT_BLOB_CREATE_IN *)buf;
+        XPNPT_SCANOUT_BLOB_CREATE_OUT *out = (XPNPT_SCANOUT_BLOB_CREATE_OUT *)buf;
+        ULONG i, slot = XPNPT_MAX_BLOBS, resId;
+        ULONG *d;
+        BLOB_ENTRY *b;
+        if (inLen < sizeof(XPNPT_SCANOUT_BLOB_CREATE_IN) ||
+            outLen < sizeof(XPNPT_SCANOUT_BLOB_CREATE_OUT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (!dev->ctxId) {
+            status = STATUS_INVALID_DEVICE_STATE;
+            break;
+        }
+        if (!in->size || !in->blob_id) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        for (i = 0; i < XPNPT_MAX_BLOBS; ++i) {
+            if (!dev->blobs[i].used) { slot = i; break; }
+        }
+        if (slot == XPNPT_MAX_BLOBS) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        resId = dev->nextResId++;
+        if (!resId) resId = dev->nextResId++;
+        d = dev->queue->request.data;
+        RtlZeroMemory(d, 32);
+        d[0] = resId;
+        d[1] = 2; /* VIRTIO_GPU_BLOB_MEM_HOST3D */
+        d[2] = 0; /* blob_flags: unmapped scanout blob */
+        d[3] = 0;
+        d[4] = (ULONG)(in->blob_id & 0xFFFFFFFFULL);
+        d[5] = (ULONG)(in->blob_id >> 32);
+        d[6] = in->size;
+        d[7] = 0;
+        if (!SendCmd(dev, CMD_RES_CREATEBLOB, dev->ctxId, 56, RESP_OK, 24)) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        b = &dev->blobs[slot];
+        RtlZeroMemory(b, sizeof(*b));
+        b->used = TRUE;
+        b->resId = resId;
+        b->size = in->size;
+        out->res_id = resId;
+        info = sizeof(XPNPT_SCANOUT_BLOB_CREATE_OUT);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case IOCTL_XPNPT_SET_SCANOUT_BLOB: {
+        XPNPT_SET_SCANOUT_BLOB_IN *in = (XPNPT_SET_SCANOUT_BLOB_IN *)buf;
+        ULONG *d;
+        if (inLen < sizeof(XPNPT_SET_SCANOUT_BLOB_IN)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (!in->res_id || in->width < 16 || in->height < 16 ||
+            in->stride < in->width * 4UL) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        d = dev->queue->request.data;
+        RtlZeroMemory(d, 72);
+        d[0] = in->x;
+        d[1] = in->y;
+        d[2] = in->width;
+        d[3] = in->height;
+        d[4] = in->scanout_id;
+        d[5] = in->res_id;
+        d[6] = in->width;
+        d[7] = in->height;
+        d[8] = in->format;
+        d[9] = 0;
+        d[10] = in->stride;
+        d[14] = in->offset;
+        if (!SendCmd(dev, CMD_SET_SCANOUT_BLOB, 0, 96, RESP_OK, 24)) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        dev->scanoutActive = TRUE;
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case IOCTL_XPNPT_FLUSH_SCANOUT: {
+        XPNPT_FLUSH_SCANOUT_IN *in = (XPNPT_FLUSH_SCANOUT_IN *)buf;
+        ULONG *d;
+        if (inLen < sizeof(XPNPT_FLUSH_SCANOUT_IN)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (!in->res_id || !in->width || !in->height) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        d = dev->queue->request.data;
+        RtlZeroMemory(d, 24);
+        d[0] = in->x;
+        d[1] = in->y;
+        d[2] = in->width;
+        d[3] = in->height;
+        d[4] = in->res_id;
+        d[5] = 0;
+        if (!SendCmd(dev, CMD_RES_FLUSH, 0, 48, RESP_OK, 24)) {
             status = STATUS_UNSUCCESSFUL;
             break;
         }

@@ -55,6 +55,22 @@ static const DWORD kVS20_PassOffset[] = {
     D3DVS_END()
 };
 
+/* SM2.0 VS: mov r0, c0; rep i0; add r0, r0, c1; endrep; if b0; add r0, r0, c2; endif; mov oPos, v0; mov oD0, r0 */
+static const DWORD kVS20_IntBool[] = {
+    D3DVS_VERSION(2, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_CONST, 0),
+    D9_OP(D3DSIO_REP, 1), D9_SRC(D3DSPR_CONSTINT, 0),
+    D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_CONST, 1),
+    D9_OP(D3DSIO_ENDREP, 0),
+    D9_OP(D3DSIO_IF, 1),  D9_SRC(D3DSPR_CONSTBOOL, 0),
+    D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_CONST, 2),
+    D9_OP(D3DSIO_ENDIF, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_RASTOUT, D3DSRO_POSITION, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_ATTROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+    D3DVS_END()
+};
+
 /* SM2.0 PS: mul r0, v0, c0; mov oC0, r0 */
 static const DWORD kPS20_Tint[] = {
     D3DPS_VERSION(2, 0),
@@ -962,7 +978,68 @@ int main(int argc, char **argv) {
         if (origRT) origRT->Release();
     }
     passed += (ok11 ? 1 : 0);
-    printf("SUMMARY: %d/11 PASS\n", passed);
+
+    /* ---- Test 12: vs_2_0 rep i0 + if b0 + user ClipPlane0 ---- */
+    bool ok12 = false;
+    {
+        IDirect3DVertexShader9 *vs12 = NULL;
+        HRESULT hr12 = dev->CreateVertexShader(kVS20_IntBool, &vs12);
+        if (SUCCEEDED(hr12) && vs12) {
+            static const float v12_xyz[4][3] = {
+                { -0.8f,  0.8f, 0.5f },
+                {  0.8f,  0.8f, 0.5f },
+                {  0.8f, -0.8f, 0.5f },
+                { -0.8f, -0.8f, 0.5f },
+            };
+            static const float c0[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            static const float c1[4] = { 0.25f, 0.0f, 0.0f, 0.0f };
+            static const float c2[4] = { 0.0f, 0.8f, 0.0f, 0.0f };
+            static const int i0[4] = { 3, 0, 0, 0 };
+            static const BOOL b0[1] = { TRUE };
+            static const float plane0[4] = { 1.0f, 0.0f, 0.0f, 0.0f }; /* keep x >= 0 */
+
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            dev->SetTexture(0, NULL);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            dev->SetVertexShader(vs12);
+            dev->SetPixelShader(NULL);
+            dev->SetVertexShaderConstantF(0, c0, 1);
+            dev->SetVertexShaderConstantF(1, c1, 1);
+            dev->SetVertexShaderConstantF(2, c2, 1);
+            dev->SetVertexShaderConstantI(0, i0, 1);
+            dev->SetVertexShaderConstantB(0, b0, 1);
+            dev->SetClipPlane(0, plane0);
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 1);
+
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF101830u, 1.0f, 0);
+            dev->BeginScene();
+            dev->SetFVF(D3DFVF_XYZ);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v12_xyz, sizeof(v12_xyz[0]));
+            dev->EndScene();
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+            dev->Present(NULL, NULL, NULL, NULL);
+
+            int rl, gl, bl, rr, gr, br;
+            sample_bb(dev, 96, 192, &rl, &gl, &bl);   /* clipped left: bg (16,24,48) */
+            sample_bb(dev, 288, 192, &rr, &gr, &br);  /* visible right: (191,204,0) */
+            ok12 = (rl < 40 && gl < 50 && bl > 25 && bl < 80) &&
+                   (rr > 155 && rr < 225 && gr > 165 && gr < 235 && br < 30);
+            printf("Test12(VS2-IntBool+ClipPlane): clipped=(%d,%d,%d) lit=(%d,%d,%d) %s\n",
+                   rl, gl, bl, rr, gr, br, ok12 ? "PASS" : "FAIL");
+            vs12->Release();
+        } else {
+            printf("Test12(VS2-IntBool+ClipPlane): create failed hr=0x%08lx FAIL\n", (DWORD)hr12);
+        }
+    }
+    passed += (ok12 ? 1 : 0);
+    printf("SUMMARY: %d/12 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -986,5 +1063,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 11) ? 0 : 5;
+    return (passed == 12) ? 0 : 5;
 }

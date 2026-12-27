@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/src"
-for file in build.cmd status.cmd lab.c xpnpt.c xpnpt.inf; do
+for file in build.cmd status.cmd lab.c xpnpt.c xpnpt.inf xpnpt_ioctl.h xptri.c; do
     perl -pe 's/\r?\n/\r\n/' "$file" > "$work/src/$file"
 done
 out=$(mktemp -d)/xpnpt.iso

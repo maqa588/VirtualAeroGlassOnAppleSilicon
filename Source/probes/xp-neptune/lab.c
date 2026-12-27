@@ -46,7 +46,7 @@ static int Inspect(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL remove)
     }
     printf("stage=%lu capsets=%lu wire=%lu caps=0x%08lx reply=0x%04lx\n",
            data[0], data[1], data[2], data[3], data[4]);
-    return data[0] == 19 ? 0 : 6;
+    return (data[0] == 20 || data[0] == 19) ? 0 : 6;
 }
 
 int main(int argc, char **argv)

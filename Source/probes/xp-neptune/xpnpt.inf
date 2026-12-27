@@ -4,7 +4,7 @@ Signature="$Windows NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Vendor%
-DriverVer=12/27/2026,0.2.0.0
+DriverVer=12/27/2026,0.3.0.0
 
 [Manufacturer]
 %Vendor%=Lab,NTx86.5.1
@@ -39,4 +39,4 @@ ServiceBinary=%12%\xpnpt.sys
 
 [Strings]
 Vendor="Virtual Aero Glass Lab"
-Title="XP Neptune control queue probe"
+Title="XP Neptune transport driver"

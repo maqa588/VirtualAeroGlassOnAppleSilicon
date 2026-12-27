@@ -6,22 +6,32 @@
 #include <stdio.h>
 #include <string.h>
 
+#define TARGET_VGA_CC "PCI\\VEN_1AF4&DEV_1050&CC_0300"
 #define TARGET_NONVGA "PCI\\VEN_1AF4&DEV_1050&CC_0380"
 #define TARGET_VGA    "PCI\\VEN_1AF4&DEV_1050"
 
-static const char *MatchTarget(HDEVINFO list, SP_DEVINFO_DATA *device)
+static const char *FindMatchingId(HDEVINFO list, SP_DEVINFO_DATA *device, DWORD prop)
 {
     char ids[2048] = {0};
     char *id;
     DWORD type;
-    if (!SetupDiGetDeviceRegistryPropertyA(list, device, SPDRP_HARDWAREID,
+    if (!SetupDiGetDeviceRegistryPropertyA(list, device, prop,
         &type, (BYTE *)ids, sizeof(ids)-2, NULL) || type != REG_MULTI_SZ)
         return NULL;
+    for (id = ids; *id; id += strlen(id) + 1)
+        if (!_stricmp(id, TARGET_VGA_CC)) return TARGET_VGA_CC;
     for (id = ids; *id; id += strlen(id) + 1)
         if (!_stricmp(id, TARGET_NONVGA)) return TARGET_NONVGA;
     for (id = ids; *id; id += strlen(id) + 1)
         if (!_stricmp(id, TARGET_VGA)) return TARGET_VGA;
     return NULL;
+}
+
+static const char *MatchTarget(HDEVINFO list, SP_DEVINFO_DATA *device)
+{
+    const char *match = FindMatchingId(list, device, SPDRP_HARDWAREID);
+    if (match) return match;
+    return FindMatchingId(list, device, SPDRP_COMPATIBLEIDS);
 }
 
 static int Inspect(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL remove)

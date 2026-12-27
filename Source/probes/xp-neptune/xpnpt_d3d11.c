@@ -577,9 +577,9 @@ BOOL npt11_create_buffer(NPT11_CLIENT *c, ULONG byte_width, ULONG usage,
     return TRUE;
 }
 
-BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips,
+static BOOL create_tex2d_array(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips,
                              ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
-                             ULONG cpu_access, ULONGLONG *out_id)
+                             ULONG cpu_access, ULONG array_size, ULONG misc_flags, ULONGLONG *out_id)
 {
     unsigned char buf[256];
     WRITER w;
@@ -589,19 +589,35 @@ BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips
     w_u32(&w, w_px);
     w_u32(&w, h_px);
     w_u32(&w, mips ? mips : 1UL);
-    w_u32(&w, 1);
+    w_u32(&w, array_size);
     w_u32(&w, dxgi_fmt);
     w_u32(&w, 1);
     w_u32(&w, 0);
     w_u32(&w, usage);
     w_u32(&w, bind_flags);
     w_u32(&w, cpu_access);
-    w_u32(&w, 0);
+    w_u32(&w, misc_flags);
     w_count(&w, 0);
     w_u64(&w, id);
     if (!ring_sync_hr(c, &w)) return FALSE;
     *out_id = id;
     return TRUE;
+}
+
+
+BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips,
+                            ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
+                            ULONG cpu_access, ULONGLONG *out_id)
+{
+    return create_tex2d_array(c, w_px, h_px, mips, dxgi_fmt, usage, bind_flags,
+                              cpu_access, 1, 0, out_id);
+}
+
+BOOL npt11_create_cube(NPT11_CLIENT *c, ULONG edge, ULONG mips, ULONG format,
+                       ULONGLONG *out_id)
+{
+    return create_tex2d_array(c, edge, edge, mips, format, NPT11_USAGE_DEFAULT,
+                              NPT11_BIND_SHADER_RESOURCE, 0, 6, 4, out_id);
 }
 
 BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG dxgi_fmt,

@@ -122,6 +122,92 @@ static IDirect3DTexture9 *make_quad_tex(IDirect3DDevice9 *dev) {
     return tex;
 }
 
+static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
+    static const DWORD colors[6] = {
+        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00, 0xffff00ff, 0xff00ffff
+    };
+    static const WORD colors565[6] = { 0xf800, 0x07e0, 0x001f, 0xffe0, 0xf81f, 0x07ff };
+    const bool compressed = format != D3DFMT_A8R8G8B8;
+    IDirect3DCubeTexture9 *cube = NULL;
+    HRESULT hr = dev->CreateCubeTexture(8, 2, 0, format, D3DPOOL_MANAGED, &cube, NULL);
+    if (FAILED(hr) || !cube) {
+        printf("Cube format %08lx CreateCubeTexture = %08lx\n", (DWORD)format, (DWORD)hr);
+        return false;
+    }
+    bool ok = true;
+    for (UINT face = 0; face < 6 && ok; ++face) {
+        IDirect3DSurface9 *surface = NULL;
+        D3DLOCKED_RECT lock;
+        hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 1, &surface);
+        if (SUCCEEDED(hr)) hr = surface->LockRect(&lock, NULL, 0);
+        if (SUCCEEDED(hr)) {
+            BYTE *data = (BYTE *)lock.pBits;
+            if (compressed) {
+                const UINT alpha = format == D3DFMT_DXT3 ? 8 : 0;
+                memset(data, 0xff, alpha);
+                memset(data + alpha, 0, 8);
+                memcpy(data + alpha, &colors565[face], sizeof(WORD));
+            } else {
+                for (UINT y = 0; y < 4; ++y) {
+                    DWORD *row = (DWORD *)(data + y * lock.Pitch);
+                    for (UINT x = 0; x < 4; ++x) row[x] = colors[face];
+                }
+            }
+            hr = surface->UnlockRect();
+        }
+        if (surface) surface->Release();
+        ok = SUCCEEDED(hr);
+    }
+    dev->SetVertexShader(NULL);
+    dev->SetPixelShader(NULL);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 1);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
+    ok = SUCCEEDED(dev->SetTexture(0, cube)) && ok;
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
+    if (ok && SUCCEEDED(dev->BeginScene())) {
+        for (UINT face = 0; face < 6; ++face) {
+            const float x = 16.0f + (face % 3) * 112.0f;
+            const float y = 16.0f + (face / 3) * 112.0f;
+            const float dir = (face & 1) ? -1.0f : 1.0f;
+            const float u = face < 2 ? dir : 0.0f;
+            const float v = face >= 2 && face < 4 ? dir : 0.0f;
+            const float w = face >= 4 ? dir : 0.0f;
+            struct Vertex { float x, y, z, rhw, u, v, w; } verts[] = {
+                {x, y, 0.5f, 1, u, v, w}, {x + 96, y, 0.5f, 1, u, v, w},
+                {x + 96, y + 96, 0.5f, 1, u, v, w}, {x, y + 96, 0.5f, 1, u, v, w}
+            };
+            ok = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, verts, sizeof(Vertex))) && ok;
+        }
+        ok = SUCCEEDED(dev->EndScene()) && ok;
+    } else ok = false;
+    ok = SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) && ok;
+    for (UINT face = 0; face < 6 && ok; ++face) {
+        int r = 0, g = 0, b = 0;
+        ok = sample_bb(dev, 64 + (face % 3) * 112, 64 + (face / 3) * 112, &r, &g, &b) &&
+             abs(r - (int)((colors[face] >> 16) & 255)) <= 4 &&
+             abs(g - (int)((colors[face] >> 8) & 255)) <= 4 &&
+             abs(b - (int)(colors[face] & 255)) <= 4;
+        if (!ok) printf("Cube format %08lx face %u: (%d,%d,%d)\n", (DWORD)format, face, r, g, b);
+    }
+    dev->SetTexture(0, NULL);
+    cube->Release();
+    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
+    printf("Cube format %08lx: %s\n", (DWORD)format, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcA(h, m, w, l);
@@ -555,8 +641,13 @@ int main(int argc, char **argv) {
     printf("Test8(SM3.0-texld): tl=(%d,%d,%d) tr=(%d,%d,%d) bl=(%d,%d,%d) br=(%d,%d,%d) %s\n",
            r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4, ok8 ? "PASS" : "FAIL");
 
-    int passed = (ok1?1:0)+(ok2?1:0)+(ok3?1:0)+(ok4?1:0)+(ok5?1:0)+(ok6?1:0)+(ok7?1:0)+(ok8?1:0);
-    printf("SUMMARY: %d/8 PASS\n", passed);
+    const bool cubeRGBA = test_cube(dev, D3DFMT_A8R8G8B8);
+    const bool cubeDXT1 = test_cube(dev, D3DFMT_DXT1);
+    const bool cubeDXT3 = test_cube(dev, D3DFMT_DXT3);
+    const bool ok9 = cubeRGBA && cubeDXT1 && cubeDXT3;
+
+    int passed = (ok1?1:0)+(ok2?1:0)+(ok3?1:0)+(ok4?1:0)+(ok5?1:0)+(ok6?1:0)+(ok7?1:0)+(ok8?1:0)+(ok9?1:0);
+    printf("SUMMARY: %d/9 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -580,5 +671,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 8) ? 0 : 5;
+    return (passed == 9) ? 0 : 5;
 }

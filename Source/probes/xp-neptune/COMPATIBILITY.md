@@ -27,7 +27,7 @@ XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpn
 | Direct3D 9 / 9.0c | 应用局部 D3D9 子集 | 通过固定功能预变换顶点、WVP/顶点缓冲与深度遮挡、SM2.0 VS/PS、二维纹理与 triangle fan、alpha 混合/测试与 scissor、从描述符创建的纹理 render target 与索引绘制、固定功能光照、SM3.0 VS/PS 与纹理采样/常量乘法 |
 | OpenGL 1.1–2.1 | 1.1 软件路径实测，2.1 硬件路径未接入 | XP 副本的双缓冲窗口 WGL 探针返回 Microsoft Corporation、GDI Generic、1.1.0，像素格式为 PFD_GENERIC_FORMAT，PFD_GENERIC_ACCELERATED 未置位。未来的硬件路径须同时验证像素格式、渲染器、版本及宿主 GPU 活动。参见 [Microsoft OpenGL](https://learn.microsoft.com/en-us/windows/win32/opengl/opengl)和 [像素格式标志](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-pixelformatdescriptor)。 |
 
-八项渲染测试覆盖特定状态、资源和 shader。现有 `GetDeviceCaps` 返回静态声明。源码中的多个 `CheckDevice*` 接口无条件返回成功，cube/volume 纹理、独立 render target 创建、`GetRenderTargetData`、query、额外交换链和多种 surface 拷贝缺实现，MSAA 查询只接受 NONE，Reset 仅重置状态。现阶段不能据此宣称完整的 SM3.0、D3D9.0c 或实游戏兼容。优先让 caps 与格式检查反映真实能力，再用用例逐项扩展。参见 [应用局部 D3D9 实现](xpd3d9.cpp)。
+八项渲染测试覆盖特定状态、资源和 shader。现有 `GetDeviceCaps` 返回静态声明。源码中的多个 `CheckDevice*` 接口无条件返回成功，volume 纹理、cube render target、独立 render target 创建、`GetRenderTargetData`、query、额外交换链和多种 surface 拷贝缺实现，MSAA 查询只接受 NONE，Reset 仅重置状态。现阶段不能据此宣称完整的 SM3.0、D3D9.0c 或实游戏兼容。优先让 caps 与格式检查反映真实能力，再用用例逐项扩展。参见 [应用局部 D3D9 实现](xpd3d9.cpp)。
 
 ## 3DMark 测试定位
 
@@ -40,7 +40,11 @@ XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpn
 
 DirectX 9.0c 是 runtime 版本。同一个 runtime 可以服务不同能力等级的设备，shader 版本、格式和操作由设备逐项报告。03 和 06 的场景、API 调用及资源需求各异，应分别记录设备探测、首帧、完整子测试与得分。XP SP3 已有 9.0c 核心，单独安装旧版 D3DX 等可选组件可以补齐 DLL 依赖。参见 [Microsoft DirectX 安装说明](https://learn.microsoft.com/en-us/windows/desktop/DxTechArts/directx-setup-for-game-developers)、[UL 历史基准](https://benchmarks.ul.com/legacy-benchmarks)、[03 白皮书](https://benchmarks.ul.com/downloads/3DMark03_Whitepaper.pdf)及 [06 白皮书](https://benchmarks.ul.com/downloads/3DMark06_Whitepaper.pdf)。
 
-3DMark03 在应用目录放入 Neptune DLL 后仍把四项图形测试标为不支持。调查时从同一个命令提示符设置 `VAG_XPD3D9_TRACE`，值为可写的本地日志绝对路径，再启动 3DMark03。重新编译的应用局部 DLL 会记录 `Direct3DCreate9` 的调用进程和模块路径、适配器模式、能力与格式查询以及设备创建结果。用实际调用记录确定下一项缺失能力。
+3DMark03 启动日志确认 `Direct3DCreate9` 来自应用目录中的 Neptune DLL。程序查询 DXT1 和 DXT3 立方体纹理格式，弹出缺少立方体纹理的警告，随后四项游戏测试均显示不支持。该次启动日志没有 `CreateDevice` 调用。
+
+现已加入可采样立方体纹理，支持 A8R8G8B8、X8R8G8B8、DXT1 和 DXT3。通过 Neptune 创建带六个切片的 D3D11 Texture2D，按面和 mip 上传，使用 cube SRV 采样。XP SP3 / DXMT 副本新增用例验证了 A8R8G8B8、DXT1、DXT3 的六个方向及 mip 1，原八项回归通过，总计 9/9。Cube render target、自动生成 mip 和 3DMark03 场景仍待验证。
+
+再试 3DMark03 时，从同一个命令提示符将 `VAG_XPD3D9_TRACE` 设置为可写的本地日志绝对路径。重新编译的应用局部 DLL 会记录模块路径、适配器和设备创建查询，便于定位后续退出位置。
 
 ## 开源复用范围
 

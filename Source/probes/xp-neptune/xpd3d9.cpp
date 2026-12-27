@@ -1305,7 +1305,7 @@ public:
     UINT drawCount, presentCount;
     DWORD perfPresentTick;
     LARGE_INTEGER perfFrequency;
-    UINT perfDrawCalls;
+    UINT perfDrawCalls, perfFloatUploads, perfUnchangedFloats;
     PerfSamples perfDraw, perfEnqueue, perfPresent, perfFlushWait;
     UINT64 lastIlDeclHash, lastIlSigHash;
     ULONGLONG lastIlId;
@@ -1969,9 +1969,16 @@ public:
         *ppVS = curVS; if (curVS) curVS->AddRef(); return D3D_OK;
     }
     STDMETHOD(SetVertexShaderConstantF)(UINT start, const float *pData, UINT vec4Count) {
-        if (!pData || start + vec4Count > TR9_MAX_VS_CONST_F) return D3DERR_INVALIDCALL;
-        if (vec4Count == 0) return D3D_OK;
-        memcpy(&vsConstF[start * 4], pData, vec4Count * 16);
+        if (!pData || start > TR9_MAX_VS_CONST_F || vec4Count > TR9_MAX_VS_CONST_F - start)
+            return D3DERR_INVALIDCALL;
+        if (!vec4Count) return D3D_OK;
+        const UINT bytes = vec4Count * 16;
+        FLOAT *dest = &vsConstF[start * 4];
+        if (memcmp(dest, pData, bytes) == 0) {
+            if (perfFrequency.QuadPart) ++perfUnchangedFloats;
+            return D3D_OK;
+        }
+        memcpy(dest, pData, bytes);
         UINT end = start + vec4Count;
         if (vsConstDirtyStart >= vsConstDirtyEnd) {
             vsConstDirtyStart = start;
@@ -2063,9 +2070,16 @@ public:
         *ppPS = curPS; if (curPS) curPS->AddRef(); return D3D_OK;
     }
     STDMETHOD(SetPixelShaderConstantF)(UINT start, const float *pData, UINT vec4Count) {
-        if (!pData || start + vec4Count > TR9_MAX_PS_CONST_F) return D3DERR_INVALIDCALL;
-        if (vec4Count == 0) return D3D_OK;
-        memcpy(&psConstF[start * 4], pData, vec4Count * 16);
+        if (!pData || start > TR9_MAX_PS_CONST_F || vec4Count > TR9_MAX_PS_CONST_F - start)
+            return D3DERR_INVALIDCALL;
+        if (!vec4Count) return D3D_OK;
+        const UINT bytes = vec4Count * 16;
+        FLOAT *dest = &psConstF[start * 4];
+        if (memcmp(dest, pData, bytes) == 0) {
+            if (perfFrequency.QuadPart) ++perfUnchangedFloats;
+            return D3D_OK;
+        }
+        memcpy(dest, pData, bytes);
         UINT end = start + vec4Count;
         if (psConstDirtyStart >= psConstDirtyEnd) {
             psConstDirtyStart = start;
@@ -2626,6 +2640,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
       drawCount(0), presentCount(0), perfPresentTick(0), perfDrawCalls(0),
+      perfFloatUploads(0), perfUnchangedFloats(0),
       lastIlDeclHash(0), lastIlSigHash(0), lastIlId(0),
       vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE),
       vsConstDirtyStart(0), vsConstDirtyEnd(TR9_MAX_VS_CONST_F),
@@ -3370,7 +3385,11 @@ BOOL XpD3D9Device::PrepareDraw() {
         }
         progVS = &curVS->sh;
         if (vsConstDirtyStart < vsConstDirtyEnd) {
-            npt11_update_cb(&npt, cbVSFloat, vsConstF, sizeof(vsConstF));
+            if (!npt11_update_cb(&npt, cbVSFloat, vsConstF, sizeof(vsConstF))) {
+                trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: VS float constants\n");
+                return FALSE;
+            }
+            if (perfFrequency.QuadPart) ++perfFloatUploads;
             vsConstDirtyStart = vsConstDirtyEnd = 0;
         }
         if (vsIntBoolDirty) {
@@ -3563,7 +3582,11 @@ BOOL XpD3D9Device::PrepareDraw() {
             curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
         }
         if (psConstDirtyStart < psConstDirtyEnd) {
-            npt11_update_cb(&npt, cbPSFloat, psConstF, sizeof(psConstF));
+            if (!npt11_update_cb(&npt, cbPSFloat, psConstF, sizeof(psConstF))) {
+                trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: PS float constants\n");
+                return FALSE;
+            }
+            if (perfFrequency.QuadPart) ++perfFloatUploads;
             psConstDirtyStart = psConstDirtyEnd = 0;
         }
         if (psIntBoolDirty) {
@@ -4017,12 +4040,15 @@ void XpD3D9Device::TracePresentedFrame()
             const double usPerTick = 1000000.0 / (double)perfFrequency.QuadPart;
             _snprintf(details, sizeof(details) - 1,
                       " draw_calls=%u draw_samples=%u draw_sample_us=%.1f enqueue_samples=%u enqueue_sample_us=%.1f"
-                      " present_calls=%u present_us=%.1f flush_wait_calls=%u flush_wait_us=%.1f flush_wait_max_us=%.1f",
+                      " present_calls=%u present_us=%.1f flush_wait_calls=%u flush_wait_us=%.1f flush_wait_max_us=%.1f"
+                      " float_uploads=%u unchanged_float_sets=%u",
                       perfDrawCalls, perfDraw.count, perfDraw.ticks * usPerTick, perfEnqueue.count,
                       perfEnqueue.ticks * usPerTick, perfPresent.count, perfPresent.ticks * usPerTick,
-                      perfFlushWait.count, perfFlushWait.ticks * usPerTick, perfFlushWait.maxTicks * usPerTick);
+                      perfFlushWait.count, perfFlushWait.ticks * usPerTick, perfFlushWait.maxTicks * usPerTick,
+                      perfFloatUploads, perfUnchangedFloats);
             details[sizeof(details) - 1] = '\0';
             perfDrawCalls = 0;
+            perfFloatUploads = perfUnchangedFloats = 0;
             memset(&perfDraw, 0, sizeof(perfDraw));
             memset(&perfEnqueue, 0, sizeof(perfEnqueue));
             memset(&perfPresent, 0, sizeof(perfPresent));

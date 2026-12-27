@@ -1247,7 +1247,7 @@ int main(int argc, char **argv) {
     }
     passed += (ok14 ? 1 : 0);
 
-    /* ---- Test 15: D3DBLEND_DESTCOLOR without SeparateAlpha + full CB upload ---- */
+    /* ---- Test 15: D3DBLEND_DESTCOLOR and changed/repeated float constants ---- */
     bool ok15 = false;
     {
         if (vs2 && ps2) {
@@ -1260,7 +1260,10 @@ int main(int argc, char **argv) {
                 { -1.0f, -1.0f, 0.5f, 0xFFFFFFFFu },
             };
             static const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            static const float tint[4]  = { 0.5f, 1.0f, 0.5f, 1.0f };
+            static const float tints[2][4] = {
+                { 0.5f, 1.0f, 0.5f, 1.0f }, { 1.0f, 0.5f, 1.0f, 1.0f }
+            };
+            static const int expected[2][3] = { { 100, 100, 25 }, { 200, 50, 50 } };
             static const float dummy[4] = { 0.1f, 0.2f, 0.3f, 0.4f };
 
             dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
@@ -1277,23 +1280,30 @@ int main(int argc, char **argv) {
             dev->SetVertexShader(vs2);
             dev->SetPixelShader(ps2);
             dev->SetVertexShaderConstantF(0, zero4, 1);
-            dev->SetPixelShaderConstantF(0, tint, 1);
             dev->SetPixelShaderConstantF(4, dummy, 1);
 
-            /* dst=(200,100,50) * src=(0.5,1.0,0.5) => (100,100,25) */
-            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFFC86432u, 1.0f, 0);
-            dev->BeginScene();
             dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
-            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v15, sizeof(v15[0]));
-            dev->EndScene();
-            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-            dev->Present(NULL, NULL, NULL, NULL);
+            ok15 = true;
+            for (UINT pass = 0; pass < 3; ++pass) {
+                const UINT tint = pass == 2 ? 1 : 0;
+                // Writing an identical value must preserve any pending upload.
+                ok15 = SUCCEEDED(dev->SetPixelShaderConstantF(0, tints[tint], 1)) && ok15;
+                ok15 = SUCCEEDED(dev->SetPixelShaderConstantF(0, tints[tint], 1)) && ok15;
+                dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFFC86432u, 1.0f, 0);
+                dev->BeginScene();
+                ok15 = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v15, sizeof(v15[0]))) && ok15;
+                dev->EndScene();
+                ok15 = SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) && ok15;
 
-            int r, g, b;
-            sample_bb(dev, 192, 192, &r, &g, &b);
-            ok15 = (r >= 85 && r <= 115 && g >= 85 && g <= 115 && b >= 15 && b <= 38);
-            printf("Test15(DestColorBlend+FullCB): rgb=(%d,%d,%d) %s\n",
-                   r, g, b, ok15 ? "PASS" : "FAIL");
+                int r = 0, g = 0, b = 0;
+                const bool matches = sample_bb(dev, 192, 192, &r, &g, &b) &&
+                    abs(r - expected[tint][0]) <= 15 && abs(g - expected[tint][1]) <= 15 &&
+                    abs(b - expected[tint][2]) <= 13;
+                ok15 = ok15 && matches;
+                printf("Test15(DestColorBlend+FullCB) pass %u: rgb=(%d,%d,%d) %s\n",
+                       pass + 1, r, g, b, matches ? "PASS" : "FAIL");
+            }
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
         } else {
             printf("Test15(DestColorBlend+FullCB): vs2/ps2 missing FAIL\n");
         }

@@ -51,6 +51,28 @@ static void trace_limited(UINT *counter, UINT limit, const char *format, ...)
     trace_adapter("%s", buf);
 }
 
+static const char *perf_trace_path()
+{
+    static char path[MAX_PATH];
+    static bool checked = false;
+    if (!checked) {
+        const DWORD length = GetEnvironmentVariableA("VAG_XPD3D9_PERF", path, MAX_PATH);
+        if (!length || length >= MAX_PATH) path[0] = '\0';
+        checked = true;
+    }
+    return path;
+}
+
+static void trace_perf(const char *event, DWORD tick, UINT presents, UINT draws)
+{
+    const char *path = perf_trace_path();
+    if (!path[0]) return;
+    FILE *file = fopen(path, "a");
+    if (!file) return;
+    fprintf(file, "[perf] %s tick=%lu presents=%u draws=%u\n", event, tick, presents, draws);
+    fclose(file);
+}
+
 static const char *g_lastApi = "init";
 static UINT g_lastTexW = 0, g_lastTexH = 0, g_lastTexLvls = 0;
 static DWORD g_lastTexFmt = 0, g_lastTexUsage = 0;
@@ -1255,6 +1277,7 @@ public:
     StateCacheEntry sampCache[XP_SAMP_CACHE_CAP]; UINT nSamp;
     UINT traceVsCount, tracePsCount, tracePrepFailCount, traceNotImplCount, traceDrawFailCount, traceIntBoolCount, traceVdeclCount;
     UINT drawCount, presentCount;
+    DWORD perfPresentTick;
     UINT64 lastIlDeclHash, lastIlSigHash;
     ULONGLONG lastIlId;
 
@@ -1349,6 +1372,7 @@ public:
     }
     bool presentLogged, presentFailureLogged;
     STDMETHOD(Present)(const RECT *, const RECT *, HWND hDest, const RGNDATA *);
+    void TracePresentedFrame();
     STDMETHOD(GetBackBuffer)(UINT, UINT, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **ppBB) {
         if (!ppBB) return D3DERR_INVALIDCALL;
         *ppBB = new XpBackbufSurface(this);
@@ -1431,6 +1455,8 @@ public:
         if (usage & D3DUSAGE_RENDERTARGET)
             trace_adapter("CreateCubeTexture OK edge=%u lvls=%u usage=0x%lx fmt=%u\n",
                           edge, tex->levels, usage, (unsigned)format);
+        if ((usage & D3DUSAGE_RENDERTARGET) && perf_trace_path()[0])
+            trace_perf("cube_rt", GetTickCount(), presentCount, drawCount);
         *out = static_cast<IDirect3DCubeTexture9 *>(tex);
         return D3D_OK;
     }
@@ -2566,7 +2592,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
       curIB(NULL),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
-      drawCount(0), presentCount(0),
+      drawCount(0), presentCount(0), perfPresentTick(0),
       lastIlDeclHash(0), lastIlSigHash(0), lastIlId(0),
       vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE),
       vsConstDirtyStart(0), vsConstDirtyEnd(TR9_MAX_VS_CONST_F),
@@ -2645,6 +2671,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     (void)InitDirectScanout();
     InitDefaults();
     ResetBoundState();
+    if (perf_trace_path()[0]) trace_perf("device_ready", GetTickCount(), 0, 0);
     trace_adapter("Device ready %ux%u abi=%lu windowed=%d directScanout=%d hostmem=%lu bytes readback=%lu bytes\n",
                   width, height, npt.abi_version, windowed, directScanout, npt.hostmem_size, npt.read_size);
     ok = TRUE;
@@ -3915,6 +3942,16 @@ BOOL XpD3D9Device::ReadbackBackbuffer() {
     return npt11_map_read_tex2d(&npt, stgTex, width, height, lastFrame, &pitch);
 }
 
+void XpD3D9Device::TracePresentedFrame()
+{
+    if (!perf_trace_path()[0]) return;
+    const DWORD tick = GetTickCount();
+    if (!perfPresentTick || tick - perfPresentTick >= 5000) {
+        trace_perf("present", tick, presentCount, drawCount);
+        perfPresentTick = tick;
+    }
+}
+
 STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const RGNDATA *) {
     g_lastApi = "Present";
     ++presentCount;
@@ -3940,6 +3977,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
             ReleaseDirectScanout();
         } else {
             scanoutCur = idx ^ 1u;
+            TracePresentedFrame();
             return D3D_OK;
         }
     }
@@ -3979,6 +4017,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
             ReleaseDC(target, hdc);
         }
     }
+    TracePresentedFrame();
     return D3D_OK;
 }
 
@@ -4088,6 +4127,11 @@ public:
 extern "C" IDirect3D9 * WINAPI Direct3DCreate9(UINT sdk)
 {
     static BOOL s_crashHooked = FALSE;
+    static bool perfStarted = false;
+    if (!perfStarted && perf_trace_path()[0]) {
+        trace_perf("runtime", GetTickCount(), 0, 0);
+        perfStarted = true;
+    }
     char traceEnv[MAX_PATH] = { 0 };
     if (!s_crashHooked && GetEnvironmentVariableA("VAG_XPD3D9_TRACE", traceEnv, MAX_PATH) > 0) {
         SetUnhandledExceptionFilter(xp_crash_filter);

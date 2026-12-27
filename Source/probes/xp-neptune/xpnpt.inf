@@ -28,14 +28,14 @@ xpnpt.sys=1
 %Title%=Probe,PCI\VEN_1AF4&DEV_1050
 %TitleNonVga%=Probe,PCI\VEN_1AF4&DEV_1050&CC_0380
 
-[Probe.NT]
+[Probe]
 CopyFiles=DriverFiles
 
 [DriverFiles]
 vagvbe.sys,,,2
 xpnpt.sys,,,2
 
-[Probe.NT.SoftwareSettings]
+[Probe.SoftwareSettings]
 AddReg=VagVbe_SoftwareDeviceSettings
 
 [VagVbe_SoftwareDeviceSettings]
@@ -46,13 +46,13 @@ HKR,, DefaultSettings.YResolution, 0x00010001, 800
 HKR,, DefaultSettings.BitsPerPel,  0x00010001, 32
 HKR,, DefaultSettings.VRefresh,    0x00010001, 60
 
-[Probe.NT.HW]
+[Probe.HW]
 AddReg=Probe_HW_AddReg
 
 [Probe_HW_AddReg]
 HKR,, LowerFilters, 0x00010000, xpnpt
 
-[Probe.NT.Services]
+[Probe.Services]
 AddService=vagvbe,0x00000002,VagVbe_Service
 AddService=xpnpt,0x00000000,XpNpt_Service
 

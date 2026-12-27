@@ -335,15 +335,20 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
             continue;
         }
         if (IsVirtioVga) {
-            /* Single-GPU virtio-vga-gl: pick the FIRST 1 MiB..32 MiB memory BAR
-             * (BAR0 = VGA LFB), never BAR4 (64 MiB+ VirtIO hostmem), and never
-             * map BAR2 as VGA MMIO (use Bochs DISPI I/O ports 0x01CE/0x01CF). */
+            /* Single-GPU virtio-vga-gl: BAR0 is 1..32 MiB VGA LFB (8 MiB),
+             * BAR1 is 4 KiB Bochs VGA MMIO (+0x500 DISPI), BAR2 is 16 KiB
+             * VirtIO PCI caps (skip!), BAR4 is 64 MiB+ VirtIO hostmem (skip!). */
             if (!FoundFb &&
                 AccessRanges[i].RangeLength >= 0x100000U &&
                 AccessRanges[i].RangeLength <= 0x2000000U) {
                 Ext->FbPhysAddr = AccessRanges[i].RangeStart;
                 Ext->FbBarLength = AccessRanges[i].RangeLength;
                 FoundFb = TRUE;
+            } else if (!FoundMmio &&
+                       AccessRanges[i].RangeLength == 0x1000U) {
+                MmioPhys = AccessRanges[i].RangeStart;
+                MmioLen = AccessRanges[i].RangeLength;
+                FoundMmio = TRUE;
             }
         } else if (AccessRanges[i].RangeLength >= 0x100000U) {
             /* BAR0: Linear framebuffer (>= 1 MiB); pick the largest memory BAR. */

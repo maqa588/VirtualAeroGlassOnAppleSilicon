@@ -644,7 +644,7 @@ int main(int argc, const char *argv[]) {
             EXPECT(VIMWindowsDefaultVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64"}, hm) == 2048, "Vista x64 default VRAM capped at 2048");
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @4096}, hm) == 2048, "Vista x64 explicit 4096 VRAM clamped to 2048");
             EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"vista", @{@"GuestArch": @"x64", @"WindowsVRAMMiB": @8192}, hm) == 2048, "Vista x64 explicit 8192 VRAM clamped to 2048");
-            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}, hm) == 2048, "XP x64 max VRAM capped at 2048");
+            EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"winxp", @{@"GuestArch": @"x64", @"GuestBuild": @"3790"}, hm) == 64, "XP x64 retains its existing 64 MiB aperture");
             EXPECT(VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64", @"GuestBuild": @"7000"}, hm) == expMax64, "Win7 Beta 7000 x64 unlocks high VRAM");
 
             // 64-bit Win7+ max & default depend ONLY on host physical RAM (NOT guest MemoryMiB!).
@@ -678,6 +678,20 @@ int main(int argc, const char *argv[]) {
         EXPECT([rpVRAM[@"MaxVRAMMiB"] unsignedIntegerValue] == VIMWindowsMaxVRAMMiBForHostMemory(@"win7", @{@"GuestArch": @"x64"}, liveHostMiB), "ResolvedProfile MaxVRAMMiB matches host memory");
         EXPECT([rpVRAM[@"EffectiveVRAMMiB"] unsignedIntegerValue] == VIMWindowsEffectiveVRAMMiB(@"win7", @{@"GuestArch": @"x64"}), "ResolvedProfile EffectiveVRAMMiB matches live effective VRAM");
         EXPECT([VIMWindowsHostMemArgument(2048) isEqual:@"2G"], "hostmem 2G");
+        EXPECT([VIMWindowsHostMemArgument(64) isEqual:@"64M"], "legacy default hostmem");
+        EXPECT([VIMWindowsHostMemArgument(256) isEqual:@"256M"], "legacy hostmem 256M");
+        EXPECT([VIMWindowsHostMemArgument(512) isEqual:@"512M"], "legacy hostmem 512M");
+        EXPECT([VIMWindowsHostMemArgument(1024) isEqual:@"1G"], "legacy hostmem 1G");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @1024, @"WindowsVRAMMiB": @2048}, 8192) == 64,
+               "old XP 2G setting retains its launch aperture");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @1024, @"WindowsVRAMMiB": @256}, 8192) == 256,
+               "XP uses selected 256 MiB aperture");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @2048, @"WindowsVRAMMiB": @1024}, 8192) == 1024,
+               "2 GiB XP guest can use 1 GiB aperture");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @3072, @"WindowsVRAMMiB": @1024}, 8192) == 512,
+               "3 GiB XP guest preserves below-4G space for the control BAR");
+        EXPECT(VIMWindowsEffectiveVRAMMiBForHostMemory(@"winxp", @{@"MemoryMiB": @3520, @"WindowsVRAMMiB": @1024}, 8192) == 256,
+               "near-max XP RAM caps the aperture at 256 MiB");
         EXPECT([VIMWindowsHostMemArgument(4096) isEqual:@"4G"], "hostmem 4G");
         EXPECT([VIMWindowsHostMemArgument(8192) isEqual:@"8G"], "hostmem 8G");
         NSArray *g2 = @[@"-global", @"i440FX-pcihost.pci-hole64-size=4G"];

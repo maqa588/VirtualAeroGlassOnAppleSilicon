@@ -35051,6 +35051,24 @@
         }
       }
     },
+    "settings.vram.hint-pre-wddm" : {
+      "comment" : "VIMMachineSettings.m: pre-WDDM VirtIO-GPU aperture hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-GPU shared-memory aperture. Available sizes depend on guest RAM and the 32-bit PCI address window."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "VirtIO-GPU 共享内存窗口。可选大小取决于虚拟机内存及 32 位 PCI 地址空间。"
+          }
+        }
+      }
+    },
     "settings.vram.hint-x86" : {
       "comment" : "VIMMachineSettings.m: 32-bit Windows VRAM hint",
       "extractionState" : "manual",
@@ -36001,6 +36019,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "安装更新…"
+          }
+        }
+      }
+    },
+    "session.perf.gpu-neptune-legacy-aperture" : {
+      "comment" : "VIMSession.m: Performance monitor GPU detail for pre-WDDM aperture",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · %@ shared-memory aperture"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · %@ 共享内存窗口"
           }
         }
       }

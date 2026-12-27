@@ -1155,10 +1155,10 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
                 NSPopUpButton *vramPopup=[NSPopUpButton new];
                 vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
-                for(NSNumber *mib in @[@2048,@4096,@8192]) {
+                NSArray<NSNumber *> *tiers=winCaps.hasWDDM?@[@2048,@4096,@8192]:@[@64,@256,@512,@1024];
+                for(NSNumber *mib in tiers) {
                     if(mib.unsignedIntegerValue>maxVRAM)continue;
-                    NSUInteger gb=mib.unsignedIntegerValue/1024;
-                    [vramPopup addItemWithTitle:[NSString stringWithFormat:@"%lu GB",(unsigned long)gb]];
+                    [vramPopup addItemWithTitle:VIMWindowsVRAMLabel(mib.unsignedIntegerValue)];
                     vramPopup.lastItem.representedObject=mib;
                 }
                 vramPopup.autoenablesItems=NO;
@@ -1180,9 +1180,11 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                         [vramPopup selectItemAtIndex:vramPopup.numberOfItems-1];
                     }
                 }
-                vramPopup.enabled=winCaps.is64Bit&&maxVRAM>2048;
+                vramPopup.enabled=vramPopup.numberOfItems>1;
                 vramPopup.target=self;vramPopup.action=@selector(windowsVRAMChanged:);
-                NSString *vramHintText=!winCaps.is64Bit
+                NSString *vramHintText=!winCaps.hasWDDM
+                    ?VIMLocalized(@"settings.vram.hint-pre-wddm", @"VirtIO-GPU shared-memory aperture. Available sizes depend on guest RAM and the 32-bit PCI address window.")
+                    :!winCaps.is64Bit
                     ?VIMLocalized(@"settings.vram.hint-x86", @"32-bit Windows is limited to 2 GB VRAM.")
                     :(maxVRAM<=2048
                         ?VIMLocalized(@"settings.vram.hint-vista", @"Windows Vista is limited to 2 GB VRAM for Aero Glass compatibility.")

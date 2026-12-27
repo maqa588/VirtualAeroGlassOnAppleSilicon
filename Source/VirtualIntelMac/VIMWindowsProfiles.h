@@ -850,6 +850,15 @@ static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable 
                                                            NSDictionary * _Nullable config,
                                                            NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasWDDM) {
+        // Legacy Neptune's PCI register and shared-memory BARs must fit below
+        // 4 GiB. Keep headroom for VGA and the chipset's reserved ranges.
+        if (caps.is64Bit) return 64; // Keep the unqualified legacy x64 launch unchanged.
+        NSUInteger ram = [config[@"MemoryMiB"] unsignedIntegerValue];
+        if (ram > 3072) return 256;
+        if (ram > 2048) return 512;
+        return 1024;
+    }
     if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
@@ -858,21 +867,23 @@ static inline NSUInteger VIMWindowsMaxVRAMMiBForHostMemory(NSString * _Nullable 
 
 /// Default Windows Neptune VRAM (MiB) derived from guest architecture, build,
 /// and host physical memory (independent of guest RAM):
-/// - All 32-bit x86 guests and Windows Vista / earlier (`build < 7000`) default to 2048 MiB.
+/// - Pre-WDDM Windows defaults to a 64 MiB aperture.
+/// - WDDM x86 and Windows Vista / earlier WDDM builds default to 2048 MiB.
 /// - 64-bit Windows 7+ guests on <= 8 GiB Macs (`hostMemoryMiB <= 8192`) default to 2048 MiB.
 /// - 64-bit Windows 7+ guests on > 8 GiB Macs (`hostMemoryMiB > 8192`) default to 4096 MiB.
 static inline NSUInteger VIMWindowsDefaultVRAMMiBForHostMemory(NSString * _Nullable guest,
                                                                NSDictionary * _Nullable config,
                                                                NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasWDDM) return 64;  // Keep the historical legacy aperture.
     if (!caps.is64Bit || !VIMWindowsVersionAtLeastBuild(caps.version, VIMWindowsBuildWin7HighVRAM)) {
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 2048 : 4096;
 }
 
-/// Effective Windows Neptune VRAM (MiB) for a given host physical memory: `2048`,
-/// `4096`, or `8192`.
+/// Effective Windows Neptune aperture in MiB.
+/// - Pre-WDDM Windows uses 64, 256, 512 or 1024 MiB subject to guest RAM.
 /// - Always enforces 2048 MiB ceiling on 32-bit x86 guests regardless of config/env.
 /// - Explicit `VIM_WINDOWS_VRAM_MIB` developer env override (`2048`/`4096`/`8192`)
 ///   is honored on 64-bit guests (clamped only by 32-bit `2048` / `8192` max).
@@ -883,6 +894,15 @@ static inline NSUInteger VIMWindowsEffectiveVRAMMiBForHostMemory(NSString * _Nul
                                                                  NSDictionary * _Nullable config,
                                                                  NSUInteger hostMemoryMiB) {
     VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.hasWDDM) {
+        NSUInteger configured = 0;
+        if (VIMWindowsExtractIntegerNumber(config[@"WindowsVRAMMiB"], 64, 1024, &configured) &&
+            (configured == 64 || configured == 256 || configured == 512 || configured == 1024)) {
+            return MIN(configured, VIMWindowsMaxVRAMMiBForHostMemory(guest, config, hostMemoryMiB));
+        }
+        // Earlier builds stored 2048 but launched XP with a 64 MiB aperture.
+        return VIMWindowsDefaultVRAMMiBForHostMemory(guest, config, hostMemoryMiB);
+    }
     if (!caps.is64Bit) {
         return 2048;
     }
@@ -908,10 +928,15 @@ static inline NSUInteger VIMWindowsEffectiveVRAMMiB(NSString * _Nullable guest, 
     return VIMWindowsEffectiveVRAMMiBForHostMemory(guest, config, VIMWindowsHostPhysicalMemoryMiB());
 }
 
-/// Returns QEMU `hostmem=` token (`@"2G"`, `@"4G"`, or `@"8G"`).
+/// Formats the selected VirtIO-GPU aperture for QEMU.
 static inline NSString *VIMWindowsHostMemArgument(NSUInteger vramMiB) {
-    NSUInteger gib = (vramMiB == 8192) ? 8 : ((vramMiB == 4096) ? 4 : 2);
-    return [NSString stringWithFormat:@"%luG", (unsigned long)gib];
+    if (vramMiB < 1024) return [NSString stringWithFormat:@"%luM", (unsigned long)vramMiB];
+    return [NSString stringWithFormat:@"%luG", (unsigned long)(vramMiB / 1024)];
+}
+
+static inline NSString *VIMWindowsVRAMLabel(NSUInteger vramMiB) {
+    if (vramMiB < 1024) return [NSString stringWithFormat:@"%lu MB", (unsigned long)vramMiB];
+    return [NSString stringWithFormat:@"%lu GB", (unsigned long)(vramMiB / 1024)];
 }
 
 /// Computes the i440FX (`pc`) 64-bit PCI hole size in GiB (`next_pow2(hostmem) * 2`,

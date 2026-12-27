@@ -2598,8 +2598,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             // Pin virtio-vga-gl to PCI slot 00:02.0 (matching -vga std) so
             // piix3-usb-uhci (usb-kbd/usb-tablet), rtl8139, and AC97 keep
             // their exact original PCI slot numbers on pre-WDDM XP guests.
-            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,addr=0x2,hostmem=64M,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
-                (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,addr=0x2,hostmem=%@,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
+                VIMWindowsHostMemArgument(winVRAMMiB),(unsigned long)initialPixels.width,
+                (unsigned long)initialPixels.height,initialRefreshMHz]]];
             self.lastRequestedSize=initialPixels;
         }
         [baseArguments addObjectsFromArray:VIMWindowsUSBTopologyArgumentsForConfiguration(self.machine.guest,config)];
@@ -9837,8 +9838,12 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             NSString *gpuName=[activeBackend isEqual:@"d3dmetal"]
                 ?@"Neptune VirtIO-GPU (D3DMetal)"
                 :@"Neptune VirtIO-GPU (DXMT)";
-            NSUInteger vramGiB=(self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration))/1024;
-            self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-detail-vram", @"%@ · D3D8–D3D11 / Aero Glass · %lu GB VRAM"),gpuName,(unsigned long)vramGiB];
+            NSUInteger vramMiB=self.launchedWindowsVRAMMiB?:VIMWindowsEffectiveVRAMMiB(self.machine.guest,self.machine.configuration);
+            if([self usesLegacyNeptuneDisplay]) {
+                self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-legacy-aperture", @"%@ · %@ shared-memory aperture"),gpuName,VIMWindowsVRAMLabel(vramMiB)];
+            } else {
+                self.perfGPULabel.stringValue=[NSString stringWithFormat:VIMLocalized(@"session.perf.gpu-neptune-detail-vram", @"%@ · D3D8–D3D11 / Aero Glass · %lu GB VRAM"),gpuName,(unsigned long)(vramMiB/1024)];
+            }
         }
     } else {
         NSString *gpuName=self.machine.preMetalGuest?@"OpenGL":@"Apple Metal PVG";

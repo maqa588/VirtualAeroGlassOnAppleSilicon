@@ -20,6 +20,7 @@ extern "C" {
 #define NPT11_DXGI_R32G32_FLOAT       16UL
 #define NPT11_DXGI_R8G8B8A8_UNORM     28UL
 #define NPT11_DXGI_R8G8B8A8_UINT      30UL
+#define NPT11_DXGI_R8G8B8A8_SNORM     31UL
 #define NPT11_DXGI_R16G16_FLOAT       34UL
 #define NPT11_DXGI_R16G16_UNORM       35UL
 #define NPT11_DXGI_R16G16_SNORM       37UL
@@ -27,6 +28,10 @@ extern "C" {
 #define NPT11_DXGI_R32_FLOAT          41UL
 #define NPT11_DXGI_R32_UINT           42UL
 #define NPT11_DXGI_D24_UNORM_S8_UINT  45UL
+#define NPT11_DXGI_R8G8_UNORM         49UL
+#define NPT11_DXGI_R8G8_SNORM         51UL
+#define NPT11_DXGI_R16_FLOAT          54UL
+#define NPT11_DXGI_R16_UNORM          56UL
 #define NPT11_DXGI_R16_UINT           57UL
 #define NPT11_DXGI_R8_UNORM           61UL
 #define NPT11_DXGI_A8_UNORM           65UL
@@ -165,6 +170,9 @@ BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG mips,
                              ULONG cpu_access, ULONGLONG *out_id);
 BOOL npt11_create_cube(NPT11_CLIENT *c, ULONG edge, ULONG mips, ULONG format,
                        ULONGLONG *out_id);
+BOOL npt11_create_tex3d(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG d, ULONG mips,
+                        ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
+                        ULONG cpu_access, ULONG misc_flags, ULONGLONG *out_id);
 BOOL npt11_create_srv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
 BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
 BOOL npt11_create_rtv_mip(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
@@ -195,6 +203,9 @@ BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
                                     ULONG subres, ULONG w, ULONG h,
                                     ULONG row_pitch, const void *data,
                                     BOOL is_bc);
+BOOL npt11_update_tex3d_slice(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG subres,
+                              ULONG w_px, ULONG h_px, ULONG z_slice,
+                              ULONG row_pitch, const void *slice_data, BOOL is_bc);
 BOOL npt11_om_set_rt(NPT11_CLIENT *c, ULONGLONG rtv_id, ULONGLONG dsv_id);
 BOOL npt11_om_set_blend(NPT11_CLIENT *c, ULONGLONG bs_id, const float factor[4],
                         ULONG sample_mask);

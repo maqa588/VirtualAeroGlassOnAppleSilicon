@@ -678,6 +678,32 @@ BOOL npt11_create_cube(NPT11_CLIENT *c, ULONG edge, ULONG mips, ULONG format,
                               NPT11_BIND_SHADER_RESOURCE, 0, 6, 4, out_id);
 }
 
+BOOL npt11_create_tex3d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG d_px,
+                        ULONG mips, ULONG dxgi_fmt, ULONG usage,
+                        ULONG bind_flags, ULONG cpu_access, ULONG misc_flags,
+                        ULONGLONG *out_id)
+{
+    unsigned char buf[256];
+    WRITER w;
+    ULONGLONG id = alloc_id(c);
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_DEV, 3), NPT_CMD_FLAG_REPLY, c->dev_id);
+    w_ptr(&w, 1);
+    w_u32(&w, w_px);
+    w_u32(&w, h_px);
+    w_u32(&w, d_px ? d_px : 1UL);
+    w_u32(&w, mips ? mips : 1UL);
+    w_u32(&w, dxgi_fmt);
+    w_u32(&w, usage);
+    w_u32(&w, bind_flags);
+    w_u32(&w, cpu_access);
+    w_u32(&w, misc_flags);
+    w_count(&w, 0);
+    w_u64(&w, id);
+    if (!ring_sync_hr(c, &w)) return FALSE;
+    *out_id = id;
+    return TRUE;
+}
+
 BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG dxgi_fmt,
                         ULONG usage, ULONG bind_flags, ULONG cpu_access,
                         ULONGLONG *out_id)
@@ -1019,6 +1045,66 @@ BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
             upd.box_bottom = box_b < h_px ? box_b : h_px;
             upd.box_back = 1;
         }
+        upd.context_id = c->ctx_obj_id;
+        if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
+        if (!ring_write(c, src + src_off, strip_bytes)) return FALSE;
+        if (aligned > strip_bytes) {
+            if (!ring_write(c, zeros, aligned - strip_bytes)) return FALSE;
+        }
+        y = y_end;
+    }
+    return TRUE;
+}
+
+BOOL npt11_update_tex3d_slice(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG subres,
+                              ULONG w_px, ULONG h_px, ULONG z_slice,
+                              ULONG row_pitch, const void *slice_data, BOOL is_bc)
+{
+    const unsigned char *src = (const unsigned char *)slice_data;
+    ULONG y = 0;
+    ULONG max_units;
+    static const unsigned char zeros[8] = { 0 };
+
+    if (!w_px || !h_px || !row_pitch || !slice_data) return FALSE;
+    max_units = 32768UL / row_pitch;
+    if (max_units == 0) max_units = 1UL;
+
+    while (y < h_px) {
+        NPT_CMD_RES_UPDATE upd;
+        ULONG y_end, strip_bytes, aligned, src_off, box_b;
+        if (is_bc) {
+            ULONG total_rows_bc = (h_px + 3UL) & ~3UL;
+            ULONG step_rows = max_units * 4UL;
+            y_end = y + step_rows;
+            if (y_end > total_rows_bc) y_end = total_rows_bc;
+            src_off = (y / 4UL) * row_pitch;
+            strip_bytes = ((y_end - y) / 4UL) * row_pitch;
+            box_b = y_end;
+        } else {
+            y_end = y + max_units;
+            if (y_end > h_px) y_end = h_px;
+            src_off = y * row_pitch;
+            strip_bytes = (y_end - y) * row_pitch;
+            box_b = y_end;
+        }
+        aligned = (strip_bytes + 7UL) & ~7UL;
+        if (sizeof(upd) + aligned > RING_BUF_SIZE) return FALSE;
+        if (!ring_reserve(c, sizeof(upd) + aligned)) return FALSE;
+        memset(&upd, 0, sizeof(upd));
+        upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
+        upd.header.object_id = tex_id;
+        upd.header.cmd_size = sizeof(upd) + aligned;
+        upd.subresource = subres;
+        upd.row_pitch = row_pitch;
+        upd.depth_pitch = strip_bytes;
+        upd.byte_size = strip_bytes;
+        upd.has_box = 1;
+        upd.box_left = 0;
+        upd.box_right = w_px;
+        upd.box_top = y;
+        upd.box_bottom = box_b < h_px ? box_b : h_px;
+        upd.box_front = z_slice;
+        upd.box_back = z_slice + 1UL;
         upd.context_id = c->ctx_obj_id;
         if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
         if (!ring_write(c, src + src_off, strip_bytes)) return FALSE;

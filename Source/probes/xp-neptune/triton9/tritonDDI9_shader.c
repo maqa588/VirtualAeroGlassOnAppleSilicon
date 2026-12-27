@@ -108,6 +108,9 @@ typedef struct TR9_SH_CTX {
     UINT                  rP0;
     UINT                  rColorOut[4];
     UINT                  rTex1x[8];
+    UINT                  rTexM3x3;
+    UINT                  texmRow;
+    UINT                  texmRowReg[2];
     UINT                  rInputUnpack[16];
     UINT                  inputUnpackMask;
     UINT                  rFogOut;
@@ -418,6 +421,7 @@ BOOL tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode, UINT codeBytes)
              opcode == D3DSIO_TEXBEML || opcode == D3DSIO_TEXREG2AR ||
              opcode == D3DSIO_TEXREG2GB || opcode == D3DSIO_TEXREG2RGB ||
              opcode == D3DSIO_TEXM3x2TEX || opcode == D3DSIO_TEXM3x3TEX ||
+             opcode == D3DSIO_TEXM3x3SPEC || opcode == D3DSIO_TEXM3x3VSPEC ||
              opcode == D3DSIO_TEXDP3TEX) && len >= 2) {
             UINT dTok = pCode[idx + 1];
             UINT rn = d9_reg_num(dTok);
@@ -1010,7 +1014,8 @@ static void tr9_prescan_shader(TR9_SH_CTX *c)
                 (op == D3DSIO_TEX || op == D3DSIO_TEXBEM || op == D3DSIO_TEXBEML ||
                  op == D3DSIO_TEXREG2AR || op == D3DSIO_TEXREG2GB ||
                  op == D3DSIO_TEXREG2RGB || op == D3DSIO_TEXM3x2TEX ||
-                 op == D3DSIO_TEXM3x3TEX || op == D3DSIO_TEXDP3TEX)) {
+                 op == D3DSIO_TEXM3x3TEX || op == D3DSIO_TEXM3x3SPEC ||
+                 op == D3DSIO_TEXM3x3VSPEC || op == D3DSIO_TEXDP3TEX)) {
                 if (p < end) {
                     UINT rn = d9_reg_num(tok[p]);
                     if (rn < 16) c->samplerMask |= (1u << rn);
@@ -1308,6 +1313,48 @@ static void emit_sample(TR9_SH_CTX *c, UINT opcode, const TR9_D9_DST *d,
         UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_SAMPLE, dFl);
         emit_dst_operand(b, dT, dR, dM);
         sm4_op_src_mod(b, cT, cR, cS, cMod);
+        sm4_op_resource(b, sampler);
+        sm4_op_sampler(b, sampler);
+        sm4_end_ins(b, p);
+    }
+    if (!isShadow && c->isPS && c->psKey &&
+        (c->psKey->opaqueTexMask & (1u << sampler)) && (dM & 0x8u)) {
+        UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOV, 0);
+        emit_dst_operand(b, dT, dR, 0x8u);
+        sm4_op_imm4f(b, 0.0f, 0.0f, 0.0f, 1.0f);
+        sm4_end_ins(b, p);
+    }
+    apply_dst_shift(c, d, dT, dR, dM);
+    pred_end(c, &ps);
+}
+
+static void emit_sample_temp(TR9_SH_CTX *c, const TR9_D9_DST *d,
+                             BOOL hasPred, const TR9_D9_SRC *pred,
+                             UINT coordTemp, UINT sampler)
+{
+    SM4Buf *b = &c->code;
+    UINT dT, dR, dM, dFl;
+    TR9_PRED_STATE ps;
+    BOOL isShadow = (c->isPS && c->psKey && (c->psKey->shadowMask & (1u << sampler)));
+    resolve_dst(c, d, &dT, &dR, &dM, &dFl);
+    pred_begin(c, hasPred, pred, &dT, &dR, dM, &ps);
+    if (isShadow) {
+        UINT rRes = c->nextScratch++;
+        UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_SAMPLE_C_LZ, dFl);
+        sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rRes, 0x1u);
+        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, coordTemp, SM4_SWIZ_XYZW);
+        sm4_op_resource(b, sampler);
+        sm4_op_sampler(b, sampler);
+        sm4_op_src_select1(b, D3D10_SB_OPERAND_TYPE_TEMP, coordTemp, 2u, D3D10_SB_OPERAND_MODIFIER_NONE);
+        sm4_end_ins(b, p);
+        p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOV, 0);
+        emit_dst_operand(b, dT, dR, dM);
+        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rRes, SM4_SWIZ_XXXX);
+        sm4_end_ins(b, p);
+    } else {
+        UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_SAMPLE, dFl);
+        emit_dst_operand(b, dT, dR, dM);
+        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, coordTemp, SM4_SWIZ_XYZW);
         sm4_op_resource(b, sampler);
         sm4_op_sampler(b, sampler);
         sm4_end_ins(b, p);
@@ -2223,6 +2270,191 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             }
             break;
         }
+        case D3DSIO_TEXM3x2PAD:
+        case D3DSIO_TEXM3x3PAD: {
+            TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod;
+            UINT rowMask = (c->texmRow == 0u) ? 0x1u : 0x2u;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, rowMask);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            if (c->texmRow < 2u) c->texmRowReg[c->texmRow] = d.reg & 7u;
+            c->texmRow++;
+            break;
+        }
+        case D3DSIO_TEXM3x2TEX: {
+            TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, 0x2u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            emit_mov_imm4(b, c->rTexM3x3, 0xCu, 0.0f, 0.0f, 0.0f, 0.0f);
+            emit_sample_temp(c, &d, hasPred, &pred, c->rTexM3x3, d.reg & 15u);
+            c->texmRow = 0u;
+            break;
+        }
+        case D3DSIO_TEXM3x3TEX: {
+            TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, 0x4u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            emit_mov_imm4(b, c->rTexM3x3, 0x8u, 0.0f, 0.0f, 0.0f, 1.0f);
+            emit_sample_temp(c, &d, hasPred, &pred, c->rTexM3x3, d.reg & 15u);
+            c->texmRow = 0u;
+            break;
+        }
+        case D3DSIO_TEXM3x3: {
+            TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod, dT, dR, dM, dFl;
+            TR9_PRED_STATE ps;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, 0x4u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            emit_mov_imm4(b, c->rTexM3x3, 0x8u, 0.0f, 0.0f, 0.0f, 1.0f);
+            resolve_dst(c, &d, &dT, &dR, &dM, &dFl);
+            pred_begin(c, hasPred, &pred, &dT, &dR, dM, &ps);
+            emit_2op(b, D3D10_SB_OPCODE_MOV, dFl, dT, dR, dM,
+                     D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, SM4_SWIZ_XYZW);
+            pred_end(c, &ps);
+            c->texmRow = 0u;
+            break;
+        }
+        case D3DSIO_TEXM3x3SPEC:
+        case D3DSIO_TEXM3x3VSPEC: {
+            TR9_D9_DST d; TR9_D9_SRC s0, s1, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod;
+            UINT rE = c->nextScratch++;
+            UINT rDot = c->nextScratch++;
+            UINT rRefl = c->nextScratch++;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            if (op == D3DSIO_TEXM3x3SPEC)
+                d9_decode_src(tok, &pIdx, verMajor, &s1);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, 0x4u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            if (op == D3DSIO_TEXM3x3SPEC) {
+                UINT s1T, s1R, s1S, s1Mod;
+                emit_src_with_mod(c, &s1, &s1T, &s1R, &s1S, &s1Mod);
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOV, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rE, 0x7u);
+                sm4_op_src_mod(b, s1T, s1R, s1S, s1Mod);
+                sm4_end_ins(b, p);
+            } else {
+                emit_2op(b, D3D10_SB_OPCODE_MOV, 0,
+                         D3D10_SB_OPERAND_TYPE_TEMP, rE, 0x1u,
+                         D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (c->texmRowReg[0] & 7u), SM4_SWIZ_WWWW);
+                emit_2op(b, D3D10_SB_OPCODE_MOV, 0,
+                         D3D10_SB_OPERAND_TYPE_TEMP, rE, 0x2u,
+                         D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (c->texmRowReg[1] & 7u), SM4_SWIZ_WWWW);
+                emit_2op(b, D3D10_SB_OPCODE_MOV, 0,
+                         D3D10_SB_OPERAND_TYPE_TEMP, rE, 0x4u,
+                         D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_WWWW);
+            }
+            {
+                /* R = 2 * (dot(N,E) / dot(N,N)) * N - E */
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, 0x1u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, SM4_SWIZ_XYZW);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rE, SM4_SWIZ_XYZW);
+                sm4_end_ins(b, p);
+                p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, 0x2u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, SM4_SWIZ_XYZW);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, SM4_SWIZ_XYZW);
+                sm4_end_ins(b, p);
+                p = sm4_begin_ins(b, D3D10_SB_OPCODE_DIV, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, 0x4u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, SM4_SWIZ_XXXX);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, SM4_SWIZ_YYYY);
+                sm4_end_ins(b, p);
+                p = sm4_begin_ins(b, D3D10_SB_OPCODE_MUL, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, 0x4u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, SM4_SWIZ_ZZZZ);
+                sm4_op_imm4f(b, 2.0f, 2.0f, 2.0f, 2.0f);
+                sm4_end_ins(b, p);
+                p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAD, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rRefl, 0x7u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rDot, SM4_SWIZ_ZZZZ);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, D3D10_SB_OPERAND_TYPE_TEMP, rE, SM4_SWIZ_XYZW, D3D10_SB_OPERAND_MODIFIER_NEG);
+                sm4_end_ins(b, p);
+                emit_mov_imm4(b, rRefl, 0x8u, 0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            emit_sample_temp(c, &d, hasPred, &pred, rRefl, d.reg & 15u);
+            c->texmRow = 0u;
+            break;
+        }
+        case D3DSIO_TEXDP3: {
+            TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod, dT, dR, dM, dFl;
+            TR9_PRED_STATE ps;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            resolve_dst(c, &d, &dT, &dR, &dM, &dFl);
+            pred_begin(c, hasPred, &pred, &dT, &dR, dM, &ps);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, dFl | D3D10_SB_INSTRUCTION_SATURATE_MASK);
+                emit_dst_operand(b, dT, dR, dM);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            pred_end(c, &ps);
+            break;
+        }
+        case D3DSIO_TEXDP3TEX: {
+            TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
+            UINT s0T, s0R, s0S, s0Mod;
+            d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
+            d9_decode_src(tok, &pIdx, verMajor, &s0);
+            emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            {
+                UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DP3, 0);
+                sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rTexM3x3, 0x1u);
+                sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + (d.reg & 7u), SM4_SWIZ_XYZW);
+                sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+                sm4_end_ins(b, p);
+            }
+            emit_mov_imm4(b, c->rTexM3x3, 0xEu, 0.0f, 0.0f, 0.0f, 0.0f);
+            emit_sample_temp(c, &d, hasPred, &pred, c->rTexM3x3, d.reg & 15u);
+            break;
+        }
         case D3DSIO_TEXLDL: {
             TR9_D9_DST d; TR9_D9_SRC coord, samp, pred; BOOL hasPred;
             d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
@@ -2555,6 +2787,8 @@ static void *tr9_compile_d3d9_to_dxbc(const TRITON_SHADER9 *sh,
     ctx->psKey = psKey;
     ctx->isPS  = sh->isPS;
     for (UINT i = 0; i < 8; ++i) ctx->rTex1x[i] = 32u + i;
+    ctx->rTexM3x3 = 47u;
+    ctx->texmRow  = 0u;
     for (UINT i = 0; i < 16; ++i) ctx->rInputUnpack[i] = 32u + i;
     for (UINT i = 0; i < 4; ++i) ctx->rColorOut[i] = 48u + i;
     ctx->rPos    = 52u;

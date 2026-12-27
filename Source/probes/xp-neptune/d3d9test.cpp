@@ -31,6 +31,7 @@ struct VtxRhwTex { float x, y, z, rhw; DWORD color; float u, v; };
 struct Vtx3D     { float x, y, z; DWORD color; };
 struct Vtx3DNorm { float x, y, z; float nx, ny, nz; };
 struct Vtx3DTex  { float x, y, z; float u, v; };
+struct Vtx3DTex3 { float x, y, z; float u, v, w; };
 
 /* Helper macros for clean, exact D3D9 shader token streams */
 #define D9_REG(type, num) \
@@ -117,6 +118,26 @@ static const DWORD kPS11_Tex[] = {
     D3DPS_VERSION(1, 1),
     D9_OP(D3DSIO_TEX, 1), D9_DST(D3DSPR_TEXTURE, 0, 0xF),
     D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEXTURE, 0),
+    D3DPS_END()
+};
+
+/* SM2.0 VS: dcl_position v0; dcl_texcoord0 v1; mov oPos, v0; mov oT0, v1 */
+static const DWORD kVS20_PosTex3[] = {
+    D3DVS_VERSION(2, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT, 1, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_RASTOUT, D3DSRO_POSITION, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEXCRDOUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 1),
+    D3DVS_END()
+};
+
+/* SM2.0 PS: dcl t0.xyz; dcl_volume s0; texld r0, t0, s0; mov oC0, r0 */
+static const DWORD kPS20_VolTex[] = {
+    D3DPS_VERSION(2, 0),
+    D9_OP(D3DSIO_DCL, 2), 0x80000000u,               D9_DST(D3DSPR_TEXTURE, 0, 0x7),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_TEX(D3DSTT_VOLUME), D9_DST(D3DSPR_SAMPLER, 0, 0xF),
+    D9_OP(D3DSIO_TEX, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEXTURE, 0), D9_SRC(D3DSPR_SAMPLER, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
     D3DPS_END()
 };
 
@@ -1039,7 +1060,98 @@ int main(int argc, char **argv) {
         }
     }
     passed += (ok12 ? 1 : 0);
-    printf("SUMMARY: %d/12 PASS\n", passed);
+
+    /* ---- Test 13: 3D VolumeTexture (D3DFMT_L16) + ps_2_0 dcl_volume ---- */
+    bool ok13 = false;
+    {
+        IDirect3DVolumeTexture9 *volTex = NULL;
+        IDirect3DVertexShader9 *vs13 = NULL;
+        IDirect3DPixelShader9 *ps13 = NULL;
+        HRESULT hrV = dev->CreateVolumeTexture(16, 16, 16, 1, 0, D3DFMT_L16, D3DPOOL_MANAGED, &volTex, NULL);
+        HRESULT hrVS = dev->CreateVertexShader(kVS20_PosTex3, &vs13);
+        HRESULT hrPS = dev->CreatePixelShader(kPS20_VolTex, &ps13);
+        if (SUCCEEDED(hrV) && volTex && SUCCEEDED(hrVS) && vs13 && SUCCEEDED(hrPS) && ps13) {
+            bool descOk = false;
+            IDirect3DVolume9 *vol0 = NULL;
+            if (SUCCEEDED(volTex->GetVolumeLevel(0, &vol0)) && vol0) {
+                D3DVOLUME_DESC vd;
+                if (SUCCEEDED(vol0->GetDesc(&vd))) {
+                    descOk = (vd.Width == 16 && vd.Height == 16 && vd.Depth == 16 && vd.Format == D3DFMT_L16);
+                }
+                vol0->Release();
+            }
+            D3DLOCKED_BOX lb;
+            if (descOk && SUCCEEDED(volTex->LockBox(0, &lb, NULL, 0))) {
+                for (UINT z = 0; z < 16; ++z) {
+                    WORD val = (z < 8) ? 0x4000u : 0xC000u;
+                    BYTE *slice = (BYTE *)lb.pBits + z * (UINT)lb.SlicePitch;
+                    for (UINT y = 0; y < 16; ++y) {
+                        WORD *row = (WORD *)(slice + y * (UINT)lb.RowPitch);
+                        for (UINT x = 0; x < 16; ++x) row[x] = val;
+                    }
+                }
+                volTex->UnlockBox(0);
+
+                static const Vtx3DTex3 v13[12] = {
+                    /* Left quad: z=0.25 (expected L=0x4000 -> ~64) */
+                    { -0.9f,  0.8f, 0.5f, 0.5f, 0.5f, 0.25f },
+                    { -0.1f,  0.8f, 0.5f, 0.5f, 0.5f, 0.25f },
+                    { -0.1f, -0.8f, 0.5f, 0.5f, 0.5f, 0.25f },
+                    { -0.9f,  0.8f, 0.5f, 0.5f, 0.5f, 0.25f },
+                    { -0.1f, -0.8f, 0.5f, 0.5f, 0.5f, 0.25f },
+                    { -0.9f, -0.8f, 0.5f, 0.5f, 0.5f, 0.25f },
+                    /* Right quad: z=0.75 (expected L=0xC000 -> ~191) */
+                    {  0.1f,  0.8f, 0.5f, 0.5f, 0.5f, 0.75f },
+                    {  0.9f,  0.8f, 0.5f, 0.5f, 0.5f, 0.75f },
+                    {  0.9f, -0.8f, 0.5f, 0.5f, 0.5f, 0.75f },
+                    {  0.1f,  0.8f, 0.5f, 0.5f, 0.5f, 0.75f },
+                    {  0.9f, -0.8f, 0.5f, 0.5f, 0.5f, 0.75f },
+                    {  0.1f, -0.8f, 0.5f, 0.5f, 0.5f, 0.75f },
+                };
+
+                dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+                dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+                dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+                dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+                dev->SetTexture(0, volTex);
+                dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+                dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+                dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+                dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+                dev->SetSamplerState(0, D3DSAMP_ADDRESSW, D3DTADDRESS_CLAMP);
+                dev->SetVertexShader(vs13);
+                dev->SetPixelShader(ps13);
+
+                dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF101830u, 1.0f, 0);
+                dev->BeginScene();
+                dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 4, v13, sizeof(v13[0]));
+                dev->EndScene();
+                dev->Present(NULL, NULL, NULL, NULL);
+
+                int rl, gl, bl, rr, gr, br;
+                sample_bb(dev, 96, 192, &rl, &gl, &bl);
+                sample_bb(dev, 288, 192, &rr, &gr, &br);
+                ok13 = (rl >= 45 && rl <= 85 && gl >= 45 && gl <= 85 && bl >= 45 && bl <= 85) &&
+                       (rr >= 170 && rr <= 215 && gr >= 170 && gr <= 215 && br >= 170 && br <= 215);
+                printf("Test13(VolTex-L16+PS2.0): z0=(%d,%d,%d) z1=(%d,%d,%d) %s\n",
+                       rl, gl, bl, rr, gr, br, ok13 ? "PASS" : "FAIL");
+            } else {
+                printf("Test13(VolTex-L16+PS2.0): desc/lock failed descOk=%d FAIL\n", descOk ? 1 : 0);
+            }
+        } else {
+            printf("Test13(VolTex-L16+PS2.0): create failed v=0x%08lx vs=0x%08lx ps=0x%08lx FAIL\n",
+                   (DWORD)hrV, (DWORD)hrVS, (DWORD)hrPS);
+        }
+        if (ps13) ps13->Release();
+        if (vs13) vs13->Release();
+        if (volTex) volTex->Release();
+    }
+    passed += (ok13 ? 1 : 0);
+    printf("SUMMARY: %d/13 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1063,5 +1175,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 12) ? 0 : 5;
+    return (passed == 13) ? 0 : 5;
 }

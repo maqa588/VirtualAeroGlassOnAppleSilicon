@@ -278,8 +278,8 @@ struct XpTexFmtInfo {
     UINT  bpp;       /* bytes per pixel (uncompressed) or bytes per 4x4 block (BC) */
     BOOL  isBC;
     BOOL  isOpaque;
-    BOOL  needsConv; /* software convert to BGRA8 on upload */
-    UINT  convKind;  /* 1=A4R4G4B4, 2=L8, 3=A8B8G8R8, 4=R8G8B8 */
+    BOOL  needsConv; /* software convert on upload */
+    UINT  convKind;  /* 1=A4R4G4B4, 2=L8, 3=A8B8G8R8, 4=R8G8B8, 5=L16->RGBA16, 6=A8L8->BGRA8 */
 };
 
 static BOOL map_tex_format(D3DFORMAT fmt, XpTexFmtInfo *out)
@@ -302,10 +302,36 @@ static BOOL map_tex_format(D3DFORMAT fmt, XpTexFmtInfo *out)
         out->dxgi = NPT11_DXGI_B8G8R8A8_UNORM; out->bpp = 1; out->isOpaque = TRUE; out->needsConv = TRUE; out->convKind = 2; return TRUE;
     case D3DFMT_A8:
         out->dxgi = NPT11_DXGI_A8_UNORM; out->bpp = 1; return TRUE;
+    case D3DFMT_A8L8:
+        out->dxgi = NPT11_DXGI_B8G8R8A8_UNORM; out->bpp = 2; out->needsConv = TRUE; out->convKind = 6; return TRUE;
+    case D3DFMT_L16:
+        out->dxgi = NPT11_DXGI_R16G16B16A16_UNORM; out->bpp = 2; out->isOpaque = TRUE; out->needsConv = TRUE; out->convKind = 5; return TRUE;
     case D3DFMT_A8B8G8R8:
         out->dxgi = NPT11_DXGI_B8G8R8A8_UNORM; out->bpp = 4; out->needsConv = TRUE; out->convKind = 3; return TRUE;
     case D3DFMT_R8G8B8:
         out->dxgi = NPT11_DXGI_B8G8R8A8_UNORM; out->bpp = 3; out->isOpaque = TRUE; out->needsConv = TRUE; out->convKind = 4; return TRUE;
+    case D3DFMT_G16R16:
+        out->dxgi = NPT11_DXGI_R16G16_UNORM; out->bpp = 4; out->isOpaque = TRUE; return TRUE;
+    case D3DFMT_A16B16G16R16:
+        out->dxgi = NPT11_DXGI_R16G16B16A16_UNORM; out->bpp = 8; return TRUE;
+    case D3DFMT_V8U8:
+        out->dxgi = NPT11_DXGI_R8G8_SNORM; out->bpp = 2; out->isOpaque = TRUE; return TRUE;
+    case D3DFMT_Q8W8V8U8:
+        out->dxgi = NPT11_DXGI_R8G8B8A8_SNORM; out->bpp = 4; return TRUE;
+    case D3DFMT_Q16W16V16U16:
+        out->dxgi = NPT11_DXGI_R16G16B16A16_SNORM; out->bpp = 8; return TRUE;
+    case D3DFMT_R16F:
+        out->dxgi = NPT11_DXGI_R16_FLOAT; out->bpp = 2; out->isOpaque = TRUE; return TRUE;
+    case D3DFMT_G16R16F:
+        out->dxgi = NPT11_DXGI_R16G16_FLOAT; out->bpp = 4; out->isOpaque = TRUE; return TRUE;
+    case D3DFMT_A16B16G16R16F:
+        out->dxgi = NPT11_DXGI_R16G16B16A16_FLOAT; out->bpp = 8; return TRUE;
+    case D3DFMT_R32F:
+        out->dxgi = NPT11_DXGI_R32_FLOAT; out->bpp = 4; out->isOpaque = TRUE; return TRUE;
+    case D3DFMT_G32R32F:
+        out->dxgi = NPT11_DXGI_R32G32_FLOAT; out->bpp = 8; out->isOpaque = TRUE; return TRUE;
+    case D3DFMT_A32B32G32R32F:
+        out->dxgi = NPT11_DXGI_R32G32B32A32_FLOAT; out->bpp = 16; return TRUE;
     case D3DFMT_DXT1:
         out->dxgi = NPT11_DXGI_BC1_UNORM; out->bpp = 8; out->isBC = TRUE; return TRUE;
     case D3DFMT_DXT3:
@@ -314,6 +340,56 @@ static BOOL map_tex_format(D3DFORMAT fmt, XpTexFmtInfo *out)
         out->dxgi = NPT11_DXGI_BC3_UNORM; out->bpp = 16; out->isBC = TRUE; return TRUE;
     default:
         return FALSE;
+    }
+}
+
+static void convert_tex_row(UINT convKind, UINT w, const BYTE *s, BYTE *d)
+{
+    if (convKind == 1) { /* A4R4G4B4 -> BGRA8 */
+        for (UINT x = 0; x < w; ++x) {
+            WORD v = ((const WORD *)s)[x];
+            d[x * 4 + 0] = (BYTE)(((v >> 0) & 0xF) * 17);
+            d[x * 4 + 1] = (BYTE)(((v >> 4) & 0xF) * 17);
+            d[x * 4 + 2] = (BYTE)(((v >> 8) & 0xF) * 17);
+            d[x * 4 + 3] = (BYTE)(((v >> 12) & 0xF) * 17);
+        }
+    } else if (convKind == 2) { /* L8 -> BGRA8 */
+        for (UINT x = 0; x < w; ++x) {
+            BYTE l = s[x];
+            d[x * 4 + 0] = l; d[x * 4 + 1] = l; d[x * 4 + 2] = l; d[x * 4 + 3] = 255;
+        }
+    } else if (convKind == 3) { /* A8B8G8R8 -> BGRA8 */
+        for (UINT x = 0; x < w; ++x) {
+            d[x * 4 + 0] = s[x * 4 + 2];
+            d[x * 4 + 1] = s[x * 4 + 1];
+            d[x * 4 + 2] = s[x * 4 + 0];
+            d[x * 4 + 3] = s[x * 4 + 3];
+        }
+    } else if (convKind == 4) { /* R8G8B8 (BGR bytes) -> BGRA8 */
+        for (UINT x = 0; x < w; ++x) {
+            d[x * 4 + 0] = s[x * 3 + 0];
+            d[x * 4 + 1] = s[x * 3 + 1];
+            d[x * 4 + 2] = s[x * 3 + 2];
+            d[x * 4 + 3] = 255;
+        }
+    } else if (convKind == 5) { /* L16 -> R16G16B16A16_UNORM */
+        WORD *dw = (WORD *)d;
+        for (UINT x = 0; x < w; ++x) {
+            WORD l = ((const WORD *)s)[x];
+            dw[x * 4 + 0] = l;
+            dw[x * 4 + 1] = l;
+            dw[x * 4 + 2] = l;
+            dw[x * 4 + 3] = 0xFFFFu;
+        }
+    } else if (convKind == 6) { /* A8L8 -> BGRA8 */
+        for (UINT x = 0; x < w; ++x) {
+            BYTE l = s[x * 2 + 0];
+            BYTE a = s[x * 2 + 1];
+            d[x * 4 + 0] = l;
+            d[x * 4 + 1] = l;
+            d[x * 4 + 2] = l;
+            d[x * 4 + 3] = a;
+        }
     }
 }
 
@@ -330,6 +406,20 @@ static UINT calc_mip_count(UINT w, UINT h, UINT levels)
     while (cw > 1 || ch > 1) {
         if (cw > 1) cw >>= 1;
         if (ch > 1) ch >>= 1;
+        ++maxL;
+    }
+    if (levels == 0) return maxL;
+    return (levels < maxL) ? levels : maxL;
+}
+
+static UINT calc_vol_mip_count(UINT w, UINT h, UINT d, UINT levels)
+{
+    UINT maxL = 1;
+    UINT cw = w, ch = h, cd = d;
+    while (cw > 1 || ch > 1 || cd > 1) {
+        if (cw > 1) cw >>= 1;
+        if (ch > 1) ch >>= 1;
+        if (cd > 1) cd >>= 1;
         ++maxL;
     }
     if (levels == 0) return maxL;
@@ -373,10 +463,12 @@ static void fill_device_caps(D3DCAPS9 *c)
     c->TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA |
                      D3DPTEXTURECAPS_NONPOW2CONDITIONAL | D3DPTEXTURECAPS_MIPMAP |
                      D3DPTEXTURECAPS_CUBEMAP | D3DPTEXTURECAPS_CUBEMAP_POW2 |
-                     D3DPTEXTURECAPS_MIPCUBEMAP;
+                     D3DPTEXTURECAPS_MIPCUBEMAP | D3DPTEXTURECAPS_VOLUMEMAP |
+                     D3DPTEXTURECAPS_MIPVOLUMEMAP;
     c->CubeTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
                                D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR |
                                D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR;
+    c->VolumeTextureFilterCaps = c->CubeTextureFilterCaps;
     c->TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
                            D3DPTFILTERCAPS_MINFANISOTROPIC | D3DPTFILTERCAPS_MAGFPOINT |
                            D3DPTFILTERCAPS_MAGFLINEAR | D3DPTFILTERCAPS_MAGFANISOTROPIC |
@@ -384,6 +476,7 @@ static void fill_device_caps(D3DCAPS9 *c)
     c->TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
                             D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_BORDER |
                             D3DPTADDRESSCAPS_INDEPENDENTUV;
+    c->VolumeTextureAddressCaps = c->TextureAddressCaps;
     c->TextureOpCaps = 0xFFFFFFu;
     c->MaxTextureWidth = c->MaxTextureHeight = 4096;
     c->MaxVolumeExtent = 256;
@@ -770,11 +863,12 @@ public:
 
 #define XP_MAX_MIPS 16
 
-class XpTexture : public IDirect3DTexture9, public IDirect3DCubeTexture9 {
+class XpTexture : public IDirect3DTexture9, public IDirect3DCubeTexture9, public IDirect3DVolumeTexture9 {
 public:
     LONG refs;
     XpD3D9Device *dev;
-    UINT width, height, levels, faces;
+    UINT width, height, depth, levels, faces;
+    BOOL isVolume;
     DWORD usage;
     D3DFORMAT fmt;
     D3DPOOL pool;
@@ -785,17 +879,21 @@ public:
     BYTE *mipData[6 * XP_MAX_MIPS];
     UINT mipW[XP_MAX_MIPS];
     UINT mipH[XP_MAX_MIPS];
+    UINT mipD[XP_MAX_MIPS];
     UINT mipPitch[XP_MAX_MIPS];
+    UINT mipSlicePitch[XP_MAX_MIPS];
     UINT mipSize[XP_MAX_MIPS];
     BOOL mipDirty[6 * XP_MAX_MIPS];
     BOOL anyDirty;
     BOOL faceLocked[6 * XP_MAX_MIPS];
     BOOL lockReadOnly[6 * XP_MAX_MIPS];
 
-    XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFORMAT f, D3DPOOL p, UINT faceCount = 1);
+    XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFORMAT f, D3DPOOL p,
+              UINT faceCount = 1, UINT depthPx = 1, BOOL vol = FALSE);
     ~XpTexture();
     BOOL FlushDirtyMips();
     IDirect3DBaseTexture9 *BaseInterface() {
+        if (isVolume) return static_cast<IDirect3DVolumeTexture9 *>(this);
         if (faces == 6) return static_cast<IDirect3DCubeTexture9 *>(this);
         return static_cast<IDirect3DTexture9 *>(this);
     }
@@ -805,8 +903,9 @@ public:
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IDirect3DResource9 ||
             riid == IID_IDirect3DBaseTexture9 ||
-            (faces == 1 && riid == IID_IDirect3DTexture9) ||
-            (faces == 6 && riid == IID_IDirect3DCubeTexture9)) {
+            (!isVolume && faces == 1 && riid == IID_IDirect3DTexture9) ||
+            (faces == 6 && riid == IID_IDirect3DCubeTexture9) ||
+            (isVolume && riid == IID_IDirect3DVolumeTexture9)) {
             *ppv = BaseInterface(); AddRef(); return S_OK;
         }
         *ppv = NULL; return E_NOINTERFACE;
@@ -824,7 +923,10 @@ public:
     STDMETHOD_(DWORD, SetPriority)(DWORD) { return 0; }
     STDMETHOD_(DWORD, GetPriority)() { return 0; }
     STDMETHOD_(void, PreLoad)() { FlushDirtyMips(); }
-    STDMETHOD_(D3DRESOURCETYPE, GetType)() { return faces == 6 ? D3DRTYPE_CUBETEXTURE : D3DRTYPE_TEXTURE; }
+    STDMETHOD_(D3DRESOURCETYPE, GetType)() {
+        return isVolume ? D3DRTYPE_VOLUMETEXTURE
+                        : (faces == 6 ? D3DRTYPE_CUBETEXTURE : D3DRTYPE_TEXTURE);
+    }
     STDMETHOD_(DWORD, SetLOD)(DWORD) { return 0; }
     STDMETHOD_(DWORD, GetLOD)() { return 0; }
     STDMETHOD_(DWORD, GetLevelCount)() { return levels; }
@@ -845,6 +947,60 @@ public:
         return D3D_OK;
     }
     STDMETHOD(AddDirtyRect)(const RECT *) { if (levels) { mipDirty[0] = TRUE; anyDirty = TRUE; } return D3D_OK; }
+    STDMETHOD(GetLevelDesc)(UINT lvl, D3DVOLUME_DESC *pDesc);
+    STDMETHOD(GetVolumeLevel)(UINT lvl, IDirect3DVolume9 **ppVol);
+    STDMETHOD(LockBox)(UINT lvl, D3DLOCKED_BOX *pLB, const D3DBOX *pBox, DWORD flags);
+    STDMETHOD(UnlockBox)(UINT lvl);
+    STDMETHOD(AddDirtyBox)(const D3DBOX *) {
+        if (isVolume && levels) { mipDirty[0] = TRUE; anyDirty = TRUE; }
+        return D3D_OK;
+    }
+};
+
+class XpVolume : public IDirect3DVolume9 {
+public:
+    LONG refs;
+    XpD3D9Device *dev;
+    XpTexture *ownerTex;
+    UINT mipLevel;
+
+    XpVolume(XpD3D9Device *d, XpTexture *t, UINT lvl)
+        : refs(1), dev(d), ownerTex(t), mipLevel(lvl) {
+        if (ownerTex) ownerTex->AddRef();
+    }
+    ~XpVolume() {
+        if (ownerTex) ownerTex->Release();
+    }
+    STDMETHOD(QueryInterface)(REFIID riid, void **ppv) {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDirect3DVolume9) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = NULL; return E_NOINTERFACE;
+    }
+    STDMETHOD_(ULONG, AddRef)() { return (ULONG)InterlockedIncrement(&refs); }
+    STDMETHOD_(ULONG, Release)() {
+        LONG r = InterlockedDecrement(&refs);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    STDMETHOD(GetDevice)(IDirect3DDevice9 **ppDev);
+    STDMETHOD(SetPrivateData)(REFGUID, const void *, DWORD, DWORD) { return D3D_OK; }
+    STDMETHOD(GetPrivateData)(REFGUID, void *, DWORD *) { return D3DERR_NOTFOUND; }
+    STDMETHOD(FreePrivateData)(REFGUID) { return D3D_OK; }
+    STDMETHOD(GetContainer)(REFIID riid, void **ppv) {
+        if (!ownerTex || !ppv) return E_NOINTERFACE;
+        return ownerTex->QueryInterface(riid, ppv);
+    }
+    STDMETHOD(GetDesc)(D3DVOLUME_DESC *pDesc) {
+        return ownerTex ? ownerTex->GetLevelDesc(mipLevel, pDesc) : D3DERR_INVALIDCALL;
+    }
+    STDMETHOD(LockBox)(D3DLOCKED_BOX *pLB, const D3DBOX *pBox, DWORD flags) {
+        return ownerTex ? ownerTex->LockBox(mipLevel, pLB, pBox, flags) : D3DERR_INVALIDCALL;
+    }
+    STDMETHOD(UnlockBox)() {
+        return ownerTex ? ownerTex->UnlockBox(mipLevel) : D3DERR_INVALIDCALL;
+    }
 };
 
 class XpTexSurface : public XpSurfaceBase {
@@ -1215,9 +1371,30 @@ public:
         *ppTex = t;
         return D3D_OK;
     }
-    STDMETHOD(CreateVolumeTexture)(UINT w, UINT h, UINT d, UINT, DWORD, D3DFORMAT fmt, D3DPOOL, IDirect3DVolumeTexture9 **, HANDLE *) {
-        trace_limited(&traceNotImplCount, 12, "CreateVolumeTexture NOTIMPL %ux%ux%u fmt=%u\n", w, h, d, (unsigned)fmt);
-        return E_NOTIMPL;
+    STDMETHOD(CreateVolumeTexture)(UINT w, UINT h, UINT d, UINT lvls, DWORD usage, D3DFORMAT fmt,
+                                   D3DPOOL pool, IDirect3DVolumeTexture9 **ppVolTex, HANDLE *) {
+        g_lastApi = "CreateVolumeTexture";
+        g_lastTexW = w; g_lastTexH = h; g_lastTexLvls = lvls; g_lastTexFmt = (DWORD)fmt; g_lastTexUsage = usage;
+        if (!ppVolTex) return D3DERR_INVALIDCALL;
+        *ppVolTex = NULL;
+        if (!w || !h || !d) return D3DERR_INVALIDCALL;
+        XpTexFmtInfo fi;
+        if (!map_tex_format(fmt, &fi)) {
+            trace_limited(&traceNotImplCount, 12, "CreateVolumeTexture UNSUP %ux%ux%u lvls=%u fmt=%u\n",
+                          w, h, d, lvls, (unsigned)fmt);
+            return D3DERR_INVALIDCALL;
+        }
+        XpTexture *t = new XpTexture(this, w, h, lvls, usage, fmt, pool, 1, d, TRUE);
+        if (!t->texId || !t->srvId) {
+            trace_limited(&traceNotImplCount, 12, "CreateVolumeTexture FAIL %ux%ux%u lvls=%u fmt=%u\n",
+                          w, h, d, lvls, (unsigned)fmt);
+            delete t;
+            return D3DERR_OUTOFVIDEOMEMORY;
+        }
+        trace_limited(&traceNotImplCount, 12, "CreateVolumeTexture OK %ux%ux%u lvls=%u fmt=%u -> dxgi=%lu\n",
+                      w, h, d, t->levels, (unsigned)fmt, fi.dxgi);
+        *ppVolTex = static_cast<IDirect3DVolumeTexture9 *>(t);
+        return D3D_OK;
     }
     STDMETHOD(CreateCubeTexture)(UINT edge, UINT levels, DWORD usage, D3DFORMAT format,
                                   D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared) {
@@ -1596,6 +1773,8 @@ public:
                 next = static_cast<XpTexture *>(static_cast<IDirect3DTexture9 *>(pTex));
             else if (type == D3DRTYPE_CUBETEXTURE)
                 next = static_cast<XpTexture *>(static_cast<IDirect3DCubeTexture9 *>(pTex));
+            else if (type == D3DRTYPE_VOLUMETEXTURE)
+                next = static_cast<XpTexture *>(static_cast<IDirect3DVolumeTexture9 *>(pTex));
             else return D3DERR_INVALIDCALL;
             next->AddRef();
         }
@@ -2015,15 +2194,19 @@ STDMETHODIMP XpDepthSurface::GetDesc(D3DSURFACE_DESC *pDesc) {
     return D3D_OK;
 }
 
-XpTexture::XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFORMAT f, D3DPOOL p, UINT faceCount)
-    : refs(1), dev(d), width(w), height(h), levels(0), faces(faceCount), usage(u), fmt(f), pool(p), texId(0), srvId(0)
+XpTexture::XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFORMAT f, D3DPOOL p,
+                     UINT faceCount, UINT depthPx, BOOL vol)
+    : refs(1), dev(d), width(w), height(h), depth(vol ? depthPx : 1u), levels(0),
+      faces(vol ? 1u : faceCount), isVolume(vol), usage(u), fmt(f), pool(p), texId(0), srvId(0)
 {
     memset(&fi, 0, sizeof(fi));
     memset(rtvIds, 0, sizeof(rtvIds));
     memset(mipData, 0, sizeof(mipData));
     memset(mipW, 0, sizeof(mipW));
     memset(mipH, 0, sizeof(mipH));
+    memset(mipD, 0, sizeof(mipD));
     memset(mipPitch, 0, sizeof(mipPitch));
+    memset(mipSlicePitch, 0, sizeof(mipSlicePitch));
     memset(mipSize, 0, sizeof(mipSize));
     memset(mipDirty, 0, sizeof(mipDirty));
     anyDirty = FALSE;
@@ -2031,13 +2214,16 @@ XpTexture::XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFOR
     memset(lockReadOnly, 0, sizeof(lockReadOnly));
 
     if (!map_tex_format(f, &fi)) return;
-    levels = calc_mip_count(w, h, lvls);
+    levels = isVolume ? calc_vol_mip_count(w, h, depth, lvls) : calc_mip_count(w, h, lvls);
     if (levels > XP_MAX_MIPS) levels = XP_MAX_MIPS;
 
     ULONG bind = NPT11_BIND_SHADER_RESOURCE;
-    if (u & D3DUSAGE_RENDERTARGET) bind |= NPT11_BIND_RENDER_TARGET;
+    if (!isVolume && (u & D3DUSAGE_RENDERTARGET)) bind |= NPT11_BIND_RENDER_TARGET;
 
-    if (faces == 6) {
+    if (isVolume) {
+        if (!npt11_create_tex3d(&dev->npt, w, h, depth, levels, fi.dxgi, NPT11_USAGE_DEFAULT, bind, 0, 0, &texId))
+            return;
+    } else if (faces == 6) {
         if (!npt11_create_cube(&dev->npt, w, levels, fi.dxgi, &texId)) return;
     } else if (!npt11_create_tex2d_mips(&dev->npt, w, h, levels, fi.dxgi, NPT11_USAGE_DEFAULT, bind, 0, &texId))
         return;
@@ -2045,24 +2231,27 @@ XpTexture::XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFOR
         npt11_release(&dev->npt, texId); texId = 0; return;
     }
 
-    UINT cw = w, ch = h;
+    UINT cw = w, ch = h, cd = depth;
     for (UINT i = 0; i < levels; ++i) {
         mipW[i] = cw;
         mipH[i] = ch;
+        mipD[i] = isVolume ? cd : 1u;
         if (fi.isBC) {
             UINT bw = (cw + 3u) / 4u;
             UINT bh = (ch + 3u) / 4u;
             mipPitch[i] = bw * fi.bpp;
-            mipSize[i] = mipPitch[i] * bh;
+            mipSlicePitch[i] = mipPitch[i] * bh;
         } else {
             mipPitch[i] = cw * fi.bpp;
-            mipSize[i] = mipPitch[i] * ch;
+            mipSlicePitch[i] = mipPitch[i] * ch;
         }
-        if (faces == 1 && !(u & D3DUSAGE_RENDERTARGET)) {
+        mipSize[i] = mipSlicePitch[i] * mipD[i];
+        if (isVolume || (faces == 1 && !(u & D3DUSAGE_RENDERTARGET))) {
             mipData[i] = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, mipSize[i] ? mipSize[i] : 16);
         }
         if (cw > 1) cw >>= 1;
         if (ch > 1) ch >>= 1;
+        if (cd > 1) cd >>= 1;
     }
 }
 
@@ -2092,49 +2281,56 @@ BOOL XpTexture::FlushDirtyMips() {
         if (faceLocked[sub]) return FALSE;
         const UINT i = sub % levels;
         BOOL uploaded = FALSE;
-        if (fi.needsConv) {
-            UINT pixels = mipW[i] * mipH[i];
-            BYTE *tmp = (BYTE *)HeapAlloc(GetProcessHeap(), 0, pixels * 4);
-            if (tmp) {
-                for (UINT y = 0; y < mipH[i]; ++y) {
-                    const BYTE *s = mipData[sub] + y * mipPitch[i];
-                    BYTE *d = tmp + y * mipW[i] * 4;
-                    if (fi.convKind == 1) { /* A4R4G4B4 -> BGRA8 */
-                        for (UINT x = 0; x < mipW[i]; ++x) {
-                            WORD v = ((const WORD *)s)[x];
-                            d[x * 4 + 0] = (BYTE)(((v >> 0) & 0xF) * 17);
-                            d[x * 4 + 1] = (BYTE)(((v >> 4) & 0xF) * 17);
-                            d[x * 4 + 2] = (BYTE)(((v >> 8) & 0xF) * 17);
-                            d[x * 4 + 3] = (BYTE)(((v >> 12) & 0xF) * 17);
+        if (isVolume) {
+            if (fi.needsConv) {
+                const UINT dstBpp = (fi.convKind == 5) ? 8u : 4u;
+                const UINT dstPitch = mipW[i] * dstBpp;
+                BYTE *tmp = (BYTE *)HeapAlloc(GetProcessHeap(), 0, dstPitch * mipH[i]);
+                if (tmp) {
+                    uploaded = TRUE;
+                    for (UINT z = 0; z < mipD[i]; ++z) {
+                        const BYTE *sliceSrc = mipData[sub] + z * mipSlicePitch[i];
+                        for (UINT y = 0; y < mipH[i]; ++y) {
+                            convert_tex_row(fi.convKind, mipW[i],
+                                            sliceSrc + y * mipPitch[i],
+                                            tmp + y * dstPitch);
                         }
-                    } else if (fi.convKind == 2) { /* L8 -> BGRA8 */
-                        for (UINT x = 0; x < mipW[i]; ++x) {
-                            BYTE l = s[x];
-                            d[x * 4 + 0] = l; d[x * 4 + 1] = l; d[x * 4 + 2] = l; d[x * 4 + 3] = 255;
-                        }
-                    } else if (fi.convKind == 3) { /* A8B8G8R8 -> BGRA8 */
-                        for (UINT x = 0; x < mipW[i]; ++x) {
-                            d[x * 4 + 0] = s[x * 4 + 2];
-                            d[x * 4 + 1] = s[x * 4 + 1];
-                            d[x * 4 + 2] = s[x * 4 + 0];
-                            d[x * 4 + 3] = s[x * 4 + 3];
-                        }
-                    } else if (fi.convKind == 4) { /* R8G8B8 (BGR bytes) -> BGRA8 */
-                        for (UINT x = 0; x < mipW[i]; ++x) {
-                            d[x * 4 + 0] = s[x * 3 + 0];
-                            d[x * 4 + 1] = s[x * 3 + 1];
-                            d[x * 4 + 2] = s[x * 3 + 2];
-                            d[x * 4 + 3] = 255;
+                        if (!npt11_update_tex3d_slice(&dev->npt, texId, i, mipW[i], mipH[i],
+                                                      z, dstPitch, tmp, FALSE)) {
+                            uploaded = FALSE;
+                            break;
                         }
                     }
+                    HeapFree(GetProcessHeap(), 0, tmp);
+                }
+            } else {
+                uploaded = TRUE;
+                for (UINT z = 0; z < mipD[i]; ++z) {
+                    if (!npt11_update_tex3d_slice(&dev->npt, texId, i, mipW[i], mipH[i],
+                                                  z, mipPitch[i],
+                                                  mipData[sub] + z * mipSlicePitch[i], fi.isBC)) {
+                        uploaded = FALSE;
+                        break;
+                    }
+                }
+            }
+        } else if (fi.needsConv) {
+            const UINT dstBpp = (fi.convKind == 5) ? 8u : 4u;
+            const UINT dstPitch = mipW[i] * dstBpp;
+            BYTE *tmp = (BYTE *)HeapAlloc(GetProcessHeap(), 0, dstPitch * mipH[i]);
+            if (tmp) {
+                for (UINT y = 0; y < mipH[i]; ++y) {
+                    convert_tex_row(fi.convKind, mipW[i],
+                                    mipData[sub] + y * mipPitch[i],
+                                    tmp + y * dstPitch);
                 }
                 uploaded = npt11_update_tex2d_subresource(&dev->npt, texId, sub, mipW[i], mipH[i],
-                                               mipW[i] * 4, tmp, FALSE);
+                                                          dstPitch, tmp, FALSE);
                 HeapFree(GetProcessHeap(), 0, tmp);
             }
         } else {
             uploaded = npt11_update_tex2d_subresource(&dev->npt, texId, sub, mipW[i], mipH[i],
-                                           mipPitch[i], mipData[sub], fi.isBC);
+                                                      mipPitch[i], mipData[sub], fi.isBC);
         }
         if (!uploaded) return FALSE;
         mipDirty[sub] = FALSE;
@@ -2230,6 +2426,66 @@ STDMETHODIMP XpTexture::UnlockRect(D3DCUBEMAP_FACES face, UINT lvl) {
     if (!faceLocked[sub]) return D3DERR_INVALIDCALL;
     faceLocked[sub] = FALSE;
     if (!lockReadOnly[sub]) { mipDirty[sub] = TRUE; anyDirty = TRUE; }
+    return D3D_OK;
+}
+
+STDMETHODIMP XpTexture::GetLevelDesc(UINT lvl, D3DVOLUME_DESC *pDesc) {
+    g_lastApi = "VolumeTexture::GetLevelDesc";
+    if (!pDesc || !isVolume || lvl >= levels) return D3DERR_INVALIDCALL;
+    memset(pDesc, 0, sizeof(*pDesc));
+    pDesc->Format = fmt;
+    pDesc->Type = D3DRTYPE_VOLUME;
+    pDesc->Usage = usage;
+    pDesc->Pool = pool;
+    pDesc->Width = mipW[lvl];
+    pDesc->Height = mipH[lvl];
+    pDesc->Depth = mipD[lvl];
+    return D3D_OK;
+}
+
+STDMETHODIMP XpTexture::GetVolumeLevel(UINT lvl, IDirect3DVolume9 **ppVol) {
+    g_lastApi = "VolumeTexture::GetVolumeLevel";
+    if (!ppVol || !isVolume || lvl >= levels) return D3DERR_INVALIDCALL;
+    *ppVol = new XpVolume(dev, this, lvl);
+    return D3D_OK;
+}
+
+STDMETHODIMP XpTexture::LockBox(UINT lvl, D3DLOCKED_BOX *pLB, const D3DBOX *pBox, DWORD flags) {
+    g_lastApi = "VolumeTexture::LockBox";
+    if (!pLB || !isVolume || lvl >= levels || !mipData[lvl]) return D3DERR_INVALIDCALL;
+    if (faceLocked[lvl]) return D3DERR_INVALIDCALL;
+    UINT offset = 0;
+    if (pBox) {
+        if (pBox->Right <= pBox->Left || pBox->Bottom <= pBox->Top || pBox->Back <= pBox->Front ||
+            pBox->Right > mipW[lvl] || pBox->Bottom > mipH[lvl] || pBox->Back > mipD[lvl])
+            return D3DERR_INVALIDCALL;
+        if (fi.isBC) {
+            if ((pBox->Left & 3) || (pBox->Top & 3)) return D3DERR_INVALIDCALL;
+            offset = pBox->Front * mipSlicePitch[lvl] + (pBox->Top / 4) * mipPitch[lvl] + (pBox->Left / 4) * fi.bpp;
+        } else {
+            offset = pBox->Front * mipSlicePitch[lvl] + pBox->Top * mipPitch[lvl] + pBox->Left * fi.bpp;
+        }
+    }
+    faceLocked[lvl] = TRUE;
+    lockReadOnly[lvl] = (flags & D3DLOCK_READONLY) != 0;
+    pLB->RowPitch = (INT)mipPitch[lvl];
+    pLB->SlicePitch = (INT)mipSlicePitch[lvl];
+    pLB->pBits = mipData[lvl] + offset;
+    return D3D_OK;
+}
+
+STDMETHODIMP XpTexture::UnlockBox(UINT lvl) {
+    g_lastApi = "VolumeTexture::UnlockBox";
+    if (!isVolume || lvl >= levels || !faceLocked[lvl]) return D3DERR_INVALIDCALL;
+    faceLocked[lvl] = FALSE;
+    if (!lockReadOnly[lvl]) { mipDirty[lvl] = TRUE; anyDirty = TRUE; }
+    return D3D_OK;
+}
+
+STDMETHODIMP XpVolume::GetDevice(IDirect3DDevice9 **ppDev) {
+    if (!ppDev) return D3DERR_INVALIDCALL;
+    *ppDev = dev;
+    dev->AddRef();
     return D3D_OK;
 }
 
@@ -2920,7 +3176,10 @@ BOOL XpD3D9Device::PrepareDraw() {
             fpk.alphaArg1[s] = (UCHAR)tss[s][D3DTSS_ALPHAARG1];
             fpk.alphaArg2[s] = (UCHAR)tss[s][D3DTSS_ALPHAARG2];
             fpk.resultArg[s] = (tss[s][D3DTSS_RESULTARG] == D3DTA_TEMP) ? 1u : 0u;
-            if (psTex[s] && psTex[s]->faces == 6) fpk.texDim[s] = 1;
+            if (psTex[s]) {
+                if (psTex[s]->isVolume) fpk.texDim[s] = 2;
+                else if (psTex[s]->faces == 6) fpk.texDim[s] = 1;
+            }
             if (psTex[s] && psTex[s]->fi.isOpaque)
                 fpk.opaqueTexMask |= (UCHAR)(1u << s);
         }
@@ -3170,7 +3429,8 @@ BOOL XpD3D9Device::PrepareDraw() {
                 if (psTex[s]->fi.isOpaque) pk.opaqueTexMask |= (UINT16)(1u << s);
                 if (curPS->sh.verMajor < 2) {
                     pk.boundTexMask |= (1u << s);
-                    if (psTex[s]->faces == 6) pk.texDimMask |= (1u << (s * 2));
+                    if (psTex[s]->isVolume) pk.texDimMask |= (2u << (s * 2));
+                    else if (psTex[s]->faces == 6) pk.texDimMask |= (1u << (s * 2));
                 }
             }
         }
@@ -3755,7 +4015,8 @@ public:
             ((usage & ~(DWORD)(D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP)) ||
              !supports_cube_format(fmt))) {
             result = D3DERR_NOTAVAILABLE;
-        } else if (resource == D3DRTYPE_TEXTURE && !(usage & D3DUSAGE_DEPTHSTENCIL)) {
+        } else if ((resource == D3DRTYPE_TEXTURE || resource == D3DRTYPE_VOLUMETEXTURE) &&
+                   !(usage & D3DUSAGE_DEPTHSTENCIL)) {
             XpTexFmtInfo tmp;
             if (!map_tex_format(fmt, &tmp)) result = D3DERR_NOTAVAILABLE;
         }

@@ -199,6 +199,8 @@ BOOL npt11_update_buffer_range(NPT11_CLIENT *c, ULONGLONG res_id,
                                ULONG byte_size);
 BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
                               const void *data, ULONG byte_size);
+BOOL npt11_update_cb(NPT11_CLIENT *c, ULONGLONG res_id,
+                     const void *data, ULONG byte_size);
 BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
                                     ULONG subres, ULONG w, ULONG h,
                                     ULONG row_pitch, const void *data,

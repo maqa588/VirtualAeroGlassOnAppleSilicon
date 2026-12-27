@@ -772,7 +772,10 @@ static void emit_src_with_mod(TR9_SH_CTX *c, const TR9_D9_SRC *s,
 static void resolve_dst(TR9_SH_CTX *c, const TR9_D9_DST *d,
                         UINT *outType, UINT *outReg, UINT *outMask, UINT *outFlags)
 {
-    *outFlags = (d->mod & D3DSPDM_SATURATE) ? D3D10_SB_INSTRUCTION_SATURATE_MASK : 0u;
+    UINT flags = (d->mod & D3DSPDM_SATURATE) ? D3D10_SB_INSTRUCTION_SATURATE_MASK : 0u;
+    if (c->isPS && c->sh->verMajor < 2 && d->shift != 0 && d->regType != D3DSPR_DEPTHOUT)
+        flags = 0u; /* apply_dst_shift saturates after scaling by 2^shift */
+    *outFlags = flags;
     *outMask  = d->mask;
 
     if (d->regType == D3DSPR_TEMP) {
@@ -845,9 +848,10 @@ static void apply_dst_shift(TR9_SH_CTX *c, const TR9_D9_DST *d, UINT dType, UINT
 {
     if (d->shift == 0 || dType != D3D10_SB_OPERAND_TYPE_TEMP) return;
     FLOAT scale = 1.0f;
+    UINT satFlag = (d->mod & D3DSPDM_SATURATE) ? D3D10_SB_INSTRUCTION_SATURATE_MASK : 0u;
     if (d->shift > 0) scale = (FLOAT)(1 << d->shift);
     else scale = 1.0f / (FLOAT)(1 << (-d->shift));
-    UINT p = sm4_begin_ins(&c->code, D3D10_SB_OPCODE_MUL, 0);
+    UINT p = sm4_begin_ins(&c->code, D3D10_SB_OPCODE_MUL, satFlag);
     sm4_op_dst(&c->code, D3D10_SB_OPERAND_TYPE_TEMP, dReg, dMask);
     sm4_op_src(&c->code, D3D10_SB_OPERAND_TYPE_TEMP, dReg, SM4_SWIZ_XYZW);
     sm4_op_imm4f(&c->code, scale, scale, scale, scale);

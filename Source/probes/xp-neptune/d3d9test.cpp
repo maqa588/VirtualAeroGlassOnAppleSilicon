@@ -1224,7 +1224,60 @@ int main(int argc, char **argv) {
         if (vs14) vs14->Release();
     }
     passed += (ok14 ? 1 : 0);
-    printf("SUMMARY: %d/14 PASS\n", passed);
+
+    /* ---- Test 15: D3DBLEND_DESTCOLOR without SeparateAlpha + full CB upload ---- */
+    bool ok15 = false;
+    {
+        if (vs2 && ps2) {
+            static const Vtx3D v15[6] = {
+                { -1.0f,  1.0f, 0.5f, 0xFFFFFFFFu },
+                {  1.0f,  1.0f, 0.5f, 0xFFFFFFFFu },
+                {  1.0f, -1.0f, 0.5f, 0xFFFFFFFFu },
+                { -1.0f,  1.0f, 0.5f, 0xFFFFFFFFu },
+                {  1.0f, -1.0f, 0.5f, 0xFFFFFFFFu },
+                { -1.0f, -1.0f, 0.5f, 0xFFFFFFFFu },
+            };
+            static const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            static const float tint[4]  = { 0.5f, 1.0f, 0.5f, 1.0f };
+            static const float dummy[4] = { 0.1f, 0.2f, 0.3f, 0.4f };
+
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetTexture(0, NULL);
+            dev->SetVertexShader(vs2);
+            dev->SetPixelShader(ps2);
+            dev->SetVertexShaderConstantF(0, zero4, 1);
+            dev->SetPixelShaderConstantF(0, tint, 1);
+            dev->SetPixelShaderConstantF(4, dummy, 1);
+
+            /* dst=(200,100,50) * src=(0.5,1.0,0.5) => (100,100,25) */
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFFC86432u, 1.0f, 0);
+            dev->BeginScene();
+            dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v15, sizeof(v15[0]));
+            dev->EndScene();
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            dev->Present(NULL, NULL, NULL, NULL);
+
+            int r, g, b;
+            sample_bb(dev, 192, 192, &r, &g, &b);
+            ok15 = (r >= 85 && r <= 115 && g >= 85 && g <= 115 && b >= 15 && b <= 38);
+            printf("Test15(DestColorBlend+FullCB): rgb=(%d,%d,%d) %s\n",
+                   r, g, b, ok15 ? "PASS" : "FAIL");
+        } else {
+            printf("Test15(DestColorBlend+FullCB): vs2/ps2 missing FAIL\n");
+        }
+    }
+    passed += (ok15 ? 1 : 0);
+    printf("SUMMARY: %d/15 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1248,5 +1301,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 14) ? 0 : 5;
+    return (passed == 15) ? 0 : 5;
 }

@@ -993,6 +993,32 @@ BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
     return npt11_update_buffer_range(c, res_id, 0UL, data, byte_size);
 }
 
+BOOL npt11_update_cb(NPT11_CLIENT *c, ULONGLONG res_id,
+                     const void *data, ULONG byte_size)
+{
+    NPT_CMD_RES_UPDATE upd;
+    ULONG aligned;
+    static const unsigned char zeros[8] = { 0 };
+
+    if (!c || !res_id || !data || !byte_size || byte_size > 32768UL) return FALSE;
+    aligned = (byte_size + 7UL) & ~7UL;
+    if (!ring_reserve(c, sizeof(upd) + aligned)) return FALSE;
+    memset(&upd, 0, sizeof(upd));
+    upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
+    upd.header.object_id = res_id;
+    upd.header.cmd_size = sizeof(upd) + aligned;
+    upd.row_pitch = byte_size;
+    upd.byte_size = byte_size;
+    upd.has_box = 0;
+    upd.context_id = c->ctx_obj_id;
+    if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
+    if (!ring_write(c, data, byte_size)) return FALSE;
+    if (aligned > byte_size) {
+        if (!ring_write(c, zeros, aligned - byte_size)) return FALSE;
+    }
+    return TRUE;
+}
+
 BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
                                     ULONG subres, ULONG w_px, ULONG h_px,
                                     ULONG row_pitch, const void *data,

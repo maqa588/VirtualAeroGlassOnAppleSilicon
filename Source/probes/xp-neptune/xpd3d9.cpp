@@ -203,23 +203,25 @@ static UINT ff_input_reg(const D3DVERTEXELEMENT9 *e)
     }
 }
 
-static ULONG map_d3d9_blend(DWORD b)
+static ULONG map_d3d9_blend(DWORD b, BOOL isAlpha)
 {
     switch (b) {
-    case D3DBLEND_ZERO:           return 1;
-    case D3DBLEND_ONE:            return 2;
-    case D3DBLEND_SRCCOLOR:       return 3;
-    case D3DBLEND_INVSRCCOLOR:    return 4;
-    case D3DBLEND_SRCALPHA:       return 5;
-    case D3DBLEND_INVSRCALPHA:    return 6;
-    case D3DBLEND_DESTALPHA:      return 7;
-    case D3DBLEND_INVDESTALPHA:   return 8;
-    case D3DBLEND_DESTCOLOR:      return 9;
-    case D3DBLEND_INVDESTCOLOR:   return 10;
-    case D3DBLEND_SRCALPHASAT:    return 11;
-    case D3DBLEND_BLENDFACTOR:    return 14;
-    case D3DBLEND_INVBLENDFACTOR: return 15;
-    default:                      return 2;
+    case D3DBLEND_ZERO:            return 1;
+    case D3DBLEND_ONE:             return 2;
+    case D3DBLEND_SRCCOLOR:        return isAlpha ? 5 : 3;
+    case D3DBLEND_INVSRCCOLOR:     return isAlpha ? 6 : 4;
+    case D3DBLEND_SRCALPHA:        return 5;
+    case D3DBLEND_INVSRCALPHA:     return 6;
+    case D3DBLEND_DESTALPHA:       return 7;
+    case D3DBLEND_INVDESTALPHA:    return 8;
+    case D3DBLEND_DESTCOLOR:       return isAlpha ? 7 : 9;
+    case D3DBLEND_INVDESTCOLOR:    return isAlpha ? 8 : 10;
+    case D3DBLEND_SRCALPHASAT:     return 11;
+    case D3DBLEND_BOTHSRCALPHA:    return 5;
+    case D3DBLEND_BOTHINVSRCALPHA: return 6;
+    case D3DBLEND_BLENDFACTOR:     return 14;
+    case D3DBLEND_INVBLENDFACTOR:  return 15;
+    default:                       return 2;
     }
 }
 
@@ -2925,7 +2927,7 @@ ULONGLONG XpD3D9Device::GetDsState(BOOL hasActiveDsv) {
     NPT11_DS_DESC d;
     memset(&d, 0, sizeof(d));
     d.depth_enable = (hasActiveDsv && ffState.rs[D3DRS_ZENABLE]) ? 1 : 0;
-    d.depth_write_mask = ffState.rs[D3DRS_ZWRITEENABLE] ? 1 : 0;
+    d.depth_write_mask = (d.depth_enable && ffState.rs[D3DRS_ZWRITEENABLE]) ? 1 : 0;
     d.depth_func = clamp_cmp_func(ffState.rs[D3DRS_ZFUNC]);
     d.stencil_enable = (hasActiveDsv && ffState.rs[D3DRS_STENCILENABLE]) ? 1 : 0;
     d.stencil_read_mask = ffState.rs[D3DRS_STENCILMASK] & 0xFFu;
@@ -2958,24 +2960,32 @@ ULONGLONG XpD3D9Device::GetBlendState() {
     NPT11_BLEND_DESC d;
     memset(&d, 0, sizeof(d));
     d.blend_enable = ffState.rs[D3DRS_ALPHABLENDENABLE] ? 1 : 0;
-    d.src_blend = map_d3d9_blend(ffState.rs[D3DRS_SRCBLEND]);
-    d.dest_blend = map_d3d9_blend(ffState.rs[D3DRS_DESTBLEND]);
+    DWORD srcB = ffState.rs[D3DRS_SRCBLEND];
+    DWORD dstB = ffState.rs[D3DRS_DESTBLEND];
+    if (srcB == D3DBLEND_BOTHSRCALPHA)    dstB = D3DBLEND_INVSRCALPHA;
+    if (srcB == D3DBLEND_BOTHINVSRCALPHA) dstB = D3DBLEND_SRCALPHA;
+    BOOL sepA = ffState.rs[D3DRS_SEPARATEALPHABLENDENABLE] ? TRUE : FALSE;
+    DWORD srcA = sepA ? ffState.rs[D3DRS_SRCBLENDALPHA] : srcB;
+    DWORD dstA = sepA ? ffState.rs[D3DRS_DESTBLENDALPHA] : dstB;
+    d.src_blend = map_d3d9_blend(srcB, FALSE);
+    d.dest_blend = map_d3d9_blend(dstB, FALSE);
     d.blend_op = map_d3d9_blendop(ffState.rs[D3DRS_BLENDOP]);
-    if (ffState.rs[D3DRS_SEPARATEALPHABLENDENABLE]) {
-        d.src_blend_alpha = map_d3d9_blend(ffState.rs[D3DRS_SRCBLENDALPHA]);
-        d.dest_blend_alpha = map_d3d9_blend(ffState.rs[D3DRS_DESTBLENDALPHA]);
-        d.blend_op_alpha = map_d3d9_blendop(ffState.rs[D3DRS_BLENDOPALPHA]);
-    } else {
-        d.src_blend_alpha = d.src_blend;
-        d.dest_blend_alpha = d.dest_blend;
-        d.blend_op_alpha = d.blend_op;
-    }
+    d.src_blend_alpha = map_d3d9_blend(srcA, TRUE);
+    d.dest_blend_alpha = map_d3d9_blend(dstA, TRUE);
+    d.blend_op_alpha = map_d3d9_blendop(sepA ? ffState.rs[D3DRS_BLENDOPALPHA] : ffState.rs[D3DRS_BLENDOP]);
     d.write_mask = ffState.rs[D3DRS_COLORWRITEENABLE] & 0xFu;
     UINT64 h = tr9_fnv1a(&d, sizeof(d));
     for (UINT i = 0; i < nBs; ++i) if (bsCache[i].hash == h) return bsCache[i].id;
     ULONGLONG id = 0;
-    if (npt11_create_blend_state(&npt, &d, &id) && nBs < XP_BS_CACHE_CAP) {
-        bsCache[nBs].hash = h; bsCache[nBs].id = id; ++nBs;
+    if (npt11_create_blend_state(&npt, &d, &id)) {
+        if (nBs < XP_BS_CACHE_CAP) {
+            bsCache[nBs].hash = h; bsCache[nBs].id = id; ++nBs;
+        }
+    } else {
+        trace_limited(&traceNotImplCount, 12,
+                      "CreateBlendState FAIL en=%lu src=%lu dst=%lu op=%lu srcA=%lu dstA=%lu opA=%lu wm=0x%lx\n",
+                      d.blend_enable, d.src_blend, d.dest_blend, d.blend_op,
+                      d.src_blend_alpha, d.dest_blend_alpha, d.blend_op_alpha, d.write_mask);
     }
     return id;
 }
@@ -3270,16 +3280,13 @@ BOOL XpD3D9Device::PrepareDraw() {
         }
         progVS = &curVS->sh;
         if (vsConstDirtyStart < vsConstDirtyEnd) {
-            npt11_update_buffer_range(&npt, cbVSFloat,
-                                      vsConstDirtyStart * 16u,
-                                      &vsConstF[vsConstDirtyStart * 4u],
-                                      (vsConstDirtyEnd - vsConstDirtyStart) * 16u);
+            npt11_update_cb(&npt, cbVSFloat, vsConstF, sizeof(vsConstF));
             vsConstDirtyStart = vsConstDirtyEnd = 0;
         }
         if (vsIntBoolDirty) {
             INT ibBuf[20 * 4];
             pack_int_bool(vsConstI, vsConstB, ibBuf);
-            npt11_update_subresource(&npt, cbVSIntBool, ibBuf, sizeof(ibBuf));
+            npt11_update_cb(&npt, cbVSIntBool, ibBuf, sizeof(ibBuf));
             vsIntBoolDirty = FALSE;
         }
         if (vsMiscDirty || !validVsMisc) {
@@ -3289,7 +3296,7 @@ BOOL XpD3D9Device::PrepareDraw() {
             vsMisc[1] = -1.0f / (ffState.viewport.Height ? (FLOAT)ffState.viewport.Height : 1.0f);
             memcpy(&vsMisc[4], ffState.clipPlanes, 6 * 16);
             if (!validVsMisc || memcmp(lastVsMisc, vsMisc, sizeof(vsMisc)) != 0) {
-                npt11_update_subresource(&npt, cbVSMisc, vsMisc, sizeof(vsMisc));
+                npt11_update_cb(&npt, cbVSMisc, vsMisc, sizeof(vsMisc));
                 memcpy(lastVsMisc, vsMisc, sizeof(vsMisc));
                 validVsMisc = TRUE;
             }
@@ -3384,7 +3391,7 @@ BOOL XpD3D9Device::PrepareDraw() {
             FLOAT ffBuf[128 * 4];
             tr9_ff_fill_vs_constants(&ffState, &fvk, ffBuf, 128);
             if (!validFfVsBuf || memcmp(lastFfVsBuf, ffBuf, sizeof(ffBuf)) != 0) {
-                npt11_update_subresource(&npt, cbFFVS, ffBuf, sizeof(ffBuf));
+                npt11_update_cb(&npt, cbFFVS, ffBuf, sizeof(ffBuf));
                 memcpy(lastFfVsBuf, ffBuf, sizeof(ffBuf));
                 validFfVsBuf = TRUE;
             }
@@ -3408,7 +3415,7 @@ BOOL XpD3D9Device::PrepareDraw() {
         for (UINT s = 0; s < 8; ++s)
             tr9_color_to_float4(tss[s][D3DTSS_CONSTANT], &psMisc[(3 + s) * 4]);
         if (!validPsMisc || memcmp(lastPsMisc, psMisc, sizeof(psMisc)) != 0) {
-            npt11_update_subresource(&npt, cbPSMisc, psMisc, sizeof(psMisc));
+            npt11_update_cb(&npt, cbPSMisc, psMisc, sizeof(psMisc));
             memcpy(lastPsMisc, psMisc, sizeof(psMisc));
             validPsMisc = TRUE;
         }
@@ -3466,16 +3473,13 @@ BOOL XpD3D9Device::PrepareDraw() {
             curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
         }
         if (psConstDirtyStart < psConstDirtyEnd) {
-            npt11_update_buffer_range(&npt, cbPSFloat,
-                                      psConstDirtyStart * 16u,
-                                      &psConstF[psConstDirtyStart * 4u],
-                                      (psConstDirtyEnd - psConstDirtyStart) * 16u);
+            npt11_update_cb(&npt, cbPSFloat, psConstF, sizeof(psConstF));
             psConstDirtyStart = psConstDirtyEnd = 0;
         }
         if (psIntBoolDirty) {
             INT ibBuf[20 * 4];
             pack_int_bool(psConstI, psConstB, ibBuf);
-            npt11_update_subresource(&npt, cbPSIntBool, ibBuf, sizeof(ibBuf));
+            npt11_update_cb(&npt, cbPSIntBool, ibBuf, sizeof(ibBuf));
             psIntBoolDirty = FALSE;
         }
         if (boundPsCb0 != cbPSFloat)   { npt11_ps_set_cb(&npt, 0, cbPSFloat);   boundPsCb0 = cbPSFloat; }

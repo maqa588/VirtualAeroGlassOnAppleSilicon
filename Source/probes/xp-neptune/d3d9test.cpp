@@ -1638,7 +1638,50 @@ int main(int argc, char **argv) {
     printf("Test23(HDR-FP16-Blend): hdr=0x%08lx shadow=0x%08lx rgb=(%d,%d,%d) %s\n",
            (DWORD)hdrCaps, (DWORD)shadowCaps, r, g, b, ok23 ? "PASS" : "FAIL");
     passed += (ok23 ? 1 : 0);
-    printf("SUMMARY: %d/23 PASS\n", passed);
+
+    DWORD textureFactor = 0;
+    bool ok24 = SUCCEEDED(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &textureFactor)) &&
+        textureFactor == 0xffffffffu && vs3 && quadTex;
+    dev->SetVertexShader(vs3);
+    dev->SetPixelShader(NULL);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+    dev->SetTexture(0, quadTex);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    for (UINT pass = 0; pass < 2; ++pass) {
+        if (pass)
+            dev->SetRenderState(D3DRS_TEXTUREFACTOR, 0x80ffffffu);
+        r = g = b = 0;
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+        dev->BeginScene();
+        const HRESULT draw = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+        dev->EndScene();
+        const int expectedRed = pass ? 128 : 255;
+        const bool matches = SUCCEEDED(draw) && SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+            sample_bb(dev, 112, 112, &r, &g, &b) && abs(r - expectedRed) <= 4 && g < 5 && b < 5;
+        ok24 = ok24 && matches;
+        printf("Test24(FF-TextureFactor) pass %u: rgb=(%d,%d,%d) %s\n",
+               pass + 1, r, g, b, matches ? "PASS" : "FAIL");
+    }
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, textureFactor);
+    printf("Test24(FF-TextureFactor): default=0x%08lx %s\n", textureFactor, ok24 ? "PASS" : "FAIL");
+    passed += (ok24 ? 1 : 0);
+    printf("SUMMARY: %d/24 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1662,5 +1705,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 23) ? 0 : 5;
+    return (passed == 24) ? 0 : 5;
 }

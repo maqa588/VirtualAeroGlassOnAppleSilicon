@@ -1356,7 +1356,7 @@ struct DrawTailEntry {
     D3DVIEWPORT9 viewport;
     RECT scissor;
     DWORD states[sizeof(kDrawTailStates) / sizeof(kDrawTailStates[0])];
-    DWORD colorOp, alphaOp, colorArg1, alphaArg1;
+    DWORD colorOp, colorArg1, colorArg2, alphaOp, alphaArg1, alphaArg2, textureFactor;
     D3DVERTEXELEMENT9 elements[12];
     DrawTailTexture textures[XP_SAMPLERS];
     UINT vertex[DRAW_TAIL_VERTICES], bytes[DRAW_TAIL_VERTICES];
@@ -3149,6 +3149,7 @@ void XpD3D9Device::InitDefaults() {
     ffState.rs[D3DRS_DESTBLENDALPHA] = D3DBLEND_ZERO;
     ffState.rs[D3DRS_BLENDOPALPHA] = D3DBLENDOP_ADD;
     ffState.rs[D3DRS_BLENDFACTOR] = 0xFFFFFFFFu;
+    ffState.rs[D3DRS_TEXTUREFACTOR] = 0xFFFFFFFFu;
     ffState.rs[D3DRS_COLORWRITEENABLE] = 0xFu;
 
     for (UINT s = 0; s < 8; ++s) {
@@ -4136,7 +4137,10 @@ void XpD3D9Device::CaptureDrawTail(D3DPRIMITIVETYPE pt, UINT prims, UINT first, 
     for (UINT i = 0; i < sizeof(kDrawTailStates) / sizeof(kDrawTailStates[0]); ++i)
         entry.states[i] = ffState.rs[kDrawTailStates[i]];
     entry.colorOp = tss[0][D3DTSS_COLOROP]; entry.colorArg1 = tss[0][D3DTSS_COLORARG1];
+    entry.colorArg2 = tss[0][D3DTSS_COLORARG2];
     entry.alphaOp = tss[0][D3DTSS_ALPHAOP]; entry.alphaArg1 = tss[0][D3DTSS_ALPHAARG1];
+    entry.alphaArg2 = tss[0][D3DTSS_ALPHAARG2];
+    entry.textureFactor = ffState.rs[D3DRS_TEXTUREFACTOR];
     for (UINT i = 0; i < XP_SAMPLERS; ++i) {
         if (!textures[i]) continue;
         XpTexture *tex = textures[i];
@@ -4196,10 +4200,11 @@ void XpD3D9Device::FinishDrawTail()
                           d.states[0], d.states[1], d.states[2], d.states[3], d.states[4], d.states[5],
                           d.states[6], d.states[7], d.states[8], d.states[9], d.states[10], d.states[11],
                           d.states[12], d.states[13], d.states[14], d.states[15], d.states[16], d.states[17]);
-            trace_adapter("  viewport=%lu,%lu %lux%lu z=%g..%g scissorRect=%ld,%ld..%ld,%ld tss0 colorOp=%lu colorArg1=0x%lx alphaOp=%lu alphaArg1=0x%lx\n",
+            trace_adapter("  viewport=%lu,%lu %lux%lu z=%g..%g scissorRect=%ld,%ld..%ld,%ld\n",
                           d.viewport.X, d.viewport.Y, d.viewport.Width, d.viewport.Height, d.viewport.MinZ,
-                          d.viewport.MaxZ, d.scissor.left, d.scissor.top, d.scissor.right, d.scissor.bottom,
-                          d.colorOp, d.colorArg1, d.alphaOp, d.alphaArg1);
+                          d.viewport.MaxZ, d.scissor.left, d.scissor.top, d.scissor.right, d.scissor.bottom);
+            trace_adapter("  tss0 colorOp=%lu colorArg1=0x%lx colorArg2=0x%lx alphaOp=%lu alphaArg1=0x%lx alphaArg2=0x%lx textureFactor=0x%08lx\n",
+                          d.colorOp, d.colorArg1, d.colorArg2, d.alphaOp, d.alphaArg1, d.alphaArg2, d.textureFactor);
             for (UINT s = 0; s < XP_SAMPLERS; ++s) {
                 const DrawTailTexture &t = d.textures[s];
                 if (t.id) trace_adapter("  tex %s%u id=%I64x boundSrv=%I64x fmt=%u %ux%u levels=%u usage=0x%lx min=%lu mag=%lu srgb=%lu\n",

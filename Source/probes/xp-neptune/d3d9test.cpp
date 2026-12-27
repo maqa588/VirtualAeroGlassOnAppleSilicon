@@ -262,6 +262,8 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     static const WORD colors565[6] = { 0xf800, 0x07e0, 0x001f, 0xffe0, 0xf81f, 0x07ff };
     const bool renderTarget = format == D3DFMT_R32F;
     const bool compressed = format == D3DFMT_DXT1 || format == D3DFMT_DXT3;
+    const bool wide = format == D3DFMT_A16B16G16R16F || format == D3DFMT_A16B16G16R16;
+    const UINT sampleMip = wide ? 2 : 3;
     IDirect3DCubeTexture9 *cube = NULL;
     HRESULT hr = dev->CreateCubeTexture(8, 4, renderTarget ? D3DUSAGE_RENDERTARGET : 0,
         format, renderTarget ? D3DPOOL_DEFAULT : D3DPOOL_MANAGED, &cube, NULL);
@@ -275,7 +277,7 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     for (UINT face = 0; face < 6 && ok; ++face) {
         IDirect3DSurface9 *surface = NULL;
         D3DLOCKED_RECT lock;
-        hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 3, &surface);
+        hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, sampleMip, &surface);
         if (SUCCEEDED(hr) && renderTarget) {
             hr = dev->SetRenderTarget(0, surface);
             if (SUCCEEDED(hr)) {
@@ -292,6 +294,15 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
                 memset(data, 0xff, alpha);
                 memset(data + alpha, 0, 8);
                 memcpy(data + alpha, &colors565[face], sizeof(WORD));
+            } else if (wide) {
+                // The axis sample lies between both columns of the 2x2 mip.
+                const WORD one = format == D3DFMT_A16B16G16R16F ? 0x3c00 : 0xffff;
+                const DWORD color = colors[face];
+                const WORD row[8] = { 0, 0, 0, one,
+                    (WORD)((color & 0xff0000u) ? one : 0), (WORD)((color & 0xff00u) ? one : 0),
+                    (WORD)((color & 0xffu) ? one : 0), one };
+                memcpy(data, row, sizeof(row));
+                memcpy(data + lock.Pitch, row, sizeof(row));
             } else {
                 memcpy(data, &colors[face], sizeof(DWORD));
             }
@@ -304,9 +315,13 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
         ok = SUCCEEDED(dev->SetRenderTarget(0, savedRT)) && ok;
         savedRT->Release();
     }
-    if (renderTarget) {
-        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    DWORD minFilter = D3DTEXF_POINT, magFilter = D3DTEXF_POINT, mipFilter = D3DTEXF_NONE;
+    if (renderTarget || wide) {
+        dev->GetSamplerState(0, D3DSAMP_MINFILTER, &minFilter);
+        dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &magFilter);
+        dev->GetSamplerState(0, D3DSAMP_MIPFILTER, &mipFilter);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, wide ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, wide ? D3DTEXF_LINEAR : D3DTEXF_POINT);
         dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
     }
     dev->SetVertexShader(NULL);
@@ -323,7 +338,7 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
     dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 3);
+    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, sampleMip);
     dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
     ok = SUCCEEDED(dev->SetTexture(0, cube)) && ok;
     dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
@@ -347,15 +362,21 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     for (UINT face = 0; face < 6 && ok; ++face) {
         int r = 0, g = 0, b = 0;
         const DWORD color = renderTarget ? (face + 1) * 32u << 16 : colors[face];
+        const UINT divisor = wide ? 2 : 1;
         ok = sample_bb(dev, 64 + (face % 3) * 112, 64 + (face / 3) * 112, &r, &g, &b) &&
-             abs(r - (int)((color >> 16) & 255)) <= 4 &&
-             abs(g - (int)((color >> 8) & 255)) <= 4 &&
-             abs(b - (int)(color & 255)) <= 4;
+             abs(r - (int)(((color >> 16) & 255) / divisor)) <= 4 &&
+             abs(g - (int)(((color >> 8) & 255) / divisor)) <= 4 &&
+             abs(b - (int)((color & 255) / divisor)) <= 4;
         if (!ok) printf("Cube format %08lx face %u: (%d,%d,%d)\n", (DWORD)format, face, r, g, b);
     }
     dev->SetTexture(0, NULL);
     cube->Release();
     dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
+    if (renderTarget || wide) {
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, minFilter);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, magFilter);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, mipFilter);
+    }
     printf("Cube format %08lx: %s\n", (DWORD)format, ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -1548,7 +1569,76 @@ int main(int argc, char **argv) {
     if (copyDst) copyDst->Release();
     if (copySrc) copySrc->Release();
     passed += (ok21 ? 1 : 0);
-    printf("SUMMARY: %d/21 PASS\n", passed);
+
+    const DWORD cubeQueries = D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP;
+    const bool fp16Cube = SUCCEEDED(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        cubeQueries, D3DRTYPE_CUBETEXTURE, D3DFMT_A16B16G16R16F)) && test_cube(dev, D3DFMT_A16B16G16R16F);
+    const bool unormCube = SUCCEEDED(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        cubeQueries, D3DRTYPE_CUBETEXTURE, D3DFMT_A16B16G16R16)) && test_cube(dev, D3DFMT_A16B16G16R16);
+    const bool ok22 = fp16Cube && unormCube;
+    printf("Test22(HDR-CubeTextures): FP16=%s UNORM16=%s %s\n",
+           fp16Cube ? "PASS" : "FAIL", unormCube ? "PASS" : "FAIL", ok22 ? "PASS" : "FAIL");
+    passed += (ok22 ? 1 : 0);
+
+    bool ok23 = false;
+    IDirect3DTexture9 *hdr = NULL;
+    IDirect3DSurface9 *hdrRT = NULL, *savedRT = NULL;
+    const D3DFORMAT hdrFmt = D3DFMT_A16B16G16R16F;
+    const DWORD hdrQuery = D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING;
+    const HRESULT hdrCaps = d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        hdrQuery, D3DRTYPE_TEXTURE, hdrFmt);
+    const HRESULT shadowCaps = d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, D3DFMT_R32F);
+    r = g = b = 0;
+    if (SUCCEEDED(hdrCaps) && SUCCEEDED(shadowCaps) && vs2 && ps2 && vs3 && ps3 &&
+        SUCCEEDED(dev->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, hdrFmt, D3DPOOL_DEFAULT, &hdr, NULL)) &&
+        SUCCEEDED(hdr->GetSurfaceLevel(0, &hdrRT)) && SUCCEEDED(dev->GetRenderTarget(0, &savedRT)) &&
+        SUCCEEDED(dev->SetRenderTarget(0, hdrRT))) {
+        static const Vtx3D hdrQuad[4] = {
+            { -1, 1, 0.5f, 0xffffffffu }, { 1, 1, 0.5f, 0xffffffffu },
+            { 1, -1, 0.5f, 0xffffffffu }, { -1, -1, 0.5f, 0xffffffffu }
+        };
+        const float zero[4] = { 0, 0, 0, 0 };
+        const float light[4] = { 1.5f, 0.25f, 0.5f, 1 };
+        const float exposure[4] = { 0.25f, 0.25f, 0.25f, 1 };
+        dev->SetVertexShader(vs2);
+        dev->SetPixelShader(ps2);
+        dev->SetVertexShaderConstantF(0, zero, 1);
+        dev->SetPixelShaderConstantF(0, light, 1);
+        dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+        dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        dev->BeginScene();
+        const HRESULT draw1 = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, hdrQuad, sizeof(Vtx3D));
+        const HRESULT draw2 = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, hdrQuad, sizeof(Vtx3D));
+        dev->EndScene();
+
+        const HRESULT restored = dev->SetRenderTarget(0, savedRT);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetVertexShader(vs3);
+        dev->SetPixelShader(ps3);
+        dev->SetPixelShaderConstantF(0, exposure, 1);
+        dev->SetTexture(0, hdr);
+        dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+        dev->BeginScene();
+        const HRESULT sampleDraw = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+        dev->EndScene();
+        // After exposure the unclamped FP16 accumulation (3,0.5,1) maps to (191,32,64).
+        ok23 = SUCCEEDED(draw1) && SUCCEEDED(draw2) && SUCCEEDED(restored) && SUCCEEDED(sampleDraw) &&
+            SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) && sample_bb(dev, 192, 192, &r, &g, &b) &&
+            abs(r - 191) <= 4 && abs(g - 32) <= 4 && abs(b - 64) <= 4;
+        dev->SetTexture(0, NULL);
+    }
+    if (savedRT) savedRT->Release();
+    if (hdrRT) hdrRT->Release();
+    if (hdr) hdr->Release();
+    printf("Test23(HDR-FP16-Blend): hdr=0x%08lx shadow=0x%08lx rgb=(%d,%d,%d) %s\n",
+           (DWORD)hdrCaps, (DWORD)shadowCaps, r, g, b, ok23 ? "PASS" : "FAIL");
+    passed += (ok23 ? 1 : 0);
+    printf("SUMMARY: %d/23 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1572,5 +1662,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 21) ? 0 : 5;
+    return (passed == 23) ? 0 : 5;
 }

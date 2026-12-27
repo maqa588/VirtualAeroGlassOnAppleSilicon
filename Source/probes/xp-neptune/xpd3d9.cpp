@@ -451,6 +451,7 @@ static BOOL supports_cube_format(D3DFORMAT format, DWORD usage)
     if (usage == D3DUSAGE_RENDERTARGET) return format == D3DFMT_R32F;
     if (usage) return FALSE;
     return format == D3DFMT_R32F || format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 ||
+           format == D3DFMT_A16B16G16R16F || format == D3DFMT_A16B16G16R16 ||
            format == D3DFMT_DXT1 || format == D3DFMT_DXT3;
 }
 

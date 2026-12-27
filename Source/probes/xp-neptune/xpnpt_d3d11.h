@@ -262,6 +262,7 @@ BOOL npt11_set_scanout_blob(NPT11_CLIENT *c, ULONG res_id,
                             ULONG w, ULONG h, ULONG virtio_fmt,
                             ULONG stride, ULONG offset);
 BOOL npt11_flush_scanout(NPT11_CLIENT *c, ULONG res_id, ULONG w, ULONG h);
+BOOL npt11_has_hardware_cursor(NPT11_CLIENT *c);
 
 #ifdef __cplusplus
 }

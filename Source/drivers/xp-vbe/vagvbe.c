@@ -11,6 +11,11 @@
  */
 
 #include "videoprt_min.h"
+#ifdef VAG_XP_CURSOR
+#define FILE_WRITE_ACCESS 2U
+#include "vagcursor.h"
+LONG VagForwardCursor(ULONG adapter, PVOID buffer, ULONG bytes);
+#endif
 
 /* QEMU standard VGA PCI IDs (-vga std) and VirtIO-VGA-GL single-GPU IDs */
 #define VAGVBE_PCI_VENDOR_ID            0x1234
@@ -497,6 +502,14 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
     ULONG_PTR Info = 0;
 
     switch (RequestPacket->IoControlCode) {
+#ifdef VAG_XP_CURSOR
+    case VAG_CURSOR_VIDEO_IOCTL:
+        if (!Ext->FbPhysAddr.u.HighPart && Ext->FbPhysAddr.u.LowPart) {
+            Status = VagForwardCursor(Ext->FbPhysAddr.u.LowPart, RequestPacket->InputBuffer,
+                                      RequestPacket->InputBufferLength);
+        }
+        break;
+#endif
     case IOCTL_VIDEO_QUERY_NUM_AVAIL_MODES:
         if (RequestPacket->OutputBufferLength < sizeof(VIDEO_NUM_MODES)) {
             Status = ERROR_INSUFFICIENT_BUFFER;

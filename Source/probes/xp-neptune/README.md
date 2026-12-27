@@ -2,7 +2,7 @@
 
 [当前 XP 图形兼容性、dxdiag 与 3DMark 测试范围](COMPATIBILITY.md)
 
-仅用于有快照的隔离测试副本。不安装系统显示 DLL，不替换 XP 的系统组件，保留原有 `vagvbe` 二维显示。
+仅用于有快照的隔离测试副本。Neptune 驱动包安装自研 XPDM 显示 DLL `vagdisp.dll`，默认使用 XP 自带的 `framebuf.dll`。D3D9、D3D8、DirectDraw/D3D7 和 OpenGL 仍从应用目录加载，共用 `xpnpt.sys` 的 Neptune 传输。
 
 - **v0.3**：`xpnpt.sys` 常驻 WDM VirtIO-GPU/Neptune 传输驱动（`\\.\XpNeptune0`，IOCTL ABI v1）+ `xptri.exe`（直连 Neptune v2 D3D11 离屏渲染与 `StretchDIBits` 窗口显示）。
 - **v0.4（P4）**：抽取无 WDDM 依赖的 Triton D3D9 核心（`triton9/`），封装可复用 Neptune v2 D3D11 客户端（`xpnpt_d3d11.{h,c}`），实现应用目录内局部 `d3d9.dll`（`Direct3DCreate9` → `IDirect3D9` → `IDirect3DDevice9` → `Clear` / `DrawPrimitive` / `DrawPrimitiveUP` / `DrawIndexedPrimitive` / `Present`），并通过标准 `<d3d9.h>` 程序 `d3d9test.exe` 在 XP SP3 x86 真机虚拟环境实测通过。
@@ -11,7 +11,8 @@
 ## 架构与文件
 
 - [xpnpt_ioctl.h](xpnpt_ioctl.h)：共享 C89 IOCTL ABI（`\\.\XpNeptune0`，ABI v1）。
-- [xpnpt.c](xpnpt.c)：XP x86 WDM 功能驱动（`1af4:1050` class `0x0380` 独占绑定），`<ntifs.h>`、16 项 split virtqueue、16 KiB DMA 缓冲、BAR4 64 KiB 对齐分配及 `KeStackAttachProcess` 安全解映射用户态 MDL。
+- [xpnpt.c](xpnpt.c)：VirtIO GPU（`1af4:1050`）的 WDM 下层过滤驱动。通过控制队列提供 Neptune 传输，使用 BAR4 保存共享 blob，通过 `KeStackAttachProcess` 解映射用户态 MDL。
+- [vagdisp.c](../../drivers/xp-vbe/vagdisp.c)：XPDM GDI 显示驱动。经 `EngDeviceIoControl` 向 `vagvbe.sys` 枚举、设置模式和映射帧缓冲，GDI 直接在映射的 RGB565 或 32 位表面绘制。
 - [xpnpt_d3d11.h](xpnpt_d3d11.h) · [xpnpt_d3d11.c](xpnpt_d3d11.c)：可复用 Neptune v2 D3D11 客户端（128 KiB 命令环 + 2 MiB 回读区，支持 Buffer/Tex2D（含 mip）/SRV/RTV（指定 mip）/DSV/Sampler/VS/PS/IL/RS/DS/Blend/CB/Scissor/IndexedDraw/CopyResource/RESOURCE_MAP、`RING_WA_OFF` workaround 协商；缓冲分块与 2D 纹理分条 `has_box=1` 上传）。
 - [triton9/](triton9/)：从上游 Mesa Triton 抽取的无 WDDM 核心（`tritonDxbc.{h,c}`、`tritonDDI9_sm4.h`、`tritonDDI9_shader.c`、`tritonDDI9_ff.c`，MIT），配独立 `tritonDDI9.h` 与 WDK 7.1 兼容头（`compat/{stdint.h,triton_log.h,npt_workaround.h}`）。`npt_workaround.h` 已与宿主 `npt_library.h` 位定义对齐，并通过 `npt_set_host_workaround_flags` 在运行期接收宿主标志。
 - [xpd3d9.cpp](xpd3d9.cpp) · [xpd3d9.def](xpd3d9.def)：局部 `d3d9.dll` COM 实现（`IDirect3D9`、`IDirect3DDevice9`、`IDirect3DTexture9`、`IDirect3DSurface9`（后备缓冲及纹理 mip）、`IDirect3DVertexBuffer9`、`IDirect3DIndexBuffer9`、`IDirect3DVertexDeclaration9`、`IDirect3DVertexShader9`、`IDirect3DPixelShader9`、`IDirect3DStateBlock9`）。
@@ -19,6 +20,26 @@
 - [xptri.c](xptri.c) · [lab.c](lab.c) · [xpnpt.inf](xpnpt.inf) · [build.cmd](build.cmd) · [make-iso.sh](make-iso.sh)：原有探针、安装/卸载工具与 WDK 7.1 ISO 构建脚本。
 
 ## 实测环境和复现
+
+### 单 GPU XPDM 实验
+
+在采用 `virtio-vga-gl` 的 XP SP3 x86 测试副本中，管理员运行：
+
+```bat
+D:\build.cmd
+cd /d C:\xpnpt
+lab install
+```
+
+重启并确认 `lab abi` 显示预期的传输版本后，运行 `lab use-display` 并再次重启。用显示属性切换 32 位和 16 位模式，检查桌面刷新，再用应用目录中的测试程序验证原有 Neptune 路径。恢复时运行 `lab restore-display` 并重启。也可以通过安装前快照恢复。
+
+`build.cmd` 同时输出可复制到其他 XP 测试机的 `C:\xpnpt\package`。管理员从 `driver` 目录运行 `lab.exe install`，重启后运行 `lab.exe use-display` 再重启。将 `app-local` 中的四个 DLL 一起部署到目标应用的 EXE 旁。D3D8、DirectDraw/D3D7 和 OpenGL 使用同目录的 Neptune D3D9 实现。系统 DirectDraw/D3D HAL 与 OpenGL ICD 仍待接入。
+
+首轮单 GPU 验证中，XP SP3 x86 冷启动后报告 `vagdisp.dll` 为活动显示驱动。800×600×32、1024×768×16、1280×800×32 的模式切换及 GDI 像素读写均通过。Neptune ABI 2 与 DXMT 后端上，D3D9 探针通过 26/26 项，D3D8、DirectDraw/D3D7、OpenGL 探针各通过 4/4 项。
+
+XPDM 通过 `vagvbe.sys` 将光标形状、位置和显隐状态传到 `xpnpt.sys`。Neptune 在控制队列上传位图，在 VirtIO-GPU 队列 1 更新光标。支持最大 64×64 的预乘 BGRA 和可表达为透明、黑色、白色的单色光标。需要反色、超尺寸或上传失败时由 GDI 模拟。现有异步 DirectScanout 绘制的备用箭头只在硬件光标未接管时使用。窗口化 3D 仍通过现有 Present 路径显示。
+
+### 历史双设备实验
 
 1. 独立 XP 副本 + WDK 7.1（`C:\WinDDK\7600.16385.1`）+ 安装前可回滚快照。
 2. QEMU 启动参数保留 `VGA` 作为主桌面输出、`virtio-gpu-gl-pci` 作为副加速卡且 `max_outputs=1`（**不要使用 `max_outputs=0`**）。

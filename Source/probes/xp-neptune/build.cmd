@@ -5,6 +5,16 @@ if not exist C:\xpnpt mkdir C:\xpnpt
 if not exist C:\xpnpt\triton9 mkdir C:\xpnpt\triton9
 if not exist C:\xpnpt\triton9\compat mkdir C:\xpnpt\triton9\compat
 copy /y "%~dp0xpnpt.*" C:\xpnpt\ >nul
+set "DISPLAY_SOURCE=%~dp0..\..\drivers\xp-vbe\"
+if exist "%~dp0build-display.cmd" set "DISPLAY_SOURCE=%~dp0"
+copy /y "%DISPLAY_SOURCE%vagdisp.c" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%build-display.cmd" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%vagcursor.h" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%vagcursor-miniport.c" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
 if exist "%~dp0..\..\drivers\xp-vbe\vagvbe.c" copy /y "%~dp0..\..\drivers\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
 if exist "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" copy /y "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" C:\xpnpt\ >nul
 if exist "%~dp0..\xp-vbe\vagvbe.c" copy /y "%~dp0..\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
@@ -31,17 +41,21 @@ copy /y "%~dp0triton9\compat\*.*" C:\xpnpt\triton9\compat\ >nul
 if not defined DDKBUILDENV call "%KIT%\bin\setenv.bat" %KIT% fre x86 WXP
 if errorlevel 1 exit /b 1
 cd /d C:\xpnpt
+call build-display.cmd
+if errorlevel 1 exit /b 1
 cl /nologo /c /W4 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 /DWINVER=0x0501 /D_WIN32_WINNT=0x0501 /DNTDDI_VERSION=0x05010000 /I"%KIT%\inc\ddk" /I"%KIT%\inc\api" /I"%KIT%\inc\crt" xpnpt.c
 if errorlevel 1 exit /b 1
 link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:xpnpt.sys xpnpt.obj /libpath:"%KIT%\lib\wxp\i386" ntoskrnl.lib hal.lib
 if errorlevel 1 exit /b 1
 if exist vagvbe.c (
-    cl /nologo /c /W3 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 vagvbe.c
+    cl /nologo /c /W3 /O1 /Zl /Gz /GS- /DVAG_XP_CURSOR /D_X86_=1 /Di386=1 vagvbe.c
     if errorlevel 1 exit /b 1
-    link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:vagvbe.sys vagvbe.obj /libpath:"%KIT%\lib\wxp\i386" videoprt.lib
+    cl /nologo /c /W3 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 /DWINVER=0x0501 /D_WIN32_WINNT=0x0501 /DNTDDI_VERSION=0x05010000 /I"%KIT%\inc\ddk" /I"%KIT%\inc\api" /I"%KIT%\inc\crt" vagcursor-miniport.c
+    if errorlevel 1 exit /b 1
+    link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:vagvbe.sys vagvbe.obj vagcursor-miniport.obj /libpath:"%KIT%\lib\wxp\i386" videoprt.lib ntoskrnl.lib hal.lib
     if errorlevel 1 exit /b 1
 )
-cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 lab.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" setupapi.lib newdev.lib advapi32.lib
+cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 lab.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" setupapi.lib newdev.lib advapi32.lib user32.lib
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 xptri.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib
 if errorlevel 1 exit /b 1
@@ -76,4 +90,24 @@ cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I C:\xpnpt /I"%KIT%\inc\api" /I"%K
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I C:\xpnpt /I"%KIT%\inc\api" /I"%KIT%\inc\crt" wglgears.cpp /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib opengl32.lib
 if errorlevel 1 exit /b 1
-echo XP Neptune v0.8.0 (vagvbe.sys, xpnpt.sys, xptri.exe, d3d9.dll, d3d8.dll, ddraw.dll, opengl32.dll, wglgears.exe + test suites) built in C:\xpnpt
+set "XP_PACKAGE=C:\xpnpt\package"
+if not exist "%XP_PACKAGE%\driver" mkdir "%XP_PACKAGE%\driver"
+if not exist "%XP_PACKAGE%\app-local" mkdir "%XP_PACKAGE%\app-local"
+for %%F in (vagdisp.dll vagvbe.sys xpnpt.sys xpnpt.inf lab.exe) do (
+    copy /y "%%F" "%XP_PACKAGE%\driver\" >nul
+    if errorlevel 1 exit /b 1
+)
+for %%F in (d3d9.dll d3d8.dll ddraw.dll opengl32.dll) do (
+    copy /y "%%F" "%XP_PACKAGE%\app-local\" >nul
+    if errorlevel 1 exit /b 1
+)
+(
+    echo Virtual Aero Glass for Windows XP SP3 x86 on VirtIO-VGA-GL
+    echo.
+    echo Run driver\lab.exe install as administrator and reboot.
+    echo Run driver\lab.exe abi, then driver\lab.exe use-display and reboot.
+    echo Run driver\lab.exe restore-display and reboot to restore framebuf.dll.
+    echo Copy the four DLLs from app-local next to a game's executable to enable Neptune 3D.
+    echo The 3D DLLs are application-local. Install them with the game's executable.
+) > "%XP_PACKAGE%\README.txt"
+echo XP Neptune driver and application-local 3D package built in %XP_PACKAGE%

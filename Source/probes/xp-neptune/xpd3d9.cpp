@@ -1395,6 +1395,7 @@ public:
     BOOL windowed;
     BOOL directScanout;
     ULONGLONG scanoutTex[2];
+    ULONGLONG scanoutRtv[2];
     ULONG scanoutResId[2];
     ULONG scanoutStride[2];
     ULONG scanoutOffset[2];
@@ -2893,6 +2894,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     presentLogged = presentFailureLogged = false;
     memset(&npt, 0, sizeof(npt));
     memset(scanoutTex, 0, sizeof(scanoutTex));
+    memset(scanoutRtv, 0, sizeof(scanoutRtv));
     memset(scanoutResId, 0, sizeof(scanoutResId));
     memset(scanoutStride, 0, sizeof(scanoutStride));
     memset(scanoutOffset, 0, sizeof(scanoutOffset));
@@ -3076,6 +3078,7 @@ BOOL XpD3D9Device::InitDirectScanout() {
             ReleaseDirectScanout();
             return FALSE;
         }
+        (void)npt11_create_rtv(&npt, scanoutTex[i], &scanoutRtv[i]);
     }
     scanoutCur = 0;
     scanoutPending = FALSE;
@@ -3095,6 +3098,10 @@ void XpD3D9Device::ReleaseDirectScanout() {
     if (g_scanoutDevHandle == npt.dev) g_scanoutDevHandle = INVALID_HANDLE_VALUE;
     if (!hadAny) return;
     for (UINT i = 0; i < 2; ++i) {
+        if (scanoutRtv[i]) {
+            npt11_release(&npt, scanoutRtv[i]);
+            scanoutRtv[i] = 0;
+        }
         if (scanoutTex[i]) {
             npt11_release(&npt, scanoutTex[i]);
             scanoutTex[i] = 0;
@@ -4587,13 +4594,70 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
                 }
             }
             if (okFlip) {
-                if (!npt11_copy_resource(&npt, scanoutTex[idx], rtTex) ||
-                    !npt11_flush(&npt)) {
+                if (!npt11_copy_resource(&npt, scanoutTex[idx], rtTex)) {
                     okFlip = FALSE;
                 } else {
-                    scanoutPending = TRUE;
-                    scanoutPendingIdx = idx;
-                    scanoutCur = idx ^ 1u;
+                    if (scanoutRtv[idx]) {
+                        CURSORINFO ci;
+                        memset(&ci, 0, sizeof(ci));
+                        ci.cbSize = sizeof(ci);
+                        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) &&
+                            ci.ptScreenPos.x >= 0 && ci.ptScreenPos.y >= 0 &&
+                            ci.ptScreenPos.x < (LONG)width && ci.ptScreenPos.y < (LONG)height &&
+                            !npt11_has_hardware_cursor(&npt)) {
+                            struct CurVert { float x, y, z, rhw; DWORD col; };
+                            float sx = (float)ci.ptScreenPos.x, sy = (float)ci.ptScreenPos.y;
+                            DWORD blk = 0xFF000000u, wht = 0xFFFFFFFFu;
+                            CurVert outline[6] = {
+                                { sx - 1.0f, sy - 1.0f, 0.0f, 1.0f, blk }, { sx + 14.0f, sy + 13.0f, 0.0f, 1.0f, blk }, { sx - 1.0f, sy + 19.0f, 0.0f, 1.0f, blk },
+                                { sx + 4.0f,  sy + 13.0f, 0.0f, 1.0f, blk }, { sx + 10.0f, sy + 21.0f, 0.0f, 1.0f, blk }, { sx + 6.0f,  sy + 22.0f, 0.0f, 1.0f, blk }
+                            };
+                            CurVert fill[3] = {
+                                { sx, sy + 1.0f, 0.0f, 1.0f, wht }, { sx + 11.0f, sy + 12.0f, 0.0f, 1.0f, wht }, { sx + 1.0f, sy + 16.0f, 0.0f, 1.0f, wht }
+                            };
+                            ULONGLONG savedRtv = rtv;
+                            XpSurfaceBase *savedCurRT = curRT;
+                            XpSurfaceBase *savedCurDS = curDS;
+                            XpVDecl *savedDecl = curDecl;
+                            XpTexture *savedT0 = textures[0];
+                            XpVS *savedVS = curVS;
+                            XpPS *savedPS = curPS;
+                            DWORD savedZ = ffState.rs[D3DRS_ZENABLE], savedCull = ffState.rs[D3DRS_CULLMODE];
+                            DWORD savedBlend = ffState.rs[D3DRS_ALPHABLENDENABLE], savedAT = ffState.rs[D3DRS_ALPHATESTENABLE];
+                            DWORD savedSc = ffState.rs[D3DRS_SCISSORTESTENABLE];
+                            DWORD savedT0Op = tss[0][D3DTSS_COLOROP];
+                            DWORD savedT1Op = tss[1][D3DTSS_COLOROP];
+                            rtv = scanoutRtv[idx]; curRT = NULL; curDS = NULL;
+                            curVS = NULL; curPS = NULL; textures[0] = NULL;
+                            tss[0][D3DTSS_COLOROP] = D3DTOP_DISABLE;
+                            tss[1][D3DTSS_COLOROP] = D3DTOP_DISABLE;
+                            ffState.rs[D3DRS_ZENABLE] = D3DZB_FALSE; ffState.rs[D3DRS_CULLMODE] = D3DCULL_NONE;
+                            ffState.rs[D3DRS_ALPHABLENDENABLE] = FALSE; ffState.rs[D3DRS_ALPHATESTENABLE] = FALSE;
+                            ffState.rs[D3DRS_SCISSORTESTENABLE] = FALSE;
+                            if (savedDecl) savedDecl->AddRef();
+                            (void)SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+                            ResetBoundState();
+                            (void)DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, outline, sizeof(CurVert));
+                            (void)DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, fill, sizeof(CurVert));
+                            if (curDecl) curDecl->Release();
+                            curDecl = savedDecl;
+                            rtv = savedRtv; curRT = savedCurRT; curDS = savedCurDS;
+                            curVS = savedVS; curPS = savedPS; textures[0] = savedT0;
+                            tss[0][D3DTSS_COLOROP] = savedT0Op;
+                            tss[1][D3DTSS_COLOROP] = savedT1Op;
+                            ffState.rs[D3DRS_ZENABLE] = savedZ; ffState.rs[D3DRS_CULLMODE] = savedCull;
+                            ffState.rs[D3DRS_ALPHABLENDENABLE] = savedBlend; ffState.rs[D3DRS_ALPHATESTENABLE] = savedAT;
+                            ffState.rs[D3DRS_SCISSORTESTENABLE] = savedSc;
+                            ResetBoundState();
+                        }
+                    }
+                    if (!npt11_flush(&npt)) {
+                        okFlip = FALSE;
+                    } else {
+                        scanoutPending = TRUE;
+                        scanoutPendingIdx = idx;
+                        scanoutCur = idx ^ 1u;
+                    }
                 }
             }
         } else {

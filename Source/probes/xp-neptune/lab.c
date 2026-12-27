@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// XP x86 lab only. Restrict installation to the non-VGA VirtIO GPU.
+// XP x86 lab only. Restrict installation to the VirtIO GPU.
 #include <windows.h>
 #include <setupapi.h>
 #include <newdev.h>
@@ -10,6 +10,17 @@
 #define TARGET_VGA_CC "PCI\\VEN_1AF4&DEV_1050&CC_0300"
 #define TARGET_NONVGA "PCI\\VEN_1AF4&DEV_1050&CC_0380"
 #define TARGET_VGA    "PCI\\VEN_1AF4&DEV_1050"
+
+static BOOL SiblingPath(char *path, const char *name)
+{
+    DWORD length = GetModuleFileNameA(NULL, path, MAX_PATH);
+    char *base;
+    if (!length || length >= MAX_PATH) return FALSE;
+    base = strrchr(path, '\\');
+    if (!base || (size_t)(base + 1 - path) + strlen(name) >= MAX_PATH) return FALSE;
+    strcpy(base + 1, name);
+    return TRUE;
+}
 
 static const char *FindMatchingId(HDEVINFO list, SP_DEVINFO_DATA *device, DWORD prop)
 {
@@ -33,6 +44,107 @@ static const char *MatchTarget(HDEVINFO list, SP_DEVINFO_DATA *device)
     const char *match = FindMatchingId(list, device, SPDRP_HARDWAREID);
     if (match) return match;
     return FindMatchingId(list, device, SPDRP_COMPATIBLEIDS);
+}
+
+static HKEY OpenDisplaySettings(void)
+{
+    static const char registryRoot[] = "\\Registry\\Machine\\";
+    DISPLAY_DEVICEA display;
+    DWORD index;
+    HKEY key;
+
+    for (index = 0; ; ++index) {
+        memset(&display, 0, sizeof(display));
+        display.cb = sizeof(display);
+        if (!EnumDisplayDevicesA(NULL, index, &display, 0)) break;
+        if (!(display.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
+            _strnicmp(display.DeviceID, TARGET_VGA, sizeof(TARGET_VGA) - 1) ||
+            _strnicmp(display.DeviceKey, registryRoot, sizeof(registryRoot) - 1)) {
+            continue;
+        }
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, display.DeviceKey + sizeof(registryRoot) - 1,
+                          0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+            return key;
+        }
+    }
+    return NULL;
+}
+
+static int SelectDisplay(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL useXpdm)
+{
+    static const char inbox[] = "framebuf\0";
+    static const char xpdm[] = "vagdisp\0";
+    static const char file[] = "\\vagdisp.dll";
+    char service[128] = {0};
+    char path[MAX_PATH];
+    char source[MAX_PATH];
+    UINT length;
+    HKEY key;
+    LONG rc;
+
+    if (!SetupDiGetDeviceRegistryPropertyA(list, device, SPDRP_SERVICE, NULL,
+            (BYTE *)service, sizeof(service)-1, NULL) || _stricmp(service, "vagvbe")) {
+        puts("The VirtIO GPU is not using the vagvbe miniport");
+        return 2;
+    }
+    key = OpenDisplaySettings();
+    if (!key) {
+        puts("Cannot open the active VirtIO GPU display settings");
+        return 4;
+    }
+    if (useXpdm) {
+        length = GetSystemDirectoryA(path, sizeof(path));
+        if (!length || length > sizeof(path) - sizeof(file) ||
+            !SiblingPath(source, "vagdisp.dll")) {
+            puts("Cannot locate the display DLL or system directory");
+            RegCloseKey(key);
+            return 5;
+        }
+        memcpy(path + length, file, sizeof(file));
+        if (!CopyFileA(source, path, FALSE)) {
+            printf("Copy vagdisp.dll failed: %lu\n", GetLastError());
+            RegCloseKey(key);
+            return 5;
+        }
+    }
+    rc = RegSetValueExA(key, "InstalledDisplayDrivers", 0, REG_MULTI_SZ,
+                       (const BYTE *)(useXpdm ? xpdm : inbox),
+                       useXpdm ? sizeof(xpdm) : sizeof(inbox));
+    RegCloseKey(key);
+    if (rc == ERROR_SUCCESS) {
+        char driverKey[128] = {0};
+        if (SetupDiGetDeviceRegistryPropertyA(list, device, SPDRP_DRIVER, NULL,
+                (BYTE *)driverKey, sizeof(driverKey) - 1, NULL) && driverKey[0]) {
+            char settingsPath[MAX_PATH];
+            if (strlen(driverKey) + 64 < sizeof(settingsPath)) {
+                sprintf(settingsPath,
+                        "SYSTEM\\CurrentControlSet\\Control\\Class\\%s\\Settings",
+                        driverKey);
+                if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, settingsPath,
+                                  0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+                    rc = RegSetValueExA(key, "InstalledDisplayDrivers", 0, REG_MULTI_SZ,
+                                        (const BYTE *)(useXpdm ? xpdm : inbox),
+                                        useXpdm ? sizeof(xpdm) : sizeof(inbox));
+                    RegCloseKey(key);
+                }
+            }
+        }
+    }
+    if (rc == ERROR_SUCCESS &&
+        RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                      "SYSTEM\\CurrentControlSet\\Services\\vagvbe\\Device0",
+                      0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        rc = RegSetValueExA(key, "InstalledDisplayDrivers", 0, REG_MULTI_SZ,
+                            (const BYTE *)(useXpdm ? xpdm : inbox),
+                            useXpdm ? sizeof(xpdm) : sizeof(inbox));
+        RegCloseKey(key);
+    }
+    if (rc != ERROR_SUCCESS) {
+        printf("Select display failed: %ld\n", rc);
+        return 5;
+    }
+    printf("%s will load after reboot.\n", useXpdm ? "vagdisp" : "framebuf");
+    return 0;
 }
 
 static int Inspect(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL remove)
@@ -102,7 +214,13 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "install")) {
         const char *hwid = NULL;
-        HDEVINFO scan = SetupDiGetClassDevsA(NULL, "PCI", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        char inf[MAX_PATH];
+        HDEVINFO scan;
+        if (!SiblingPath(inf, "xpnpt.inf")) {
+            puts("Cannot locate xpnpt.inf beside lab.exe");
+            return 7;
+        }
+        scan = SetupDiGetClassDevsA(NULL, "PCI", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
         if (scan != INVALID_HANDLE_VALUE) {
             device.cbSize = sizeof(device);
             for (i = 0; SetupDiEnumDeviceInfo(scan, i, &device); ++i) {
@@ -112,7 +230,7 @@ int main(int argc, char **argv)
             SetupDiDestroyDeviceInfoList(scan);
         }
         if (!hwid) hwid = TARGET_NONVGA;
-        if (!UpdateDriverForPlugAndPlayDevicesA(NULL, hwid, "C:\\xpnpt\\xpnpt.inf",
+        if (!UpdateDriverForPlugAndPlayDevicesA(NULL, hwid, inf,
             INSTALLFLAG_FORCE, &reboot)) {
             printf("Update failed for %s: 0x%08lx\n", hwid, GetLastError());
             return 7;
@@ -124,7 +242,12 @@ int main(int argc, char **argv)
     device.cbSize = sizeof(device);
     for (i = 0; SetupDiEnumDeviceInfo(list, i, &device); ++i) {
         if (!MatchTarget(list, &device)) continue;
-        rc = Inspect(list, &device, argc == 2 && !strcmp(argv[1], "remove"));
+        if (argc == 2 && !strcmp(argv[1], "use-display"))
+            rc = SelectDisplay(list, &device, TRUE);
+        else if (argc == 2 && !strcmp(argv[1], "restore-display"))
+            rc = SelectDisplay(list, &device, FALSE);
+        else
+            rc = Inspect(list, &device, argc == 2 && !strcmp(argv[1], "remove"));
         break;
     }
     if (rc == 1) puts("No matching VirtIO GPU (1af4:1050)");

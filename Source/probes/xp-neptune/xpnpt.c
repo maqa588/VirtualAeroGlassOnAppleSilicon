@@ -4,6 +4,7 @@
 // and exposes versioned IOCTLs on \\.\XpNeptune0 for lab user-mode clients.
 #include <ntifs.h>
 #include "xpnpt_ioctl.h"
+#include "vagcursor.h"
 
 #define GPU_FEATURES       0x19UL /* VIRGL | RESOURCE_BLOB | CONTEXT_INIT */
 #define NEPTUNE_ID         7UL
@@ -14,8 +15,11 @@
 #define REPLY_DATA_DWORDS  64
 
 #define CMD_RES_UNREF        0x102UL
+#define CMD_RES_CREATE_2D    0x101UL
 #define CMD_SET_SCANOUT      0x103UL
 #define CMD_RES_FLUSH        0x104UL
+#define CMD_TRANSFER_2D      0x105UL
+#define CMD_ATTACH_BACKING   0x106UL
 #define CMD_GET_CAPSETINFO   0x108UL
 #define CMD_GET_CAPSET       0x109UL
 #define CMD_RES_CREATEBLOB   0x10cUL
@@ -25,6 +29,9 @@
 #define CMD_SUBMIT_3D      0x207UL
 #define CMD_RES_MAPBLOB    0x208UL
 #define CMD_RES_UNMAPBLOB  0x209UL
+#define CMD_UPDATE_CURSOR  0x300UL
+#define CMD_MOVE_CURSOR    0x301UL
+#define CURSOR_RESOURCE_ID 0xffffffffUL
 
 #define RESP_OK            0x1100UL
 #define RESP_INFO          0x1102UL
@@ -63,11 +70,34 @@ typedef struct _QUEUE {
     REPLY_PACKET reply;
 } QUEUE;
 
+typedef struct {
+    ULONG type, flags;
+    ULONGLONG fence;
+    ULONG context, padding;
+    ULONG scanout, x, y, posPadding;
+    ULONG resource, hotX, hotY, cursorPadding;
+} CURSOR_PACKET;
+
+typedef struct {
+    DESCRIPTOR desc[QUEUE_SIZE];
+    USHORT flags, avail, ring[QUEUE_SIZE];
+    volatile USHORT usedFlags, used;
+    volatile struct { ULONG id, bytes; } result[QUEUE_SIZE];
+    CURSOR_PACKET packet[QUEUE_SIZE];
+} CURSOR_QUEUE;
+
+typedef struct {
+    CURSOR_QUEUE queue;
+    ULONG pixels[VAG_CURSOR_SIZE][VAG_CURSOR_SIZE];
+} CURSOR_DMA;
+
 C_ASSERT(FIELD_OFFSET(REQ_PACKET, data) == 24);
 C_ASSERT(FIELD_OFFSET(REPLY_PACKET, data) == 24);
 C_ASSERT(sizeof(DESCRIPTOR) == 16);
 C_ASSERT(FIELD_OFFSET(QUEUE, usedFlags) % 4 == 0);
 C_ASSERT(sizeof(QUEUE) <= DMA_SIZE);
+C_ASSERT(sizeof(CURSOR_PACKET) == 56);
+C_ASSERT(FIELD_OFFSET(CURSOR_QUEUE, usedFlags) % 4 == 0);
 C_ASSERT(XPNPT_MAX_SUBMIT_BYTES + 8 <= REQ_DATA_DWORDS * 4);
 
 typedef struct _BLOB_ENTRY {
@@ -88,11 +118,18 @@ typedef struct _DEVICE {
     PDEVICE_OBJECT ctrlDevice;
     PDRIVER_OBJECT driverObject;
     KMUTEX lock;
+    KMUTEX cursorLock;
     BOOLEAN symLinkCreated;
     BOOLEAN ready;
     BOOLEAN queueDead;
     BOOLEAN dmaPinned;
     BOOLEAN scanoutActive;
+    BOOLEAN cursorResource;
+    BOOLEAN cursorDefined;
+    BOOLEAN cursorHasShape;
+    BOOLEAN cursorVisible;
+    ULONG cursorAdapter;
+    VAG_CURSOR_COMMAND cursorPosition;
 
     PUCHAR bar2Base, common, config, notifyBase, notify;
     ULONG barMapLen;
@@ -103,6 +140,9 @@ typedef struct _DEVICE {
     PDMA_ADAPTER adapter;
     QUEUE *queue;
     PHYSICAL_ADDRESS dma;
+    CURSOR_DMA *cursor;
+    PHYSICAL_ADDRESS cursorDma;
+    PUCHAR cursorNotify;
 
     ULONG stage, capsets, wire, caps, lastReply;
 
@@ -118,6 +158,12 @@ typedef struct _CTRL_DEVICE {
     PDEVICE_OBJECT self;
     DEVICE *owner;
 } CTRL_DEVICE;
+
+/* Lifetime covers every filter instance. Lock order is endpoint, control queue,
+ * then cursor queue. Moves use only the endpoint and cursor locks. */
+static PDEVICE_OBJECT cursorEndpoint;
+static DEVICE *cursorOwner;
+static KMUTEX cursorEndpointLock;
 
 #define READ16(p, offset) READ_REGISTER_USHORT((PUSHORT)((p) + (offset)))
 #define READ32(p, offset) READ_REGISTER_ULONG((PULONG)((p) + (offset)))
@@ -143,10 +189,32 @@ static BOOLEAN ResetDevice(PUCHAR common)
     return FALSE;
 }
 
+static PUCHAR ConfigureSplitQueue(DEVICE *dev, USHORT queueIndex,
+                                  ULONG dma, ULONG available, ULONG used)
+{
+    PUCHAR c = dev->common;
+    ULONG index;
+
+    WRITE16(c, 22, queueIndex);
+    if (READ16(c, 24) < QUEUE_SIZE || READ16(c, 28)) return NULL;
+    index = READ16(c, 30);
+    if ((ULONGLONG)index * dev->multiplier > dev->notifyLength - 2) return NULL;
+    WRITE16(c, 24, QUEUE_SIZE);
+    WRITE32(c, 32, dma);
+    WRITE32(c, 36, 0);
+    WRITE32(c, 40, dma + available);
+    WRITE32(c, 44, 0);
+    WRITE32(c, 48, dma + used);
+    WRITE32(c, 52, 0);
+    WRITE16(c, 28, 1);
+    return dev->notifyBase + index * dev->multiplier;
+}
+
 static BOOLEAN ConfigureQueue(DEVICE *dev)
 {
     PUCHAR c = dev->common;
-    ULONG high, low, index;
+    ULONG high, low;
+    dev->cursorNotify = NULL;
     if (!ResetDevice(c)) return FALSE;
     if (dev->queue) {
         RtlZeroMemory(dev->queue, DMA_SIZE);
@@ -154,6 +222,8 @@ static BOOLEAN ConfigureQueue(DEVICE *dev)
     }
     dev->queueDead = FALSE;
     dev->scanoutActive = FALSE;
+    dev->cursorResource = FALSE;
+    dev->cursorDefined = FALSE;
     WRITE_REGISTER_UCHAR(c + 20, 1);
     WRITE_REGISTER_UCHAR(c + 20, 3);
     WRITE32(c, 0, 0);
@@ -169,20 +239,15 @@ static BOOLEAN ConfigureQueue(DEVICE *dev)
     if (!(READ_REGISTER_UCHAR(c + 20) & 8)) return FALSE;
 
     dev->stage = 4;
-    WRITE16(c, 22, 0);
-    if (READ16(c, 24) < QUEUE_SIZE || READ16(c, 28)) return FALSE;
-    index = READ16(c, 30);
-    if ((ULONGLONG)index * dev->multiplier > dev->notifyLength - 2) return FALSE;
-    dev->notify = dev->notifyBase + index * dev->multiplier;
-    dev->queue->flags = 1; /* poll, suppress completion interrupts */
-    WRITE16(c, 24, QUEUE_SIZE);
-    WRITE32(c, 32, dev->dma.LowPart);
-    WRITE32(c, 36, 0);
-    WRITE32(c, 40, dev->dma.LowPart + FIELD_OFFSET(QUEUE, flags));
-    WRITE32(c, 44, 0);
-    WRITE32(c, 48, dev->dma.LowPart + FIELD_OFFSET(QUEUE, usedFlags));
-    WRITE32(c, 52, 0);
-    WRITE16(c, 28, 1);
+    dev->notify = ConfigureSplitQueue(dev, 0, dev->dma.LowPart,
+                                      FIELD_OFFSET(QUEUE, flags), FIELD_OFFSET(QUEUE, usedFlags));
+    if (!dev->notify) return FALSE;
+    if (dev->cursor && READ16(c, 18) >= 2) {
+        RtlZeroMemory(&dev->cursor->queue, sizeof(CURSOR_QUEUE));
+        dev->cursor->queue.flags = 1;
+        dev->cursorNotify = ConfigureSplitQueue(dev, 1, dev->cursorDma.LowPart,
+            FIELD_OFFSET(CURSOR_QUEUE, flags), FIELD_OFFSET(CURSOR_QUEUE, usedFlags));
+    }
     WRITE_REGISTER_UCHAR(c + 20, 15);
     return TRUE;
 }
@@ -233,6 +298,118 @@ static BOOLEAN SendCmd(DEVICE *dev, ULONG type, ULONG context,
     }
     dev->queueDead = TRUE;
     return FALSE;
+}
+
+static BOOLEAN WaitCursorSpace(DEVICE *dev, USHORT limit)
+{
+    CURSOR_QUEUE *q = &dev->cursor->queue;
+    ULONG i;
+    for (i = 0; i < 8; ++i) {
+        if ((USHORT)(q->avail - q->used) <= limit) {
+            KeMemoryBarrier();
+            return TRUE;
+        }
+        DelayOneMs();
+    }
+    return FALSE;
+}
+
+static BOOLEAN SendCursor(DEVICE *dev, BOOLEAN define)
+{
+    CURSOR_QUEUE *q;
+    CURSOR_PACKET *packet;
+    USHORT slot;
+
+    if (!dev->cursorNotify || !WaitCursorSpace(dev, QUEUE_SIZE - 1)) return FALSE;
+    q = &dev->cursor->queue;
+    slot = q->avail % QUEUE_SIZE;
+    packet = &q->packet[slot];
+    RtlZeroMemory(packet, sizeof(*packet));
+    packet->type = define ? CMD_UPDATE_CURSOR : CMD_MOVE_CURSOR;
+    packet->resource = dev->cursorVisible ? CURSOR_RESOURCE_ID : 0;
+    packet->x = dev->cursorPosition.x;
+    packet->y = dev->cursorPosition.y;
+    packet->hotX = dev->cursorPosition.hotX;
+    packet->hotY = dev->cursorPosition.hotY;
+    q->desc[slot].address = dev->cursorDma.QuadPart + FIELD_OFFSET(CURSOR_DMA, queue.packet)
+                           + slot * sizeof(*packet);
+    q->desc[slot].length = sizeof(*packet);
+    q->ring[slot] = slot;
+    KeMemoryBarrier();
+    ++q->avail;
+    KeMemoryBarrier();
+    WRITE16(dev->cursorNotify, 0, 1);
+    if (define) dev->cursorDefined = TRUE;
+    return TRUE;
+}
+
+static BOOLEAN UploadCursor(DEVICE *dev)
+{
+    ULONG *data = dev->queue->request.data;
+    ULONGLONG pixels = dev->cursorDma.QuadPart + FIELD_OFFSET(CURSOR_DMA, pixels);
+
+    if (!dev->cursorNotify || !WaitCursorSpace(dev, 0)) return FALSE;
+    if (!dev->cursorResource) {
+        data[0] = CURSOR_RESOURCE_ID;
+        data[1] = 1; /* VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM */
+        data[2] = VAG_CURSOR_SIZE;
+        data[3] = VAG_CURSOR_SIZE;
+        if (!SendCmd(dev, CMD_RES_CREATE_2D, 0, 40, RESP_OK, 24)) return FALSE;
+        data[0] = CURSOR_RESOURCE_ID;
+        data[1] = 1;
+        data[2] = (ULONG)pixels;
+        data[3] = (ULONG)(pixels >> 32);
+        data[4] = sizeof(dev->cursor->pixels);
+        data[5] = 0;
+        if (!SendCmd(dev, CMD_ATTACH_BACKING, 0, 48, RESP_OK, 24)) {
+            data[0] = CURSOR_RESOURCE_ID;
+            data[1] = 0;
+            (VOID)SendCmd(dev, CMD_RES_UNREF, 0, 32, RESP_OK, 24);
+            return FALSE;
+        }
+        dev->cursorResource = TRUE;
+    }
+    data[0] = data[1] = 0;
+    data[2] = data[3] = VAG_CURSOR_SIZE;
+    data[4] = data[5] = 0;
+    data[6] = CURSOR_RESOURCE_ID;
+    data[7] = 0;
+    return SendCmd(dev, CMD_TRANSFER_2D, 0, 56, RESP_OK, 24);
+}
+
+static BOOLEAN HandleCursorLocked(DEVICE *dev, VAG_CURSOR_COMMAND *command, ULONG bytes)
+{
+    if (!dev->ready || !dev->cursorNotify || bytes < sizeof(*command) ||
+        !dev->cursorAdapter || dev->cursorAdapter != command->adapter) return FALSE;
+
+    switch (command->operation) {
+    case VAG_CURSOR_SHAPE:
+        if (bytes != sizeof(VAG_CURSOR_SHAPE_DATA) ||
+            command->hotX >= VAG_CURSOR_SIZE || command->hotY >= VAG_CURSOR_SIZE) return FALSE;
+        RtlCopyMemory(dev->cursor->pixels, ((VAG_CURSOR_SHAPE_DATA *)command)->pixels,
+                      sizeof(dev->cursor->pixels));
+        if (!UploadCursor(dev)) return FALSE;
+        dev->cursorPosition = *command;
+        dev->cursorHasShape = TRUE;
+        dev->cursorDefined = FALSE;
+        dev->cursorVisible = command->x >= 0 && command->y >= 0;
+        return SendCursor(dev, dev->cursorVisible);
+    case VAG_CURSOR_MOVE:
+        if (!dev->cursorHasShape || !dev->cursorResource) return FALSE;
+        dev->cursorPosition.x = command->x;
+        dev->cursorPosition.y = command->y;
+        dev->cursorVisible = command->x >= 0 && command->y >= 0;
+        return SendCursor(dev, dev->cursorVisible && !dev->cursorDefined);
+    case VAG_CURSOR_CLEAR:
+        dev->cursorHasShape = FALSE;
+        dev->cursorDefined = FALSE;
+        /* fall through */
+    case VAG_CURSOR_HIDE:
+        dev->cursorVisible = FALSE;
+        return SendCursor(dev, FALSE);
+    default:
+        return FALSE;
+    }
 }
 
 static VOID DestroyBlobEntry(DEVICE *dev, BLOB_ENTRY *b)
@@ -303,9 +480,14 @@ static VOID DestroySessionLocked(DEVICE *dev)
      * immediately restoring XP's Bochs VBE 2D desktop, then re-initializes
      * the control queue so subsequent 3D sessions run without reboot. */
     if (hadScanout && dev->common && dev->queue) {
+        KeWaitForSingleObject(&dev->cursorLock, Executive, KernelMode, FALSE, NULL);
         dev->scanoutActive = FALSE;
-        if (!InitVirtioDeviceLocked(dev))
+        if (!InitVirtioDeviceLocked(dev)) {
             dev->queueDead = TRUE;
+        } else if (dev->cursorHasShape && UploadCursor(dev) && dev->cursorVisible) {
+            (VOID)SendCursor(dev, TRUE);
+        }
+        KeReleaseMutex(&dev->cursorLock, FALSE);
     }
 }
 
@@ -397,7 +579,7 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
 {
     ULONG i, pos, steps, offset, span;
     UCHAR capBar = 0xFF, shmBar = 0xFF;
-    ULONG capBarBase = 0, shmBarBase = 0;
+    ULONG capBarBase = 0, shmBarBase = 0, vgaBarBase = 0;
     ULONG capBarLen = 0, shmBarLen = 0;
     PHYSICAL_ADDRESS capBarTrans, shmBarTrans;
     PCM_PARTIAL_RESOURCE_LIST a, b;
@@ -408,6 +590,9 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
 
     capBarTrans.QuadPart = 0;
     shmBarTrans.QuadPart = 0;
+    if (pci[10] == 0 && !(*(PULONG)(pci + 0x10) & 7))
+        vgaBarBase = *(PULONG)(pci + 0x10) & ~15UL;
+    dev->cursorAdapter = 0;
 
     /* Pass 1: discover VirtIO PCI capability BAR index and shared-memory BAR index */
     pos = pci[0x34];
@@ -448,6 +633,8 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
         PCM_PARTIAL_RESOURCE_DESCRIPTOR r = a->PartialDescriptors + i;
         PCM_PARTIAL_RESOURCE_DESCRIPTOR t = b->PartialDescriptors + i;
         if (r->Type != CmResourceTypeMemory || t->Type != CmResourceTypeMemory) continue;
+        if (vgaBarBase && r->u.Memory.Start.QuadPart == vgaBarBase &&
+            !t->u.Memory.Start.HighPart) dev->cursorAdapter = t->u.Memory.Start.LowPart;
         if (shmBarBase && r->u.Memory.Start.QuadPart == shmBarBase &&
             t->u.Memory.Length >= 0x100000UL) {
             shmBarTrans = t->u.Memory.Start;
@@ -499,6 +686,8 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
     UNICODE_STRING symLink;
 
     dev->ready = FALSE;
+    dev->cursorHasShape = FALSE;
+    dev->cursorVisible = FALSE;
     DestroySessionLocked(dev);
     dev->ownerFile = NULL;
 
@@ -526,6 +715,11 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
             dev->adapter, DMA_SIZE, dev->dma, dev->queue, FALSE);
         dev->queue = NULL;
     }
+    if (dev->cursor && dev->adapter && !dev->dmaPinned) {
+        dev->adapter->DmaOperations->FreeCommonBuffer(
+            dev->adapter, sizeof(*dev->cursor), dev->cursorDma, dev->cursor, FALSE);
+        dev->cursor = NULL;
+    }
     if (dev->adapter && !dev->dmaPinned) {
         dev->adapter->DmaOperations->PutDmaAdapter(dev->adapter);
         dev->adapter = NULL;
@@ -539,6 +733,8 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
     dev->config = NULL;
     dev->notifyBase = NULL;
     dev->notify = NULL;
+    dev->cursorNotify = NULL;
+    dev->cursorAdapter = 0;
     dev->hostmem.QuadPart = 0;
     dev->hostmemSize = 0;
     dev->scanoutActive = FALSE;
@@ -576,7 +772,7 @@ static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
     desc.Master = TRUE;
     desc.Dma32BitAddresses = TRUE;
     desc.InterfaceType = PCIBus;
-    desc.MaximumLength = DMA_SIZE;
+    desc.MaximumLength = sizeof(CURSOR_DMA);
     dev->adapter = IoGetDmaAdapter(dev->pdo, &desc, &registers);
     if (!dev->adapter) goto fail;
 
@@ -586,6 +782,17 @@ static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
     RtlZeroMemory(dev->queue, DMA_SIZE);
     if (dev->dma.HighPart || dev->dma.LowPart > MAXULONG - sizeof(QUEUE))
         goto fail;
+
+    if (cursorEndpoint && dev->cursorAdapter) {
+        dev->cursor = dev->adapter->DmaOperations->AllocateCommonBuffer(
+            dev->adapter, sizeof(*dev->cursor), &dev->cursorDma, FALSE);
+        if (dev->cursor && (dev->cursorDma.HighPart ||
+            dev->cursorDma.LowPart > MAXULONG - sizeof(*dev->cursor))) {
+            dev->adapter->DmaOperations->FreeCommonBuffer(dev->adapter, sizeof(*dev->cursor),
+                                                          dev->cursorDma, dev->cursor, FALSE);
+            dev->cursor = NULL;
+        }
+    }
 
     dev->stage = 3;
     if (!InitVirtioDeviceLocked(dev)) goto fail;
@@ -632,6 +839,11 @@ static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
     dev->stage = 20;
     ReportRegistry(dev);
     KeReleaseMutex(&dev->lock, FALSE);
+    if (dev->cursorNotify) {
+        KeWaitForSingleObject(&cursorEndpointLock, Executive, KernelMode, FALSE, NULL);
+        if (!cursorOwner) cursorOwner = dev;
+        KeReleaseMutex(&cursorEndpointLock, FALSE);
+    }
     return STATUS_SUCCESS;
 
 fail:
@@ -660,6 +872,50 @@ static NTSTATUS DispatchPassThrough(PDEVICE_OBJECT device, PIRP irp)
     return Forward(device, irp);
 }
 
+static NTSTATUS FinishCursorRequest(PIRP irp, NTSTATUS status)
+{
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
+static NTSTATUS DispatchCursor(PIRP irp, PIO_STACK_LOCATION stack)
+{
+    DEVICE *dev;
+    VAG_CURSOR_COMMAND *command = irp->AssociatedIrp.SystemBuffer;
+    ULONG bytes = stack->Parameters.DeviceIoControl.InputBufferLength;
+    BOOLEAN shape;
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    if (irp->RequestorMode != KernelMode) return FinishCursorRequest(irp, STATUS_ACCESS_DENIED);
+    if (stack->Parameters.DeviceIoControl.IoControlCode != VAG_CURSOR_KERNEL_IOCTL)
+        return FinishCursorRequest(irp, STATUS_INVALID_DEVICE_REQUEST);
+    if (!command || bytes < sizeof(*command))
+        return FinishCursorRequest(irp, STATUS_BUFFER_TOO_SMALL);
+    shape = command->operation == VAG_CURSOR_SHAPE;
+
+    KeWaitForSingleObject(&cursorEndpointLock, Executive, KernelMode, FALSE, NULL);
+    dev = cursorOwner;
+    if (dev) {
+        if (shape) KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
+        KeWaitForSingleObject(&dev->cursorLock, Executive, KernelMode, FALSE, NULL);
+        if (HandleCursorLocked(dev, command, bytes)) {
+            status = STATUS_SUCCESS;
+        }
+        KeReleaseMutex(&dev->cursorLock, FALSE);
+        if (shape) KeReleaseMutex(&dev->lock, FALSE);
+    }
+    KeReleaseMutex(&cursorEndpointLock, FALSE);
+    return FinishCursorRequest(irp, status);
+}
+
+static VOID DisconnectCursor(DEVICE *dev)
+{
+    KeWaitForSingleObject(&cursorEndpointLock, Executive, KernelMode, FALSE, NULL);
+    if (cursorOwner == dev) cursorOwner = NULL;
+    KeReleaseMutex(&cursorEndpointLock, FALSE);
+}
+
 static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
 {
     BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
@@ -667,6 +923,10 @@ static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     NTSTATUS status;
 
+    if (device == cursorEndpoint) {
+        return FinishCursorRequest(irp, irp->RequestorMode == KernelMode ?
+                                   STATUS_SUCCESS : STATUS_ACCESS_DENIED);
+    }
     if (!*isCtrl) return Forward(device, irp);
     dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
@@ -693,6 +953,7 @@ static NTSTATUS HandleCleanup(PDEVICE_OBJECT device, PIRP irp)
     DEVICE *dev;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
 
+    if (device == cursorEndpoint) return FinishCursorRequest(irp, STATUS_SUCCESS);
     if (!*isCtrl) return Forward(device, irp);
     dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
@@ -833,6 +1094,7 @@ static NTSTATUS HandleDeviceControl(PDEVICE_OBJECT device, PIRP irp)
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
 
+    if (device == cursorEndpoint) return DispatchCursor(irp, stack);
     if (!*isCtrl) return Forward(device, irp);
     dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
@@ -848,6 +1110,17 @@ static NTSTATUS HandleDeviceControl(PDEVICE_OBJECT device, PIRP irp)
     }
 
     switch (code) {
+    case IOCTL_XPNPT_GET_CURSOR_STATUS:
+        if (outLen < sizeof(ULONG)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        KeWaitForSingleObject(&dev->cursorLock, Executive, KernelMode, FALSE, NULL);
+        *(PULONG)buf = dev->cursorHasShape && dev->cursorResource && dev->cursorNotify;
+        KeReleaseMutex(&dev->cursorLock, FALSE);
+        info = sizeof(ULONG);
+        status = STATUS_SUCCESS;
+        break;
     case IOCTL_XPNPT_GET_INFO: {
         XPNPT_INFO *out = (XPNPT_INFO *)buf;
         if (outLen < sizeof(XPNPT_INFO)) {
@@ -1139,18 +1412,21 @@ static NTSTATUS Pnp(PDEVICE_OBJECT device, PIRP irp)
         irp->IoStatus.Status = STATUS_SUCCESS;
         return Forward(device, irp);
     case IRP_MN_STOP_DEVICE:
+        DisconnectCursor(dev);
         KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
         TeardownHardwareLocked(dev);
         KeReleaseMutex(&dev->lock, FALSE);
         irp->IoStatus.Status = STATUS_SUCCESS;
         return Forward(device, irp);
     case IRP_MN_SURPRISE_REMOVAL:
+        DisconnectCursor(dev);
         KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
         TeardownHardwareLocked(dev);
         KeReleaseMutex(&dev->lock, FALSE);
         irp->IoStatus.Status = STATUS_SUCCESS;
         return Forward(device, irp);
     case IRP_MN_REMOVE_DEVICE:
+        DisconnectCursor(dev);
         KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
         TeardownHardwareLocked(dev);
         KeReleaseMutex(&dev->lock, FALSE);
@@ -1178,6 +1454,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     dev = device->DeviceExtension;
     RtlZeroMemory(dev, sizeof(*dev));
     KeInitializeMutex(&dev->lock, 0);
+    KeInitializeMutex(&dev->cursorLock, 0);
     dev->isControl = FALSE;
     dev->self = device;
     dev->pdo = pdo;
@@ -1195,11 +1472,13 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
 static VOID Unload(PDRIVER_OBJECT driver)
 {
     UNREFERENCED_PARAMETER(driver);
+    if (cursorEndpoint) IoDeleteDevice(cursorEndpoint);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
 {
     ULONG i;
+    UNICODE_STRING name;
     UNREFERENCED_PARAMETER(path);
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
         driver->MajorFunction[i] = DispatchPassThrough;
@@ -1211,5 +1490,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     driver->MajorFunction[IRP_MJ_POWER] = Power;
     driver->DriverExtension->AddDevice = AddDevice;
     driver->DriverUnload = Unload;
+    KeInitializeMutex(&cursorEndpointLock, 0);
+    RtlInitUnicodeString(&name, VAG_CURSOR_DEVICE);
+    if (NT_SUCCESS(IoCreateDevice(driver, sizeof(BOOLEAN), &name, FILE_DEVICE_UNKNOWN,
+                                  FILE_DEVICE_SECURE_OPEN, FALSE, &cursorEndpoint))) {
+        *(BOOLEAN *)cursorEndpoint->DeviceExtension = TRUE;
+        cursorEndpoint->Flags |= DO_BUFFERED_IO;
+        cursorEndpoint->Flags &= ~DO_DEVICE_INITIALIZING;
+    }
     return STATUS_SUCCESS;
 }

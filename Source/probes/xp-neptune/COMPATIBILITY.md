@@ -1,5 +1,7 @@
 # Windows XP 图形兼容性现状
 
+当前单 GPU 包包含 XPDM GDI 驱动、Neptune 传输和四个应用局部运行库。D3D9 探针通过 26/26，D3D8、DirectDraw/D3D7、OpenGL 1.5 各通过 4/4。系统 DirectDraw/D3D HAL 与 OpenGL ICD 仍待接入。以下记录早期的系统对照、兼容边界与基准诊断。 [当前构建和安装](README.md)
+
 适用范围为 XP SP3 x86、单卡 VirtIO-VGA、vagvbe 与 xpnpt 通信驱动，以及应用目录中的 Neptune `d3d9.dll`。
 
 ## 系统图形接口与应用局部接口

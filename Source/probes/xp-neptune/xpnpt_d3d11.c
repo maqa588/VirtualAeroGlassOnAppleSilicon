@@ -1656,3 +1656,12 @@ BOOL npt11_flush_scanout(NPT11_CLIENT *c, ULONG res_id, ULONG w, ULONG h)
     return DeviceIoControl(c->dev, IOCTL_XPNPT_FLUSH_SCANOUT,
                            &in, sizeof(in), NULL, 0, &bytes, NULL);
 }
+
+BOOL npt11_has_hardware_cursor(NPT11_CLIENT *c)
+{
+    DWORD returned = 0;
+    ULONG active = 0;
+    return DeviceIoControl(c->dev, IOCTL_XPNPT_GET_CURSOR_STATUS, NULL, 0,
+                           &active, sizeof(active), &returned, NULL) &&
+           returned == sizeof(active) && active != 0;
+}

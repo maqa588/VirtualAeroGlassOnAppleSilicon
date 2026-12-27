@@ -1,13 +1,14 @@
 ; SPDX-License-Identifier: MIT
 ; Unified single-GPU XP x86 Display driver stack for VirtIO-VGA-GL (1AF4:1050):
-;   Function driver: vagvbe.sys (Bochs VBE DISPI I/O) + inbox framebuf.dll
+;   Display driver:  inbox framebuf.dll, with vagdisp.dll available via lab use-display
+;   Function driver: vagvbe.sys (Bochs VBE DISPI I/O)
 ;   Lower filter:    xpnpt.sys  (VirtIO-GPU Neptune v2 transport on \\.\XpNeptune0)
 [Version]
 Signature="$Windows NT$"
 Class=Display
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Vendor%
-DriverVer=12/27/2026,0.5.1.0
+DriverVer=12/27/2026,0.6.0.0
 
 [DestinationDirs]
 DefaultDestDir = 11
@@ -19,6 +20,7 @@ DriverFiles = 12
 [SourceDisksFiles]
 vagvbe.sys=1
 xpnpt.sys=1
+vagdisp.dll=1
 
 [Manufacturer]
 %Vendor%=Lab,NTx86.5.1
@@ -29,11 +31,14 @@ xpnpt.sys=1
 %TitleNonVga%=Probe,PCI\VEN_1AF4&DEV_1050&CC_0380
 
 [Probe]
-CopyFiles=DriverFiles
+CopyFiles=DriverFiles,DisplayFiles
 
 [DriverFiles]
 vagvbe.sys,,,2
 xpnpt.sys,,,2
+
+[DisplayFiles]
+vagdisp.dll,,,2
 
 [Probe.SoftwareSettings]
 AddReg=VagVbe_SoftwareDeviceSettings

@@ -1,5 +1,7 @@
 # XP x86 Neptune 传输与局部 D3D9 实验
 
+[当前 XP 图形兼容性、dxdiag 与 3DMark 测试范围](COMPATIBILITY.md)
+
 仅用于有快照的隔离测试副本。不安装系统显示 DLL，不替换 XP 的系统组件，保留原有 `vagvbe` 二维显示。
 
 - **v0.3**：`xpnpt.sys` 常驻 WDM VirtIO-GPU/Neptune 传输驱动（`\\.\XpNeptune0`，IOCTL ABI v1）+ `xptri.exe`（直连 Neptune v2 D3D11 离屏渲染与 `StretchDIBits` 窗口显示）。

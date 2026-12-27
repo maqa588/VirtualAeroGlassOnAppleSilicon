@@ -1,0 +1,47 @@
+# Windows XP 图形兼容性现状
+
+适用范围为 XP SP3 x86、单卡 VirtIO-VGA、vagvbe 与 xpnpt 通信驱动，以及应用目录中的 Neptune `d3d9.dll`。
+
+## 系统图形接口与应用局部接口
+
+XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpnpt 注册为下层过滤驱动，给用户态提供 Neptune 传输。系统 DirectDraw 和 Direct3D runtime 需要显示驱动提供对应的 HAL 和 DDI，当前没有实现这层接入。应用目录中的 `d3d9.dll` 只对实际加载它的进程有效。因而 dxdiag 显示 `framebuf.dll`、DDI 版本未知以及 DirectDraw、Direct3D 和 AGP 纹理加速不可用，符合当前实现。显示模式里的 60 Hz 是桌面模式参数。参见 [XP 安装 INF](xpnpt.inf)、[局部 DLL 导出](xpd3d9.def)和 [Microsoft DdGetDriverInfo 说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ddrawint/nc-ddrawint-pdd_getdriverinfo)。
+
+在同一个隔离的 XP 副本中，用 WDK 7.1 编译 [d3d9test](d3d9test.cpp)，分别查询系统与应用局部 runtime。查询固定使用适配器 0 和 `D3DDEVTYPE_HAL`，不创建绘图设备。
+
+| 执行命令 | 实际加载模块 | GetDeviceCaps |
+| --- | --- | --- |
+| `d3d9test --caps-only --system-runtime` | `C:\WINDOWS\system32\d3d9.dll` | `0x8876086a`，D3DERR_NOTAVAILABLE |
+| `d3d9test --caps-only` | `C:\xpnpt\d3d9.dll` | `S_OK`，报告 VS 3.0、PS 3.0 |
+| `d3d9test` | `C:\xpnpt\d3d9.dll` | 创建设备，八项渲染与像素测试全部通过 |
+
+系统对照复现了 3DMark06 截图上的同一个错误码。3DMark06 进程实际装载的模块尚未采样。3DMark2000 和 2001 SE 的截图显示的是其 3D 设备或功能检测失败。两个程序所需的 DirectDraw/D3D7 和 D3D8 入口目前没有接入 Neptune。
+
+## 支持矩阵
+
+| 图形 API | 当前支持 | 已验证的边界 |
+| --- | --- | --- |
+| GDI | XP 桌面工作 | XPDM miniport 和系统 framebuffer，1280×800×32 实测 |
+| DirectDraw | 系统加速 HAL 未接入，无局部 `ddraw.dll` | XP 可有系统软件路径。未验证游戏所需的调色板、ColorKey、Blt、Flip 和独占模式 |
+| Direct3D 7 | 未接入 | 缺少 DirectDraw surface 到 D3D7 device 的桥接和应用入口 |
+| Direct3D 8/8.1 | 未接入 | 无 `d3d8.dll` 转译入口。D3D9 子集的测试不覆盖 D3D8 对象、顶点声明和 SM1.x |
+| Direct3D 9 / 9.0c | 应用局部 D3D9 子集 | 通过固定功能预变换顶点、WVP/顶点缓冲与深度遮挡、SM2.0 VS/PS、二维纹理与 triangle fan、alpha 混合/测试与 scissor、从描述符创建的纹理 render target 与索引绘制、固定功能光照、SM3.0 VS/PS 与纹理采样/常量乘法 |
+| OpenGL 1.1–2.1 | 1.1 软件路径实测，2.1 硬件路径未接入 | XP 副本的双缓冲窗口 WGL 探针返回 Microsoft Corporation、GDI Generic、1.1.0，像素格式为 PFD_GENERIC_FORMAT，PFD_GENERIC_ACCELERATED 未置位。未来的硬件路径须同时验证像素格式、渲染器、版本及宿主 GPU 活动。参见 [Microsoft OpenGL](https://learn.microsoft.com/en-us/windows/win32/opengl/opengl)和 [像素格式标志](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-pixelformatdescriptor)。 |
+
+八项渲染测试覆盖特定状态、资源和 shader。现有 `GetDeviceCaps` 返回静态声明。源码中的多个 `CheckDevice*` 接口无条件返回成功，cube/volume 纹理、独立 render target 创建、`GetRenderTargetData`、query、额外交换链和多种 surface 拷贝缺实现，MSAA 查询只接受 NONE，Reset 仅重置状态。现阶段不能据此宣称完整的 SM3.0、D3D9.0c 或实游戏兼容。优先让 caps 与格式检查反映真实能力，再用用例逐项扩展。参见 [应用局部 D3D9 实现](xpd3d9.cpp)。
+
+## 3DMark 测试定位
+
+| 版本 | 图形入口与测试重点 |
+| --- | --- |
+| 2000 | DirectX 7，固定功能和 T&L |
+| 2001 SE | DirectX 8.1。不同场景使用固定功能和 shader 1.x，SE 新增 PS 1.4 测试 |
+| 03 | D3D9.0 引擎。混合低级硬件能力路径，Mother Nature 验证 SM2.0。适合作为局部 D3D9 兼容首个基准目标 |
+| 06 | D3D9.0c 时代的压力测试。两项 SM2.0、两项 HDR/SM3.0，额外检验浮点纹理和混合等能力 |
+
+DirectX 9.0c 是 runtime 版本。同一个 runtime 可以服务不同能力等级的设备，shader 版本、格式和操作由设备逐项报告。03 和 06 的场景、API 调用及资源需求各异，应分别记录设备探测、首帧、完整子测试与得分。XP SP3 已有 9.0c 核心，单独安装旧版 D3DX 等可选组件可以补齐 DLL 依赖。参见 [Microsoft DirectX 安装说明](https://learn.microsoft.com/en-us/windows/desktop/DxTechArts/directx-setup-for-game-developers)、[UL 历史基准](https://benchmarks.ul.com/legacy-benchmarks)、[03 白皮书](https://benchmarks.ul.com/downloads/3DMark03_Whitepaper.pdf)及 [06 白皮书](https://benchmarks.ul.com/downloads/3DMark06_Whitepaper.pdf)。
+
+## 开源复用范围
+
+- **D3D8/8.1** 可先评估 BSD-2-Clause 的 d3d8to9，复用 COM 接口和 shader/声明映射。其入口调用 `Direct3DCreate9`，还涉及 D3DX。固定版本后核对 x86 XP 构建与导入表，确认调用实际落在 Neptune 的应用局部路径。参见 [d3d8to9](https://github.com/crosire/d3d8to9)。
+- **DirectDraw/D3D7** 可先评估 DxWrapper 的 Dd7to9，重点看 surface、调色板、ColorKey、翻转及 D3D7 固定功能映射。上游曾提供 XP 实验构建，仍需按文件核对许可证、构建条件与实际 D3D9 依赖。现代 DDrawCompat 主要处理已有系统图形接口的兼容行为。参见 [DxWrapper](https://github.com/elishacloud/dxwrapper)、[XP 讨论](https://github.com/elishacloud/dxwrapper/discussions/232)和 [DDrawCompat](https://github.com/narzoul/DDrawCompat)。
+- **系统级接入** 继续走独立 XPDM HAL/DDI 方案，复用 Neptune 传输和已测渲染逻辑。应用局部实验使用测试副本和每个程序的安装目录，保留系统 DLL。基准报告注明实际加载的模块和渲染路径。

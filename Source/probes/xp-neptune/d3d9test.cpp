@@ -129,11 +129,26 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int main(int argc, char **argv) {
     int hold_sec = 0;
+    bool caps_only = false;
+    bool system_runtime = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold_sec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--caps-only")) caps_only = true;
+        else if (!strcmp(argv[i], "--system-runtime")) system_runtime = true;
     }
 
-    HMODULE hMod = LoadLibraryA("d3d9.dll");
+    const char *dll = "d3d9.dll";
+    char system_dll[MAX_PATH];
+    if (system_runtime) {
+        UINT len = GetSystemDirectoryA(system_dll, MAX_PATH);
+        if (!len || len >= MAX_PATH || len + sizeof("\\d3d9.dll") > MAX_PATH) {
+            fprintf(stderr, "Cannot resolve the system d3d9.dll path\n");
+            return 1;
+        }
+        memcpy(system_dll + len, "\\d3d9.dll", sizeof("\\d3d9.dll"));
+        dll = system_dll;
+    }
+    HMODULE hMod = LoadLibraryA(dll);
     if (!hMod) { fprintf(stderr, "LoadLibrary(d3d9.dll) failed err=%lu\n", GetLastError()); return 1; }
     char path[MAX_PATH] = { 0 };
     GetModuleFileNameA(hMod, path, MAX_PATH);
@@ -144,6 +159,22 @@ int main(int argc, char **argv) {
 
     IDirect3D9 *d3d = pCreate(D3D_SDK_VERSION);
     if (!d3d) { fprintf(stderr, "Direct3DCreate9 returned NULL\n"); return 3; }
+    if (caps_only) {
+        D3DCAPS9 caps;
+        memset(&caps, 0, sizeof(caps));
+        HRESULT hr = d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps);
+        printf("GetDeviceCaps(adapter 0, HAL) = 0x%08lx\n", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            printf("Reported VS %u.%u, PS %u.%u\n",
+                   (unsigned)D3DSHADER_VERSION_MAJOR(caps.VertexShaderVersion),
+                   (unsigned)D3DSHADER_VERSION_MINOR(caps.VertexShaderVersion),
+                   (unsigned)D3DSHADER_VERSION_MAJOR(caps.PixelShaderVersion),
+                   (unsigned)D3DSHADER_VERSION_MINOR(caps.PixelShaderVersion));
+        }
+        d3d->Release();
+        FreeLibrary(hMod);
+        return FAILED(hr) ? 1 : 0;
+    }
     D3DADAPTER_IDENTIFIER9 aid;
     d3d->GetAdapterIdentifier(0, 0, &aid);
     printf("Adapter: %s (%s)\n", aid.Description, aid.Driver);

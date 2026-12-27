@@ -851,7 +851,118 @@ int main(int argc, char **argv) {
     if (vs1NoTex) vs1NoTex->Release();
 
     int passed = (ok1?1:0)+(ok2?1:0)+(ok3?1:0)+(ok4?1:0)+(ok5?1:0)+(ok6?1:0)+(ok7?1:0)+(ok8?1:0)+(ok9?1:0)+(ok10?1:0);
-    printf("SUMMARY: %d/10 PASS\n", passed);
+
+    /* ---- Test 11: Custom CreateRenderTarget + CreateDepthStencilSurface + Stencil ---- */
+    bool ok11 = false;
+    {
+        IDirect3DSurface9 *origRT = NULL, *origDS = NULL;
+        IDirect3DSurface9 *customRT = NULL, *customDS = NULL;
+        IDirect3DTexture9 *rtt11 = NULL;
+        IDirect3DSurface9 *rtt11Surf = NULL;
+        dev->GetRenderTarget(0, &origRT);
+        dev->GetDepthStencilSurface(&origDS);
+        HRESULT hrRT = dev->CreateRenderTarget(128, 128, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &customRT, NULL);
+        HRESULT hrDS = dev->CreateDepthStencilSurface(128, 128, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &customDS, NULL);
+        HRESULT hrTex = dev->CreateTexture(128, 128, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &rtt11, NULL);
+        bool rtDescOk = false;
+        if (SUCCEEDED(hrRT) && customRT) {
+            D3DSURFACE_DESC desc;
+            if (SUCCEEDED(customRT->GetDesc(&desc)))
+                rtDescOk = (desc.Width == 128 && desc.Height == 128 && (desc.Usage & D3DUSAGE_RENDERTARGET));
+        }
+        if (rtDescOk && SUCCEEDED(hrDS) && customDS && SUCCEEDED(hrTex) && rtt11 &&
+            SUCCEEDED(rtt11->GetSurfaceLevel(0, &rtt11Surf)) && rtt11Surf) {
+            dev->SetRenderTarget(0, customRT);
+            dev->SetDepthStencilSurface(customDS);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0xFF000000u, 1.0f, 0);
+
+            dev->SetRenderTarget(0, rtt11Surf);
+            dev->SetDepthStencilSurface(customDS);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0xFF000000u, 1.0f, 0);
+            dev->SetVertexShader(NULL);
+            dev->SetPixelShader(NULL);
+            dev->SetTexture(0, NULL);
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+            dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+            dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+            dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+            dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+            dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+            dev->SetRenderState(D3DRS_STENCILREF, 1);
+            dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+            dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+            dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+            dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+            static const VtxRhw qGreen[4] = {
+                { 16.0f, 16.0f, 0.3f, 1.0f, 0xFF00FF00u },
+                { 80.0f, 16.0f, 0.3f, 1.0f, 0xFF00FF00u },
+                { 80.0f, 80.0f, 0.3f, 1.0f, 0xFF00FF00u },
+                { 16.0f, 80.0f, 0.3f, 1.0f, 0xFF00FF00u },
+            };
+            static const VtxRhw qRed[4] = {
+                { 48.0f, 16.0f, 0.1f, 1.0f, 0xFFFF0000u },
+                {112.0f, 16.0f, 0.1f, 1.0f, 0xFFFF0000u },
+                {112.0f, 80.0f, 0.1f, 1.0f, 0xFFFF0000u },
+                { 48.0f, 80.0f, 0.1f, 1.0f, 0xFFFF0000u },
+            };
+            dev->BeginScene();
+            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, qGreen, sizeof(VtxRhw));
+            /* Draw closer red quad only where stencil == 1 */
+            dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_EQUAL);
+            dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, qRed, sizeof(VtxRhw));
+            dev->EndScene();
+            dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+
+            /* Restore original RT/DS and blit rtt11 to backbuffer (384x384) */
+            dev->SetRenderTarget(0, origRT);
+            dev->SetDepthStencilSurface(origDS);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetTexture(0, rtt11);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            static const VtxRhwTex qBlit[4] = {
+                {   0.0f,   0.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f },
+                { 384.0f,   0.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f },
+                { 384.0f, 384.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f },
+                {   0.0f, 384.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f },
+            };
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000040u, 1.0f, 0);
+            dev->BeginScene();
+            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, qBlit, sizeof(VtxRhwTex));
+            dev->EndScene();
+            dev->Present(NULL, NULL, NULL, NULL);
+            dev->SetTexture(0, NULL);
+
+            int rl, gl, bl, rm, gm, bm, rr, gr, br;
+            sample_bb(dev, 96, 144, &rl, &gl, &bl);   /* x=32/128: green only */
+            sample_bb(dev, 192, 144, &rm, &gm, &bm);  /* x=64/128: overlap -> red (stencil==1) */
+            sample_bb(dev, 288, 144, &rr, &gr, &br);  /* x=96/128: outside stencil -> black */
+            ok11 = (gl > 200 && rl < 30 && bl < 30) &&
+                   (rm > 200 && gm < 30 && bm < 30) &&
+                   (rr < 30 && gr < 30 && br < 30);
+            printf("Test11(CustomRT+DS+Stencil): green=(%d,%d,%d) red=(%d,%d,%d) black=(%d,%d,%d) %s\n",
+                   rl, gl, bl, rm, gm, bm, rr, gr, br, ok11 ? "PASS" : "FAIL");
+        } else {
+            printf("Test11(CustomRT+DS+Stencil): create failed rt=0x%08lx ds=0x%08lx tex=0x%08lx FAIL\n",
+                   (DWORD)hrRT, (DWORD)hrDS, (DWORD)hrTex);
+        }
+        if (rtt11Surf) rtt11Surf->Release();
+        if (rtt11) rtt11->Release();
+        if (customDS) customDS->Release();
+        if (customRT) customRT->Release();
+        if (origDS) origDS->Release();
+        if (origRT) origRT->Release();
+    }
+    passed += (ok11 ? 1 : 0);
+    printf("SUMMARY: %d/11 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -875,5 +986,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 10) ? 0 : 5;
+    return (passed == 11) ? 0 : 5;
 }

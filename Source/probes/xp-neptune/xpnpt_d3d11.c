@@ -1292,10 +1292,14 @@ BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
         return FALSE;
     }
 
-    for (y = 0; y < h_px; ++y) {
-        memcpy(out_bgra + (ULONG)y * w_px * 4,
-               c->read_va + (ULONG)y * map_rep.row_pitch,
-               w_px * 4);
+    if (map_rep.row_pitch == w_px * 4) {
+        memcpy(out_bgra, c->read_va, (ULONG)h_px * w_px * 4);
+    } else {
+        for (y = 0; y < h_px; ++y) {
+            memcpy(out_bgra + (ULONG)y * w_px * 4,
+                   c->read_va + (ULONG)y * map_rep.row_pitch,
+                   w_px * 4);
+        }
     }
 
     memset(&unmap_cmd, 0, sizeof(unmap_cmd));

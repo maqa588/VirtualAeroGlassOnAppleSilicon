@@ -316,6 +316,8 @@ struct XpGLContext {
     UINT batchCount, batchCap;
     XpGLVertex *scratch;
     UINT scratchCap;
+    IDirect3DVertexBuffer9 *largeVB9;
+    UINT largeVBCapBytes;
 
     /* Core GL states */
     bool depthTest, depthMask, blend, alphaTest, cullFace, scissorTest, stencilTest;
@@ -617,15 +619,39 @@ static XpGLVertex *get_scratch(XpGLContext *c, UINT count) {
     return c->scratch;
 }
 
+static void submit_gl_prim(XpGLContext *c, D3DPRIMITIVETYPE pt, UINT primCount, const XpGLVertex *verts, UINT vertCount) {
+    if (!c || !c->dev9 || !verts || !primCount || !vertCount) return;
+    UINT bytes = vertCount * sizeof(XpGLVertex);
+    if (bytes <= 245760u) {
+        c->dev9->DrawPrimitiveUP(pt, primCount, verts, sizeof(XpGLVertex));
+        return;
+    }
+    /* Exceeds d3d9.dll UP VB limit (256 KiB): use a real GPU-side managed VB */
+    if (!c->largeVB9 || c->largeVBCapBytes < bytes) {
+        if (c->largeVB9) { c->largeVB9->Release(); c->largeVB9 = NULL; }
+        UINT newCap = bytes;
+        if (FAILED(c->dev9->CreateVertexBuffer(newCap, 0, XPGL_FVF, D3DPOOL_MANAGED, &c->largeVB9, NULL)) || !c->largeVB9)
+            return;
+        c->largeVBCapBytes = newCap;
+    }
+    void *p = NULL;
+    if (SUCCEEDED(c->largeVB9->Lock(0, bytes, &p, 0)) && p) {
+        memcpy(p, verts, bytes);
+        c->largeVB9->Unlock();
+        c->dev9->SetStreamSource(0, c->largeVB9, 0, sizeof(XpGLVertex));
+        c->dev9->DrawPrimitive(pt, 0, primCount);
+    }
+}
+
 static void draw_gl_verts(XpGLContext *c, GLenum mode, const XpGLVertex *verts, UINT count) {
     if (!c || !c->dev9 || !verts || !count) return;
     sync_states(c);
     if (mode == GL_TRIANGLES && count >= 3) {
-        c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLELIST, count / 3, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_TRIANGLELIST, count / 3, verts, count);
     } else if (mode == GL_TRIANGLE_STRIP && count >= 3) {
-        c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, count - 2, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_TRIANGLESTRIP, count - 2, verts, count);
     } else if (mode == GL_TRIANGLE_FAN && count >= 3) {
-        c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, count - 2, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_TRIANGLEFAN, count - 2, verts, count);
     } else if (mode == GL_QUADS && count >= 4) {
         UINT q = count / 4;
         XpGLVertex *tmp = get_scratch(c, q * 6);
@@ -636,23 +662,23 @@ static void draw_gl_verts(XpGLContext *c, GLenum mode, const XpGLVertex *verts, 
             d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
             d[3] = s[0]; d[4] = s[2]; d[5] = s[3];
         }
-        c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLELIST, q * 2, tmp, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_TRIANGLELIST, q * 2, tmp, q * 6);
     } else if (mode == GL_QUAD_STRIP && count >= 4) {
-        c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, count - 2, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_TRIANGLESTRIP, count - 2, verts, count);
     } else if (mode == GL_POLYGON && count >= 3) {
-        c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, count - 2, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_TRIANGLEFAN, count - 2, verts, count);
     } else if (mode == GL_LINES && count >= 2) {
-        c->dev9->DrawPrimitiveUP(D3DPT_LINELIST, count / 2, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_LINELIST, count / 2, verts, count);
     } else if (mode == GL_LINE_STRIP && count >= 2) {
-        c->dev9->DrawPrimitiveUP(D3DPT_LINESTRIP, count - 1, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_LINESTRIP, count - 1, verts, count);
     } else if (mode == GL_LINE_LOOP && count >= 2) {
         XpGLVertex *tmp = get_scratch(c, count + 1);
         if (!tmp) return;
         memcpy(tmp, verts, count * sizeof(XpGLVertex));
         tmp[count] = verts[0];
-        c->dev9->DrawPrimitiveUP(D3DPT_LINESTRIP, count, tmp, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_LINESTRIP, count, tmp, count + 1);
     } else if (mode == GL_POINTS && count >= 1) {
-        c->dev9->DrawPrimitiveUP(D3DPT_POINTLIST, count, verts, sizeof(XpGLVertex));
+        submit_gl_prim(c, D3DPT_POINTLIST, count, verts, count);
     }
 }
 
@@ -745,6 +771,7 @@ HGLRC WINAPI wglCreateContext(HDC hdc) {
             w = (UINT)rc.right; h = (UINT)rc.bottom;
         }
     }
+    bool isFullscreen = (w >= (UINT)GetSystemMetrics(SM_CXSCREEN) && h >= (UINT)GetSystemMetrics(SM_CYSCREEN));
     D3DPRESENT_PARAMETERS pp;
     memset(&pp, 0, sizeof(pp));
     pp.BackBufferWidth = w;
@@ -753,11 +780,15 @@ HGLRC WINAPI wglCreateContext(HDC hdc) {
     pp.BackBufferCount = 1;
     pp.SwapEffect = D3DSWAPEFFECT_COPY;
     pp.hDeviceWindow = hwnd;
-    pp.Windowed = TRUE;
+    pp.Windowed = isFullscreen ? FALSE : TRUE;
     pp.EnableAutoDepthStencil = TRUE;
     pp.AutoDepthStencilFormat = D3DFMT_D24S8;
     IDirect3DDevice9 *dev9 = NULL;
     HRESULT hr = d3d9->CreateDevice(0, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev9);
+    if ((FAILED(hr) || !dev9) && !pp.Windowed) {
+        pp.Windowed = TRUE;
+        hr = d3d9->CreateDevice(0, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev9);
+    }
     if (FAILED(hr) || !dev9) {
         traceGL("wglCreateContext CreateDevice %ux%u FAIL hr=0x%08lx\n", w, h, (unsigned long)hr);
         d3d9->Release();
@@ -807,6 +838,7 @@ BOOL WINAPI wglDeleteContext(HGLRC hglrc) {
     }
     free(c->batch);
     free(c->scratch);
+    if (c->largeVB9) c->largeVB9->Release();
     if (c->dev9) c->dev9->Release();
     if (c->d3d9) c->d3d9->Release();
     free(c);
@@ -836,9 +868,21 @@ BOOL WINAPI wglUseFontBitmapsW(HDC, DWORD, DWORD, DWORD) { return TRUE; }
 BOOL WINAPI wglUseFontOutlinesA(HDC, DWORD, DWORD, DWORD, FLOAT, FLOAT, int, LPGLYPHMETRICSFLOAT) { return FALSE; }
 BOOL WINAPI wglUseFontOutlinesW(HDC, DWORD, DWORD, DWORD, FLOAT, FLOAT, int, LPGLYPHMETRICSFLOAT) { return FALSE; }
 
+static DWORD g_glSwapCount = 0, g_cntBegin = 0, g_cntDA = 0, g_cntDE = 0, g_cntDL = 0, g_cntTex = 0, g_cntProj = 0;
+
 BOOL WINAPI wglSwapBuffers(HDC hdc) {
     if (!g_curCtx || !g_curCtx->dev9) return FALSE;
     if (g_curCtx->inScene) { g_curCtx->dev9->EndScene(); g_curCtx->inScene = false; }
+    ++g_glSwapCount;
+    if (g_glSwapCount <= 3 || g_glSwapCount == 60) {
+        traceGL("SWAP #%lu (%ux%u) vp=(%d,%d,%d,%d) begin=%lu da=%lu de=%lu dl=%lu tex=%lu light=%d tex0=%u tex1=%u depth=%d cull=%d blend=%d\n",
+                (unsigned long)g_glSwapCount, g_curCtx->width, g_curCtx->height,
+                g_curCtx->vpX, g_curCtx->vpY, g_curCtx->vpW, g_curCtx->vpH,
+                (unsigned long)g_cntBegin, (unsigned long)g_cntDA,
+                (unsigned long)g_cntDE, (unsigned long)g_cntDL, (unsigned long)g_cntTex,
+                g_curCtx->lighting ? 1 : 0, (unsigned)g_curCtx->boundTex[0], (unsigned)g_curCtx->boundTex[1],
+                g_curCtx->depthTest ? 1 : 0, g_curCtx->cullFace ? 1 : 0, g_curCtx->blend ? 1 : 0);
+    }
     HWND hw = hdc ? WindowFromDC(hdc) : g_curCtx->hwnd;
     return SUCCEEDED(g_curCtx->dev9->Present(NULL, NULL, hw ? hw : g_curCtx->hwnd, NULL));
 }
@@ -852,7 +896,37 @@ static void APIENTRY xp_glMultiTexCoord2fARB(GLenum target, GLfloat s, GLfloat t
     UINT u = (target >= GL_TEXTURE0_ARB && target < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (target - GL_TEXTURE0_ARB) : 0;
     g_curCtx->curTC[u][0] = s; g_curCtx->curTC[u][1] = t;
 }
+static void APIENTRY xp_glMultiTexCoord1fARB(GLenum target, GLfloat s) { xp_glMultiTexCoord2fARB(target, s, 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1fvARB(GLenum target, const GLfloat *v) { if (v) xp_glMultiTexCoord2fARB(target, v[0], 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1dARB(GLenum target, GLdouble s) { xp_glMultiTexCoord2fARB(target, (float)s, 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1dvARB(GLenum target, const GLdouble *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1iARB(GLenum target, GLint s) { xp_glMultiTexCoord2fARB(target, (float)s, 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1ivARB(GLenum target, const GLint *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1sARB(GLenum target, GLshort s) { xp_glMultiTexCoord2fARB(target, (float)s, 0.0f); }
+static void APIENTRY xp_glMultiTexCoord1svARB(GLenum target, const GLshort *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], 0.0f); }
 static void APIENTRY xp_glMultiTexCoord2fvARB(GLenum target, const GLfloat *v) { if (v) xp_glMultiTexCoord2fARB(target, v[0], v[1]); }
+static void APIENTRY xp_glMultiTexCoord2dARB(GLenum target, GLdouble s, GLdouble t) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord2dvARB(GLenum target, const GLdouble *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord2iARB(GLenum target, GLint s, GLint t) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord2ivARB(GLenum target, const GLint *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord2sARB(GLenum target, GLshort s, GLshort t) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord2svARB(GLenum target, const GLshort *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord3fARB(GLenum target, GLfloat s, GLfloat t, GLfloat) { xp_glMultiTexCoord2fARB(target, s, t); }
+static void APIENTRY xp_glMultiTexCoord3fvARB(GLenum target, const GLfloat *v) { if (v) xp_glMultiTexCoord2fARB(target, v[0], v[1]); }
+static void APIENTRY xp_glMultiTexCoord3dARB(GLenum target, GLdouble s, GLdouble t, GLdouble) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord3dvARB(GLenum target, const GLdouble *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord3iARB(GLenum target, GLint s, GLint t, GLint) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord3ivARB(GLenum target, const GLint *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord3sARB(GLenum target, GLshort s, GLshort t, GLshort) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord3svARB(GLenum target, const GLshort *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord4fARB(GLenum target, GLfloat s, GLfloat t, GLfloat, GLfloat) { xp_glMultiTexCoord2fARB(target, s, t); }
+static void APIENTRY xp_glMultiTexCoord4fvARB(GLenum target, const GLfloat *v) { if (v) xp_glMultiTexCoord2fARB(target, v[0], v[1]); }
+static void APIENTRY xp_glMultiTexCoord4dARB(GLenum target, GLdouble s, GLdouble t, GLdouble, GLdouble) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord4dvARB(GLenum target, const GLdouble *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord4iARB(GLenum target, GLint s, GLint t, GLint, GLint) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord4ivARB(GLenum target, const GLint *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
+static void APIENTRY xp_glMultiTexCoord4sARB(GLenum target, GLshort s, GLshort t, GLshort, GLshort) { xp_glMultiTexCoord2fARB(target, (float)s, (float)t); }
+static void APIENTRY xp_glMultiTexCoord4svARB(GLenum target, const GLshort *v) { if (v) xp_glMultiTexCoord2fARB(target, (float)v[0], (float)v[1]); }
 static void APIENTRY xp_glGenBuffersARB(GLsizei n, GLuint *buffers) {
     if (!g_curCtx || !buffers) return;
     for (GLsizei i = 0; i < n; ++i) {
@@ -903,6 +977,70 @@ static void *APIENTRY xp_glMapBufferARB(GLenum target, GLenum) {
     return b ? b->data : NULL;
 }
 static GLboolean APIENTRY xp_glUnmapBufferARB(GLenum) { return GL_TRUE; }
+static GLboolean APIENTRY xp_glIsBufferARB(GLuint buffer) {
+    return (g_curCtx && find_buf(g_curCtx, buffer)) ? GL_TRUE : GL_FALSE;
+}
+static void APIENTRY xp_glGetBufferSubDataARB(GLenum target, int offset, int size, void *data) {
+    if (!g_curCtx || !data || offset < 0 || size <= 0) return;
+    GLuint id = (target == GL_ELEMENT_ARRAY_BUFFER_ARB) ? g_curCtx->boundElemBuf : g_curCtx->boundArrayBuf;
+    XpGLBuffer *b = find_buf(g_curCtx, id);
+    if (!b || !b->data || (UINT)(offset + size) > b->size) return;
+    memcpy(data, b->data + offset, (size_t)size);
+}
+static void APIENTRY xp_glGetBufferParameterivARB(GLenum target, GLenum pname, GLint *params) {
+    if (!g_curCtx || !params) return;
+    GLuint id = (target == GL_ELEMENT_ARRAY_BUFFER_ARB) ? g_curCtx->boundElemBuf : g_curCtx->boundArrayBuf;
+    XpGLBuffer *b = find_buf(g_curCtx, id);
+    if (!b) { *params = 0; return; }
+    if (pname == 0x8764 /* GL_BUFFER_SIZE */) *params = (GLint)b->size;
+    else if (pname == 0x8765 /* GL_BUFFER_USAGE */) *params = 0x88E4;
+    else if (pname == 0x88BC /* GL_BUFFER_MAPPED */) *params = 0;
+    else *params = 0;
+}
+static void APIENTRY xp_glGetBufferPointervARB(GLenum target, GLenum, void **params) {
+    if (!g_curCtx || !params) return;
+    GLuint id = (target == GL_ELEMENT_ARRAY_BUFFER_ARB) ? g_curCtx->boundElemBuf : g_curCtx->boundArrayBuf;
+    XpGLBuffer *b = find_buf(g_curCtx, id);
+    *params = b ? b->data : NULL;
+}
+static void APIENTRY xp_glDrawRangeElements(GLenum mode, GLuint, GLuint, GLsizei count, GLenum type, const GLvoid *indices) {
+    glDrawElements(mode, count, type, indices);
+}
+static void APIENTRY xp_glMultiDrawArrays(GLenum mode, const GLint *first, const GLsizei *count, GLsizei primcount) {
+    if (!first || !count) return;
+    for (GLsizei i = 0; i < primcount; ++i) glDrawArrays(mode, first[i], count[i]);
+}
+static void APIENTRY xp_glMultiDrawElements(GLenum mode, const GLsizei *count, GLenum type, const GLvoid *const *indices, GLsizei primcount) {
+    if (!count || !indices) return;
+    for (GLsizei i = 0; i < primcount; ++i) glDrawElements(mode, count[i], type, indices[i]);
+}
+static void APIENTRY xp_glLoadTransposeMatrixf(const GLfloat *m) {
+    if (!m) return;
+    float t[16];
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) t[c * 4 + r] = m[r * 4 + c];
+    glLoadMatrixf(t);
+}
+static void APIENTRY xp_glLoadTransposeMatrixd(const GLdouble *m) {
+    if (!m) return;
+    float t[16];
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) t[c * 4 + r] = (float)m[r * 4 + c];
+    glLoadMatrixf(t);
+}
+static void APIENTRY xp_glMultTransposeMatrixf(const GLfloat *m) {
+    if (!m) return;
+    float t[16];
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) t[c * 4 + r] = m[r * 4 + c];
+    glMultMatrixf(t);
+}
+static void APIENTRY xp_glMultTransposeMatrixd(const GLdouble *m) {
+    if (!m) return;
+    float t[16];
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) t[c * 4 + r] = (float)m[r * 4 + c];
+    glMultMatrixf(t);
+}
+static void APIENTRY xp_glBlendColor(GLclampf, GLclampf, GLclampf, GLclampf) {}
+static void APIENTRY xp_glBlendEquation(GLenum) {}
+static void APIENTRY xp_glBlendFuncSeparate(GLenum srgb, GLenum drgb, GLenum, GLenum) { glBlendFunc(srgb, drgb); }
 static BOOL WINAPI xp_wglSwapIntervalEXT(int interval) { if (g_curCtx) g_curCtx->swapInterval = interval; return TRUE; }
 static int WINAPI xp_wglGetSwapIntervalEXT(void) { return g_curCtx ? g_curCtx->swapInterval : 0; }
 
@@ -910,8 +1048,16 @@ PROC WINAPI wglGetProcAddress(LPCSTR name) {
     if (!name) return NULL;
     if (!strcmp(name, "glActiveTextureARB") || !strcmp(name, "glActiveTexture")) return (PROC)xp_glActiveTextureARB;
     if (!strcmp(name, "glClientActiveTextureARB") || !strcmp(name, "glClientActiveTexture")) return (PROC)xp_glClientActiveTextureARB;
-    if (!strcmp(name, "glMultiTexCoord2fARB") || !strcmp(name, "glMultiTexCoord2f")) return (PROC)xp_glMultiTexCoord2fARB;
-    if (!strcmp(name, "glMultiTexCoord2fvARB") || !strcmp(name, "glMultiTexCoord2fv")) return (PROC)xp_glMultiTexCoord2fvARB;
+#define MT_MATCH(fn) if (!strcmp(name, #fn "ARB") || !strcmp(name, #fn)) return (PROC)xp_##fn##ARB;
+    MT_MATCH(glMultiTexCoord1f) MT_MATCH(glMultiTexCoord1fv) MT_MATCH(glMultiTexCoord1d) MT_MATCH(glMultiTexCoord1dv)
+    MT_MATCH(glMultiTexCoord1i) MT_MATCH(glMultiTexCoord1iv) MT_MATCH(glMultiTexCoord1s) MT_MATCH(glMultiTexCoord1sv)
+    MT_MATCH(glMultiTexCoord2f) MT_MATCH(glMultiTexCoord2fv) MT_MATCH(glMultiTexCoord2d) MT_MATCH(glMultiTexCoord2dv)
+    MT_MATCH(glMultiTexCoord2i) MT_MATCH(glMultiTexCoord2iv) MT_MATCH(glMultiTexCoord2s) MT_MATCH(glMultiTexCoord2sv)
+    MT_MATCH(glMultiTexCoord3f) MT_MATCH(glMultiTexCoord3fv) MT_MATCH(glMultiTexCoord3d) MT_MATCH(glMultiTexCoord3dv)
+    MT_MATCH(glMultiTexCoord3i) MT_MATCH(glMultiTexCoord3iv) MT_MATCH(glMultiTexCoord3s) MT_MATCH(glMultiTexCoord3sv)
+    MT_MATCH(glMultiTexCoord4f) MT_MATCH(glMultiTexCoord4fv) MT_MATCH(glMultiTexCoord4d) MT_MATCH(glMultiTexCoord4dv)
+    MT_MATCH(glMultiTexCoord4i) MT_MATCH(glMultiTexCoord4iv) MT_MATCH(glMultiTexCoord4s) MT_MATCH(glMultiTexCoord4sv)
+#undef MT_MATCH
     if (!strcmp(name, "glGenBuffersARB") || !strcmp(name, "glGenBuffers")) return (PROC)xp_glGenBuffersARB;
     if (!strcmp(name, "glDeleteBuffersARB") || !strcmp(name, "glDeleteBuffers")) return (PROC)xp_glDeleteBuffersARB;
     if (!strcmp(name, "glBindBufferARB") || !strcmp(name, "glBindBuffer")) return (PROC)xp_glBindBufferARB;
@@ -919,8 +1065,23 @@ PROC WINAPI wglGetProcAddress(LPCSTR name) {
     if (!strcmp(name, "glBufferSubDataARB") || !strcmp(name, "glBufferSubData")) return (PROC)xp_glBufferSubDataARB;
     if (!strcmp(name, "glMapBufferARB") || !strcmp(name, "glMapBuffer")) return (PROC)xp_glMapBufferARB;
     if (!strcmp(name, "glUnmapBufferARB") || !strcmp(name, "glUnmapBuffer")) return (PROC)xp_glUnmapBufferARB;
+    if (!strcmp(name, "glIsBufferARB") || !strcmp(name, "glIsBuffer")) return (PROC)xp_glIsBufferARB;
+    if (!strcmp(name, "glGetBufferSubDataARB") || !strcmp(name, "glGetBufferSubData")) return (PROC)xp_glGetBufferSubDataARB;
+    if (!strcmp(name, "glGetBufferParameterivARB") || !strcmp(name, "glGetBufferParameteriv")) return (PROC)xp_glGetBufferParameterivARB;
+    if (!strcmp(name, "glGetBufferPointervARB") || !strcmp(name, "glGetBufferPointerv")) return (PROC)xp_glGetBufferPointervARB;
+    if (!strcmp(name, "glDrawRangeElements") || !strcmp(name, "glDrawRangeElementsEXT")) return (PROC)xp_glDrawRangeElements;
+    if (!strcmp(name, "glMultiDrawArrays") || !strcmp(name, "glMultiDrawArraysEXT")) return (PROC)xp_glMultiDrawArrays;
+    if (!strcmp(name, "glMultiDrawElements") || !strcmp(name, "glMultiDrawElementsEXT")) return (PROC)xp_glMultiDrawElements;
+    if (!strcmp(name, "glLoadTransposeMatrixf") || !strcmp(name, "glLoadTransposeMatrixfARB")) return (PROC)xp_glLoadTransposeMatrixf;
+    if (!strcmp(name, "glLoadTransposeMatrixd") || !strcmp(name, "glLoadTransposeMatrixdARB")) return (PROC)xp_glLoadTransposeMatrixd;
+    if (!strcmp(name, "glMultTransposeMatrixf") || !strcmp(name, "glMultTransposeMatrixfARB")) return (PROC)xp_glMultTransposeMatrixf;
+    if (!strcmp(name, "glMultTransposeMatrixd") || !strcmp(name, "glMultTransposeMatrixdARB")) return (PROC)xp_glMultTransposeMatrixd;
+    if (!strcmp(name, "glBlendColor") || !strcmp(name, "glBlendColorEXT")) return (PROC)xp_glBlendColor;
+    if (!strcmp(name, "glBlendEquation") || !strcmp(name, "glBlendEquationEXT")) return (PROC)xp_glBlendEquation;
+    if (!strcmp(name, "glBlendFuncSeparate") || !strcmp(name, "glBlendFuncSeparateEXT")) return (PROC)xp_glBlendFuncSeparate;
     if (!strcmp(name, "wglSwapIntervalEXT")) return (PROC)xp_wglSwapIntervalEXT;
     if (!strcmp(name, "wglGetSwapIntervalEXT")) return (PROC)xp_wglGetSwapIntervalEXT;
+    traceGL("wglGetProcAddress MISS: %s\n", name);
     return NULL;
 }
 
@@ -1060,6 +1221,11 @@ void APIENTRY glPushMatrix(void) {
         memcpy(g_curCtx->projStack[g_curCtx->projTop + 1], g_curCtx->projStack[g_curCtx->projTop], 64); ++g_curCtx->projTop;
     } else if (g_curCtx->matrixMode == GL_MODELVIEW && g_curCtx->mvTop + 1 < XPGL_MTX_STACK_MAX) {
         memcpy(g_curCtx->mvStack[g_curCtx->mvTop + 1], g_curCtx->mvStack[g_curCtx->mvTop], 64); ++g_curCtx->mvTop;
+    } else if (g_curCtx->matrixMode == GL_TEXTURE) {
+        UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
+        if (g_curCtx->texTop[u] + 1 < XPGL_MTX_STACK_MAX) {
+            memcpy(g_curCtx->texStack[u][g_curCtx->texTop[u] + 1], g_curCtx->texStack[u][g_curCtx->texTop[u]], 64); ++g_curCtx->texTop[u];
+        }
     }
 }
 void APIENTRY glPopMatrix(void) {
@@ -1067,6 +1233,10 @@ void APIENTRY glPopMatrix(void) {
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_POP_MTX, 0, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
     if (g_curCtx->matrixMode == GL_PROJECTION && g_curCtx->projTop > 0) --g_curCtx->projTop;
     else if (g_curCtx->matrixMode == GL_MODELVIEW && g_curCtx->mvTop > 0) --g_curCtx->mvTop;
+    else if (g_curCtx->matrixMode == GL_TEXTURE) {
+        UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
+        if (g_curCtx->texTop[u] > 0) --g_curCtx->texTop[u];
+    }
     g_curCtx->mtxDirty = true;
 }
 void APIENTRY glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
@@ -1107,6 +1277,7 @@ void APIENTRY glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble
 
 /* ---- Immediate mode & Display Lists ---- */
 void APIENTRY glBegin(GLenum mode) {
+    ++g_cntBegin;
     if (!g_curCtx) return;
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_BEGIN, mode, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
     g_curCtx->inBegin = true; g_curCtx->beginMode = mode; g_curCtx->batchCount = 0;
@@ -1257,7 +1428,12 @@ static void unpack_to_bgra(BYTE *dst, UINT w, UINT h, GLenum format, const BYTE 
     }
 }
 
-void APIENTRY glTexImage2D(GLenum target, GLint level, GLint, GLsizei width, GLsizei height, GLint, GLenum format, GLenum, const GLvoid *pixels) {
+void APIENTRY glTexImage2D(GLenum target, GLint level, GLint intFmt, GLsizei width, GLsizei height, GLint, GLenum format, GLenum type, const GLvoid *pixels) {
+    if (g_cntTex < 12) {
+        traceGL("glTexImage2D lvl=%d intFmt=0x%x %dx%d fmt=0x%x type=0x%x pix=%d\n",
+                level, intFmt, width, height, format, type, pixels ? 1 : 0);
+    }
+    ++g_cntTex;
     if (!g_curCtx || target != GL_TEXTURE_2D || level != 0 || width <= 0 || height <= 0) return;
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
     XpGLTexture *t = find_tex(g_curCtx, g_curCtx->boundTex[u]);
@@ -1323,6 +1499,7 @@ void APIENTRY glLightfv(GLenum light, GLenum pname, const GLfloat *params) {
         if (params[3] == 0.0f) { l.Type = D3DLIGHT_DIRECTIONAL; l.Direction.x = -params[0]; l.Direction.y = -params[1]; l.Direction.z = -params[2]; }
         else { l.Type = D3DLIGHT_POINT; l.Position.x = params[0]; l.Position.y = params[1]; l.Position.z = params[2]; }
     }
+    g_curCtx->statesDirty = true;
 }
 void APIENTRY glLightf(GLenum light, GLenum pname, GLfloat v) {
     if (!g_curCtx || light < GL_LIGHT0 || light >= GL_LIGHT0 + XPGL_MAX_LIGHTS) return;
@@ -1330,9 +1507,10 @@ void APIENTRY glLightf(GLenum light, GLenum pname, GLfloat v) {
     if (pname == GL_CONSTANT_ATTENUATION) l.Attenuation0 = v;
     else if (pname == GL_LINEAR_ATTENUATION) l.Attenuation1 = v;
     else if (pname == GL_QUADRATIC_ATTENUATION) l.Attenuation2 = v;
+    g_curCtx->statesDirty = true;
 }
 void APIENTRY glLightModelfv(GLenum pname, const GLfloat *p) {
-    if (g_curCtx && p && pname == GL_LIGHT_MODEL_AMBIENT) memcpy(g_curCtx->lightModelAmbient, p, 16);
+    if (g_curCtx && p && pname == GL_LIGHT_MODEL_AMBIENT) { memcpy(g_curCtx->lightModelAmbient, p, 16); g_curCtx->statesDirty = true; }
 }
 void APIENTRY glMaterialfv(GLenum, GLenum pname, const GLfloat *p) {
     if (!g_curCtx || !p) return;
@@ -1355,11 +1533,12 @@ void APIENTRY glFogf(GLenum pname, GLfloat v) {
     else if (pname == GL_FOG_START) g_curCtx->fogStart = v;
     else if (pname == GL_FOG_END) g_curCtx->fogEnd = v;
     else if (pname == GL_FOG_DENSITY) g_curCtx->fogDensity = v;
+    g_curCtx->statesDirty = true;
 }
 void APIENTRY glFogi(GLenum p, GLint v) { glFogf(p, (GLfloat)v); }
 void APIENTRY glFogfv(GLenum pname, const GLfloat *p) {
     if (!g_curCtx || !p) return;
-    if (pname == GL_FOG_COLOR) memcpy(g_curCtx->fogColor, p, 16);
+    if (pname == GL_FOG_COLOR) { memcpy(g_curCtx->fogColor, p, 16); g_curCtx->statesDirty = true; }
     else glFogf(pname, *p);
 }
 void APIENTRY glFogiv(GLenum p, const GLint *v) { if (v) glFogi(p, *v); }
@@ -1439,6 +1618,7 @@ static void fetch_va_vertex(XpGLContext *c, UINT idx, XpGLVertex &v) {
 }
 
 void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    ++g_cntDA;
     if (!g_curCtx || !g_curCtx->vaVertex || count <= 0) return;
     XpGLVertex *tmp = (XpGLVertex *)malloc((size_t)count * sizeof(XpGLVertex));
     if (!tmp) return;
@@ -1447,6 +1627,13 @@ void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     free(tmp);
 }
 void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
+    ++g_cntDE;
+    if (g_cntDE <= 5) {
+        traceGL("glDrawElements mode=0x%x cnt=%d type=0x%x vbo=%u ibo=%u vSize=%d vType=0x%x\n",
+                mode, count, type, (unsigned)(g_curCtx ? g_curCtx->boundArrayBuf : 0),
+                (unsigned)(g_curCtx ? g_curCtx->boundElemBuf : 0),
+                g_curCtx ? g_curCtx->vaVSize : 0, g_curCtx ? g_curCtx->vaVType : 0);
+    }
     if (!g_curCtx || !g_curCtx->vaVertex || count <= 0) return;
     const BYTE *ip = (const BYTE *)indices;
     if (g_curCtx->boundElemBuf) {
@@ -1647,6 +1834,7 @@ static void compile_display_list(XpGLContext *c, XpGLDisplayList *l) {
 }
 
 void APIENTRY glCallList(GLuint list) {
+    ++g_cntDL;
     if (!g_curCtx) return;
     XpGLDisplayList *l = find_list(g_curCtx, list);
     if (!l) return;
@@ -1728,12 +1916,28 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLen
 }
 
 void APIENTRY glGetIntegerv(GLenum pname, GLint *params) {
-    if (!params || !g_curCtx) return;
+    if (!params) return;
     switch (pname) {
-    case GL_VIEWPORT: params[0] = g_curCtx->vpX; params[1] = g_curCtx->vpY; params[2] = g_curCtx->vpW; params[3] = g_curCtx->vpH; break;
+    case GL_VIEWPORT:
+        if (g_curCtx) { params[0] = g_curCtx->vpX; params[1] = g_curCtx->vpY; params[2] = g_curCtx->vpW; params[3] = g_curCtx->vpH; }
+        else { params[0] = params[1] = 0; params[2] = params[3] = 0; }
+        break;
+    case GL_MAX_VIEWPORT_DIMS: params[0] = 4096; params[1] = 4096; break;
+    case GL_SUBPIXEL_BITS: *params = 4; break;
     case GL_MAX_TEXTURE_SIZE: *params = 4096; break;
     case GL_MAX_TEXTURE_UNITS_ARB: *params = XPGL_MAX_TEX_UNITS; break;
     case GL_MAX_LIGHTS: *params = XPGL_MAX_LIGHTS; break;
+    case GL_MAX_CLIP_PLANES: *params = 6; break;
+    case GL_MAX_ATTRIB_STACK_DEPTH: *params = 16; break;
+    case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: *params = 16; break;
+    case GL_MAX_MODELVIEW_STACK_DEPTH: *params = XPGL_MTX_STACK_MAX; break;
+    case GL_MAX_PROJECTION_STACK_DEPTH: *params = XPGL_MTX_STACK_MAX; break;
+    case GL_MAX_TEXTURE_STACK_DEPTH: *params = XPGL_MTX_STACK_MAX; break;
+    case GL_MAX_NAME_STACK_DEPTH: *params = 64; break;
+    case GL_MAX_LIST_NESTING: *params = 64; break;
+    case GL_MAX_PIXEL_MAP_TABLE: *params = 256; break;
+    case GL_MAX_EVAL_ORDER: *params = 8; break;
+    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: *params = 16; break;
     case GL_DEPTH_BITS: *params = 24; break;
     case GL_STENCIL_BITS: *params = 8; break;
     case GL_ALPHA_BITS: case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: *params = 8; break;
@@ -1742,9 +1946,16 @@ void APIENTRY glGetIntegerv(GLenum pname, GLint *params) {
 }
 void APIENTRY glGetFloatv(GLenum pname, GLfloat *params) {
     if (!params || !g_curCtx) return;
-    if (pname == GL_MODELVIEW_MATRIX) memcpy(params, g_curCtx->mvStack[g_curCtx->mvTop], 64);
-    else if (pname == GL_PROJECTION_MATRIX) memcpy(params, g_curCtx->projStack[g_curCtx->projTop], 64);
-    else *params = 0.0f;
+    switch (pname) {
+    case GL_MODELVIEW_MATRIX: memcpy(params, g_curCtx->mvStack[g_curCtx->mvTop], 64); break;
+    case GL_PROJECTION_MATRIX: memcpy(params, g_curCtx->projStack[g_curCtx->projTop], 64); break;
+    case GL_POINT_SIZE_RANGE: params[0] = 1.0f; params[1] = 64.0f; break;
+    case GL_POINT_SIZE_GRANULARITY: *params = 0.125f; break;
+    case GL_LINE_WIDTH_RANGE: params[0] = 1.0f; params[1] = 10.0f; break;
+    case GL_LINE_WIDTH_GRANULARITY: *params = 0.125f; break;
+    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: *params = 16.0f; break;
+    default: *params = 0.0f; break;
+    }
 }
 void APIENTRY glGetBooleanv(GLenum, GLboolean *p) { if (p) *p = GL_FALSE; }
 void APIENTRY glGetDoublev(GLenum, GLdouble *p) { if (p) *p = 0.0; }
@@ -1757,7 +1968,18 @@ void APIENTRY glGetDoublev(GLenum, GLdouble *p) { if (p) *p = 0.0; }
 #define STUB4(name, t1, t2, t3, t4) void APIENTRY name(t1, t2, t3, t4) {}
 STUB2(glAccum, GLenum, GLfloat)
 GLboolean APIENTRY glAreTexturesResident(GLsizei n, const GLuint *, GLboolean *r) { if (r) for (GLsizei i = 0; i < n; ++i) r[i] = GL_TRUE; return GL_TRUE; }
-STUB1(glArrayElement, GLint)
+void APIENTRY glArrayElement(GLint idx) {
+    if (!g_curCtx || !g_curCtx->inBegin || idx < 0) return;
+    XpGLVertex v;
+    fetch_va_vertex(g_curCtx, (UINT)idx, v);
+    if (g_curCtx->batchCount >= g_curCtx->batchCap) {
+        UINT nc = g_curCtx->batchCap ? g_curCtx->batchCap * 2 : 256;
+        XpGLVertex *np = (XpGLVertex *)realloc(g_curCtx->batch, nc * sizeof(XpGLVertex));
+        if (!np) return;
+        g_curCtx->batch = np; g_curCtx->batchCap = nc;
+    }
+    g_curCtx->batch[g_curCtx->batchCount++] = v;
+}
 void APIENTRY glBitmap(GLsizei, GLsizei, GLfloat, GLfloat, GLfloat, GLfloat, const GLubyte *) {}
 STUB2(glClipPlane, GLenum, const GLdouble *)
 STUB3(glColor3b, GLbyte, GLbyte, GLbyte) STUB1(glColor3bv, const GLbyte *)
@@ -1799,7 +2021,56 @@ STUB2(glHint, GLenum, GLenum) STUB1(glIndexMask, GLuint) STUB3(glIndexPointer, G
 STUB1(glIndexd, GLdouble) STUB1(glIndexdv, const GLdouble *) STUB1(glIndexf, GLfloat) STUB1(glIndexfv, const GLfloat *)
 STUB1(glIndexi, GLint) STUB1(glIndexiv, const GLint *) STUB1(glIndexs, GLshort) STUB1(glIndexsv, const GLshort *)
 STUB1(glIndexub, GLubyte) STUB1(glIndexubv, const GLubyte *) STUB0(glInitNames)
-STUB3(glInterleavedArrays, GLenum, GLsizei, const GLvoid *)
+void APIENTRY glInterleavedArrays(GLenum fmt, GLsizei stride, const GLvoid *ptr) {
+    if (!g_curCtx || !ptr) return;
+    const BYTE *p = (const BYTE *)ptr;
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    switch (fmt) {
+    case GL_V2F:
+        if (!stride) stride = 8;
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(2, GL_FLOAT, stride, p); break;
+    case GL_V3F:
+        if (!stride) stride = 12;
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p); break;
+    case GL_C3F_V3F:
+        if (!stride) stride = 24;
+        glEnableClientState(GL_COLOR_ARRAY); glColorPointer(3, GL_FLOAT, stride, p);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 12); break;
+    case GL_N3F_V3F:
+        if (!stride) stride = 24;
+        glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, stride, p);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 12); break;
+    case GL_C4F_N3F_V3F:
+        if (!stride) stride = 40;
+        glEnableClientState(GL_COLOR_ARRAY); glColorPointer(4, GL_FLOAT, stride, p);
+        glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, stride, p + 16);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 28); break;
+    case GL_T2F_V3F:
+        if (!stride) stride = 20;
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, stride, p);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 8); break;
+    case GL_T2F_C3F_V3F:
+        if (!stride) stride = 32;
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, stride, p);
+        glEnableClientState(GL_COLOR_ARRAY); glColorPointer(3, GL_FLOAT, stride, p + 8);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 20); break;
+    case GL_T2F_N3F_V3F:
+        if (!stride) stride = 32;
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, stride, p);
+        glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, stride, p + 8);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 20); break;
+    case GL_T2F_C4F_N3F_V3F:
+        if (!stride) stride = 48;
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, stride, p);
+        glEnableClientState(GL_COLOR_ARRAY); glColorPointer(4, GL_FLOAT, stride, p + 8);
+        glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, stride, p + 24);
+        glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(3, GL_FLOAT, stride, p + 36); break;
+    default: break;
+    }
+}
 STUB2(glLightModelf, GLenum, GLfloat) STUB2(glLightModeli, GLenum, GLint) STUB2(glLightModeliv, GLenum, const GLint *)
 STUB3(glLighti, GLenum, GLenum, GLint) STUB3(glLightiv, GLenum, GLenum, const GLint *)
 STUB2(glLineStipple, GLint, GLushort) STUB1(glLineWidth, GLfloat) STUB1(glLoadName, GLuint) STUB1(glLogicOp, GLenum)

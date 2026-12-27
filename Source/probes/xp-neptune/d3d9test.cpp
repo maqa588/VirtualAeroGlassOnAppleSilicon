@@ -702,6 +702,7 @@ int main(int argc, char **argv) {
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 
     /* 10a: vs_1_1 without oT0 paired with FF PS reading TEXCOORD0 (user(reg3_0)) */
+    HRESULT hr10a = E_FAIL, hr10b = E_FAIL;
     if (SUCCEEDED(dev->CreateVertexShader(kVS11_NoTex, &vs1NoTex)) && vs1NoTex && quadTex) {
         static const Vtx3D v10a[4] = {
             { -0.7f,  0.7f, 0.5f, 0xFFFFFFFFu },
@@ -721,11 +722,11 @@ int main(int argc, char **argv) {
         dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
         dev->SetVertexShader(vs1NoTex);
         dev->SetPixelShader(NULL);
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v10a, sizeof(Vtx3D));
+        hr10a = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v10a, sizeof(Vtx3D));
         dev->EndScene();
         dev->Present(NULL, NULL, NULL, NULL);
         sample_bb(dev, 192, 192, &r, &g, &b);
-        ok10a = (r > 200 && g < 30 && b < 30);
+        ok10a = SUCCEEDED(hr10a) && (r > 200 && g < 30 && b < 30);
     }
 
     /* 10b: vs_1_1 + ps_1_1 (tex t0; mov r0, t0) */
@@ -739,17 +740,24 @@ int main(int argc, char **argv) {
         dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
         dev->SetVertexShader(vs1Tex);
         dev->SetPixelShader(ps1Tex);
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+        hr10b = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
         dev->EndScene();
         dev->Present(NULL, NULL, NULL, NULL);
         sample_bb(dev, 112, 112, &r, &g, &b);
         sample_bb(dev, 272, 112, &r2, &g2, &b2);
         sample_bb(dev, 112, 272, &r3, &g3, &b3);
         sample_bb(dev, 272, 272, &r4, &g4, &b4);
-        ok10b = (r > 200 && g < 30 && b < 30) &&
+        ok10b = SUCCEEDED(hr10b) &&
+                (r > 200 && g < 30 && b < 30) &&
                 (g2 > 200 && r2 < 30 && b2 < 30) &&
                 (b3 > 200 && r3 < 30 && g3 < 30) &&
                 (r4 > 200 && g4 > 200 && b4 < 30);
+        if (!ok10b) {
+            printf("Test10b(ps_1_1): hr=0x%08lx tl=(%d,%d,%d) tr=(%d,%d,%d) bl=(%d,%d,%d) br=(%d,%d,%d)\n",
+                   (DWORD)hr10b, r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4);
+        }
+    } else {
+        printf("Test10b(ps_1_1): create failed vs=%p ps=%p tex=%p\n", vs1Tex, ps1Tex, quadTex);
     }
 
     /* 10c: Partial VB dirty-range Lock + D3DLOCK_READONLY */

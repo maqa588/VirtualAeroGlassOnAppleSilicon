@@ -407,7 +407,7 @@ BOOL tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode, UINT codeBytes)
                         UINT slot = psRegLink[s.reg];
                         if (slot >= 1 && slot < 14)
                             sh->psInLinkMask |= (UINT16)(1u << slot);
-                    } else if (s.regType == D3DSPR_TEXTURE && s.reg < 8) {
+                    } else if (sh->isPS && s.regType == D3DSPR_TEXTURE && s.reg < 8) {
                         sh->psInLinkMask |= (UINT16)(1u << (TR9_LINK_TEX0 + s.reg));
                     }
                 }
@@ -592,7 +592,7 @@ static void emit_src_with_mod(TR9_SH_CTX *c, const TR9_D9_SRC *s,
             baseType = D3D10_SB_OPERAND_TYPE_INPUT;
             baseReg  = s->reg;
         }
-    } else if (s->regType == D3DSPR_TEXTURE) {
+    } else if (c->isPS && s->regType == D3DSPR_TEXTURE) {
         if (c->isPS && c->sh->verMajor < 2 && s->reg < 8) {
             baseType = D3D10_SB_OPERAND_TYPE_TEMP;
             baseReg  = c->rTex1x[s->reg];
@@ -656,7 +656,7 @@ static void emit_src_with_mod(TR9_SH_CTX *c, const TR9_D9_SRC *s,
         baseType = D3D10_SB_OPERAND_TYPE_TEMP;
         baseReg  = rt;
         swiz     = SM4_SWIZ_XYZW;
-    } else if (s->regType == D3DSPR_ADDR) {
+    } else if (!c->isPS && s->regType == D3DSPR_ADDR) {
         baseType = D3D10_SB_OPERAND_TYPE_TEMP;
         baseReg  = c->rA0;
     } else if (s->regType == D3DSPR_LOOP) {
@@ -774,7 +774,7 @@ static void resolve_dst(TR9_SH_CTX *c, const TR9_D9_DST *d,
     if (d->regType == D3DSPR_TEMP) {
         *outType = D3D10_SB_OPERAND_TYPE_TEMP;
         *outReg  = (d->reg < 32) ? d->reg : 31u;
-    } else if (d->regType == D3DSPR_ADDR) {
+    } else if (!c->isPS && d->regType == D3DSPR_ADDR) {
         *outType = D3D10_SB_OPERAND_TYPE_TEMP;
         *outReg  = c->rA0;
     } else if (d->regType == D3DSPR_PREDICATE) {
@@ -1422,7 +1422,7 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
             d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
             d9_decode_src(tok, &pIdx, verMajor, &s0);
-            if (d.regType == D3DSPR_ADDR) {
+            if (!c->isPS && d.regType == D3DSPR_ADDR) {
                 UINT rt = c->nextScratch++;
                 UINT dT, dR, dM, dFl;
                 resolve_dst(c, &d, &dT, &dR, &dM, &dFl);

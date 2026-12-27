@@ -809,6 +809,7 @@ public:
     TRITON_DEVICE9 ffState;
     FLOAT vsConstF[TR9_MAX_VS_CONST_F * 4];
     FLOAT psConstF[TR9_MAX_PS_CONST_F * 4];
+    BOOL vsConstDirty, psConstDirty;
     DWORD tss[8][36];
     DWORD sampState[16][16];
     RECT  scissorRect;
@@ -829,7 +830,7 @@ public:
     StateCacheEntry dsCache[XP_DS_CACHE_CAP];   UINT nDs;
     StateCacheEntry bsCache[XP_BS_CACHE_CAP];   UINT nBs;
     StateCacheEntry sampCache[XP_SAMP_CACHE_CAP]; UINT nSamp;
-    UINT traceVsCount, tracePsCount, tracePrepFailCount, traceNotImplCount;
+    UINT traceVsCount, tracePsCount, tracePrepFailCount, traceNotImplCount, traceDrawFailCount;
     UINT drawCount, presentCount;
 
     XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp);
@@ -1175,6 +1176,7 @@ public:
     STDMETHOD(SetVertexShaderConstantF)(UINT start, const float *pData, UINT vec4Count) {
         if (!pData || start + vec4Count > TR9_MAX_VS_CONST_F) return D3DERR_INVALIDCALL;
         memcpy(&vsConstF[start * 4], pData, vec4Count * 16);
+        vsConstDirty = TRUE;
         return D3D_OK;
     }
     STDMETHOD(GetVertexShaderConstantF)(UINT start, float *pData, UINT vec4Count) {
@@ -1235,6 +1237,7 @@ public:
     STDMETHOD(SetPixelShaderConstantF)(UINT start, const float *pData, UINT vec4Count) {
         if (!pData || start + vec4Count > TR9_MAX_PS_CONST_F) return D3DERR_INVALIDCALL;
         memcpy(&psConstF[start * 4], pData, vec4Count * 16);
+        psConstDirty = TRUE;
         return D3D_OK;
     }
     STDMETHOD(GetPixelShaderConstantF)(UINT start, float *pData, UINT vec4Count) {
@@ -1612,8 +1615,8 @@ XpD3D9Device::XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp)
       lastFrame(NULL), curRT(NULL), curDecl(NULL), curVS(NULL), curPS(NULL),
       curIB(NULL),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
-      traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0),
-      drawCount(0), presentCount(0)
+      traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0),
+      drawCount(0), presentCount(0), vsConstDirty(TRUE), psConstDirty(TRUE)
 {
     presentLogged = presentFailureLogged = false;
     memset(&npt, 0, sizeof(npt));
@@ -1717,6 +1720,8 @@ XpD3D9Device::~XpD3D9Device() {
 }
 
 void XpD3D9Device::InitDefaults() {
+    vsConstDirty = TRUE;
+    psConstDirty = TRUE;
     set_identity(&ffState.transforms[D3DTS_WORLD]);
     set_identity(&ffState.transforms[D3DTS_VIEW]);
     set_identity(&ffState.transforms[D3DTS_PROJECTION]);
@@ -2141,7 +2146,10 @@ BOOL XpD3D9Device::PrepareDraw() {
             ++curVS->nCache;
         }
         progVS = &curVS->sh;
-        npt11_update_subresource(&npt, cbVSFloat, vsConstF, sizeof(vsConstF));
+        if (vsConstDirty) {
+            npt11_update_subresource(&npt, cbVSFloat, vsConstF, sizeof(vsConstF));
+            vsConstDirty = FALSE;
+        }
         FLOAT vsMisc[8 * 4];
         memset(vsMisc, 0, sizeof(vsMisc));
         vsMisc[0] = 1.0f / (ffState.viewport.Width ? (FLOAT)ffState.viewport.Width : 1.0f);
@@ -2293,7 +2301,10 @@ BOOL XpD3D9Device::PrepareDraw() {
             }
             curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
         }
-        npt11_update_subresource(&npt, cbPSFloat, psConstF, sizeof(psConstF));
+        if (psConstDirty) {
+            npt11_update_subresource(&npt, cbPSFloat, psConstF, sizeof(psConstF));
+            psConstDirty = FALSE;
+        }
         npt11_ps_set_cb(&npt, 0, cbPSFloat);
         npt11_ps_set_cb(&npt, 1, cbIntBool);
         npt11_ps_set_cb(&npt, 2, cbPSMisc);
@@ -2416,7 +2427,10 @@ STDMETHODIMP XpD3D9Device::Clear(DWORD, const D3DRECT *, DWORD Flags, D3DCOLOR C
 STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT primCount) {
     if (!curVB[0] || !primCount) return D3DERR_INVALIDCALL;
     for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
-        if (curVB[s] && !curVB[s]->FlushDirty()) return D3DERR_INVALIDCALL;
+        if (curVB[s] && !curVB[s]->FlushDirty()) {
+            trace_limited(&traceDrawFailCount, 8, "DrawPrimitive FAIL: VB FlushDirty slot=%u\n", s);
+            return D3DERR_INVALIDCALL;
+        }
     }
     if (!PrepareDraw()) return D3DERR_INVALIDCALL;
     if (drawCount++ == 0) {
@@ -2427,23 +2441,35 @@ STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT 
         if (curVB[s]) npt11_ia_set_vb(&npt, s, curVB[s]->id, curVBStride[s], curVBOffset[s]);
     }
     if (pt == D3DPT_TRIANGLEFAN) {
-        if (!ExpandFanIndices(primCount, startV, FALSE)) return D3DERR_INVALIDCALL;
+        if (!ExpandFanIndices(primCount, startV, FALSE)) {
+            trace_limited(&traceDrawFailCount, 8, "DrawPrimitive FAIL: ExpandFanIndices\n");
+            return D3DERR_INVALIDCALL;
+        }
         npt11_ia_set_ib(&npt, upIB, NPT11_DXGI_R16_UINT, 0);
         npt11_ia_set_topology(&npt, 4);
         npt11_draw_indexed(&npt, primCount * 3u, 0, 0);
         return D3D_OK;
     }
     npt11_ia_set_topology(&npt, map_topology(pt));
-    npt11_draw(&npt, prim_vert_count(pt, primCount), startV);
+    if (!npt11_draw(&npt, prim_vert_count(pt, primCount), startV)) {
+        trace_limited(&traceDrawFailCount, 8, "DrawPrimitive FAIL: ring submit\n");
+        return D3DERR_INVALIDCALL;
+    }
     return D3D_OK;
 }
 
 STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, UINT, UINT, UINT startI, UINT primCount) {
     if (!curVB[0] || !curIB || !primCount) return D3DERR_INVALIDCALL;
     for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
-        if (curVB[s] && !curVB[s]->FlushDirty()) return D3DERR_INVALIDCALL;
+        if (curVB[s] && !curVB[s]->FlushDirty()) {
+            trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitive FAIL: VB FlushDirty slot=%u\n", s);
+            return D3DERR_INVALIDCALL;
+        }
     }
-    if (!curIB->FlushDirty()) return D3DERR_INVALIDCALL;
+    if (!curIB->FlushDirty()) {
+        trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitive FAIL: IB FlushDirty\n");
+        return D3DERR_INVALIDCALL;
+    }
     if (!PrepareDraw()) return D3DERR_INVALIDCALL;
     if (drawCount++ == 0) {
         trace_adapter("First Draw (DIP pt=%u prims=%u progVS=%d progPS=%d)\n",
@@ -2454,7 +2480,10 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, 
     }
     npt11_ia_set_ib(&npt, curIB->id, (curIB->fmt == D3DFMT_INDEX32) ? NPT11_DXGI_R32_UINT : NPT11_DXGI_R16_UINT, 0);
     npt11_ia_set_topology(&npt, map_topology(pt));
-    npt11_draw_indexed(&npt, prim_vert_count(pt, primCount), startI, baseV);
+    if (!npt11_draw_indexed(&npt, prim_vert_count(pt, primCount), startI, baseV)) {
+        trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitive FAIL: ring submit\n");
+        return D3DERR_INVALIDCALL;
+    }
     return D3D_OK;
 }
 
@@ -2623,8 +2652,9 @@ public:
     STDMETHOD(CheckDepthStencilMatch)(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT, D3DFORMAT) { return D3D_OK; }
     STDMETHOD(CheckDeviceFormatConversion)(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT) { return D3D_OK; }
     STDMETHOD(GetDeviceCaps)(UINT adapter, D3DDEVTYPE type, D3DCAPS9 *c) {
-        trace_adapter("GetDeviceCaps adapter=%u type=%u output=%s\n", adapter, (unsigned)type,
-                      c ? "present" : "null");
+        static UINT s_capsTrace = 0;
+        trace_limited(&s_capsTrace, 8, "GetDeviceCaps adapter=%u type=%u output=%s\n",
+                      adapter, (unsigned)type, c ? "present" : "null");
         if (!c) return D3DERR_INVALIDCALL;
         fill_device_caps(c);
         return D3D_OK;

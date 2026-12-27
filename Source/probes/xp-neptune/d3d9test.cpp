@@ -806,9 +806,45 @@ int main(int argc, char **argv) {
         ok10c = (g > 200 && r < 30 && b < 30) &&
                 (r2 > 200 && g2 < 30 && b2 > 200);
     }
-    const bool ok10 = ok10a && ok10b && ok10c;
-    printf("Test10(SM1.1+PartialVB): vs1+ff=%d ps1_1=%d partialVB=%d %s\n",
-           ok10a ? 1 : 0, ok10b ? 1 : 0, ok10c ? 1 : 0, ok10 ? "PASS" : "FAIL");
+    /* 10d: Ring-wrap stress test (> 600 KiB of async commands before Present) */
+    bool ok10d = true;
+    dev->SetVertexShader(NULL);
+    dev->SetPixelShader(NULL);
+    dev->SetTexture(0, NULL);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+    if (SUCCEEDED(dev->BeginScene())) {
+        static const VtxRhw qWrap[4] = {
+            { 160.0f, 160.0f, 0.5f, 1.0f, 0xFF00FFFFu },
+            { 224.0f, 160.0f, 0.5f, 1.0f, 0xFF00FFFFu },
+            { 224.0f, 224.0f, 0.5f, 1.0f, 0xFF00FFFFu },
+            { 160.0f, 224.0f, 0.5f, 1.0f, 0xFF00FFFFu },
+        };
+        /* 66 triangles = 198 vertices (~4 KiB) per draw, so 150 draws emit > 1 MiB
+         * into the 512 KiB ring buffer (forces multiple ring_reserve wraps). */
+        static VtxRhw bigBatch[198];
+        for (int t = 0; t < 66; ++t) {
+            bigBatch[t * 3 + 0] = qWrap[0];
+            bigBatch[t * 3 + 1] = (t & 1) ? qWrap[2] : qWrap[1];
+            bigBatch[t * 3 + 2] = (t & 1) ? qWrap[3] : qWrap[2];
+        }
+        for (int i = 0; i < 150 && ok10d; ++i) {
+            if (FAILED(dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 66, bigBatch, sizeof(VtxRhw))))
+                ok10d = false;
+        }
+        dev->EndScene();
+    } else {
+        ok10d = false;
+    }
+    if (ok10d) {
+        dev->Present(NULL, NULL, NULL, NULL);
+        sample_bb(dev, 192, 192, &r, &g, &b);
+        ok10d = (r < 30 && g > 200 && b > 200);
+    }
+
+    const bool ok10 = ok10a && ok10b && ok10c && ok10d;
+    printf("Test10(SM1.1+PartialVB): vs1+ff=%d ps1_1=%d partialVB=%d ringWrap=%d %s\n",
+           ok10a ? 1 : 0, ok10b ? 1 : 0, ok10c ? 1 : 0, ok10d ? 1 : 0, ok10 ? "PASS" : "FAIL");
     if (vb10) vb10->Release();
     if (ps1Tex) ps1Tex->Release();
     if (vs1Tex) vs1Tex->Release();

@@ -22,7 +22,7 @@ void npt_set_host_workaround_flags(uint32_t flags)
     g_npt_wa_flags = (ULONG)flags;
 }
 
-#define RING_BLOB_SIZE   131072UL
+#define RING_BLOB_SIZE   589824UL
 
 #define RING_HEAD_OFF    0UL
 #define RING_TAIL_OFF    64UL
@@ -31,9 +31,9 @@ void npt_set_host_workaround_flags(uint32_t flags)
 #define RING_EXTRA_SIZE  4UL
 #define RING_WA_OFF      196UL
 #define RING_BUF_OFF     256UL
-#define RING_BUF_SIZE    65536UL
+#define RING_BUF_SIZE    524288UL
 #define RING_BUF_MASK    (RING_BUF_SIZE - 1UL)
-#define RING_REPLY_OFF   69632UL
+#define RING_REPLY_OFF   524544UL
 #define RING_REPLY_SIZE  32768UL
 #define RING_ID          1UL
 
@@ -275,25 +275,43 @@ static BOOL ring_notify(NPT11_CLIENT *c)
     return submit_3d(c, &cmd, sizeof(cmd));
 }
 
-static BOOL ring_write(NPT11_CLIENT *c, const void *data, ULONG len)
+static BOOL ring_reserve(NPT11_CLIENT *c, ULONG needed)
 {
-    const unsigned char *src = (const unsigned char *)data;
-    ULONG off, first, head, spins = 0;
-    if (len > RING_BUF_SIZE) return FALSE;
-    while (spins < 50000) {
-        head = *c->head;
-        if (c->cur_tail + len - head <= RING_BUF_SIZE) break;
+    ULONG start;
+    ULONG spins = 0;
+    if (needed > RING_BUF_SIZE) return FALSE;
+    if (c->cur_tail + needed - *c->head <= RING_BUF_SIZE) return TRUE;
+    if (*c->status & NPT_RING_STATUS_FATAL_BIT) return FALSE;
+    /* Publish pending complete commands and wake the host before waiting. */
+    full_barrier();
+    *c->tail = c->cur_tail;
+    full_barrier();
+    if (!ring_notify(c)) return FALSE;
+    start = GetTickCount();
+    for (;;) {
+        ULONG head = *c->head;
+        if (c->cur_tail + needed - head <= RING_BUF_SIZE) return TRUE;
         if (*c->status & NPT_RING_STATUS_FATAL_BIT) return FALSE;
         if (spins < 2000) {
             YieldProcessor();
         } else if (spins < 2064) {
             Sleep(0);
         } else {
+            if (GetTickCount() - start > 15000UL) return FALSE;
             Sleep(1);
         }
         ++spins;
     }
-    if (spins >= 50000) return FALSE;
+}
+
+static BOOL ring_write(NPT11_CLIENT *c, const void *data, ULONG len)
+{
+    const unsigned char *src = (const unsigned char *)data;
+    ULONG off, first;
+    if (len > RING_BUF_SIZE) return FALSE;
+    if (c->cur_tail + len - *c->head > RING_BUF_SIZE) {
+        if (!ring_reserve(c, len)) return FALSE;
+    }
     off = c->cur_tail & RING_BUF_MASK;
     if (off + len <= RING_BUF_SIZE) {
         memcpy(c->ring_buf + off, src, len);
@@ -346,9 +364,7 @@ static BOOL ring_sync(NPT11_CLIENT *c, const void *cmd, ULONG cmd_len,
     if (sizeof(set_cmd) + cmd_len > RING_BUF_SIZE) return FALSE;
 
     /* Ensure room in ring for SET_REPLY_STREAM + cmd together */
-    if (c->cur_tail + sizeof(set_cmd) + cmd_len - *c->head > RING_BUF_SIZE) {
-        if (!npt11_flush_wait(c, 15000)) return FALSE;
-    }
+    if (!ring_reserve(c, sizeof(set_cmd) + cmd_len)) return FALSE;
 
     memset(c->reply_buf, 0, reply_len);
     full_barrier();
@@ -383,6 +399,7 @@ static BOOL ring_async(NPT11_CLIENT *c, WRITER *w)
 {
     if (w->oom) return FALSE;
     w_finish(w);
+    if (!ring_reserve(c, w->pos)) return FALSE;
     return ring_write(c, w->buf, w->pos);
 }
 
@@ -899,9 +916,7 @@ BOOL npt11_update_buffer_range(NPT11_CLIENT *c, ULONGLONG res_id,
         ULONG aligned;
         if (chunk > 32768UL) chunk = 32768UL;
         aligned = (chunk + 7UL) & ~7UL;
-        if (c->cur_tail + sizeof(upd) + aligned - *c->head > RING_BUF_SIZE) {
-            if (!npt11_flush_wait(c, 15000)) return FALSE;
-        }
+        if (!ring_reserve(c, sizeof(upd) + aligned)) return FALSE;
         memset(&upd, 0, sizeof(upd));
         upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
         upd.header.object_id = res_id;
@@ -966,9 +981,7 @@ BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
         }
         aligned = (strip_bytes + 7UL) & ~7UL;
         if (sizeof(upd) + aligned > RING_BUF_SIZE) return FALSE;
-        if (c->cur_tail + sizeof(upd) + aligned - *c->head > RING_BUF_SIZE) {
-            if (!npt11_flush_wait(c, 15000)) return FALSE;
-        }
+        if (!ring_reserve(c, sizeof(upd) + aligned)) return FALSE;
         memset(&upd, 0, sizeof(upd));
         upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
         upd.header.object_id = tex_id;

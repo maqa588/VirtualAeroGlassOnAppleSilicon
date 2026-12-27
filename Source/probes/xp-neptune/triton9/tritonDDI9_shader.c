@@ -115,6 +115,8 @@ typedef struct TR9_SH_CTX {
     UINT                  inputUnpackMask;
     UINT                  rFogOut;
     BOOL                  wroteFogOut;
+    UINT                  rAttrOut[2];
+    BOOL                  wroteAttrOut[2];
     UINT                  colorOutMask;
     UINT                  outWrittenMask;
     UINT                  inRegToLink[32];
@@ -814,10 +816,12 @@ static void resolve_dst(TR9_SH_CTX *c, const TR9_D9_DST *d,
             *outMask = 0x2u;
         }
     } else if (!c->isPS && d->regType == D3DSPR_ATTROUT) {
-        UINT slot = (d->reg == 0) ? TR9_LINK_COLOR0 : TR9_LINK_COLOR1;
+        UINT idx  = (d->reg == 0) ? 0u : 1u;
+        UINT slot = (idx == 0) ? TR9_LINK_COLOR0 : TR9_LINK_COLOR1;
         c->outWrittenMask |= (1u << slot);
-        *outType = D3D10_SB_OPERAND_TYPE_OUTPUT;
-        *outReg  = slot;
+        c->wroteAttrOut[idx] = TRUE;
+        *outType = D3D10_SB_OPERAND_TYPE_TEMP;
+        *outReg  = c->rAttrOut[idx];
     } else if (!c->isPS && (d->regType == D3DSPR_TEXCRDOUT || d->regType == D3DSPR_OUTPUT)) {
         UINT slot = (c->sh->verMajor >= 3 && d->reg < 32)
                         ? c->outRegToLink[d->reg]
@@ -2729,9 +2733,17 @@ static void tr9_emit_body(TR9_SH_CTX *c)
                      D3D10_SB_OPERAND_TYPE_TEMP, c->rPos, SM4_SWIZ_XYZW);
         }
         if (c->wroteFogOut) {
-            emit_2op(b, D3D10_SB_OPCODE_MOV, 0,
+            emit_2op(b, D3D10_SB_OPCODE_MOV, D3D10_SB_INSTRUCTION_SATURATE_MASK,
                      D3D10_SB_OPERAND_TYPE_OUTPUT, TR9_LINK_FOG_PSIZE, 0x1u,
                      D3D10_SB_OPERAND_TYPE_TEMP, c->rFogOut, SM4_SWIZ_XXXX);
+        }
+        for (UINT ai = 0; ai < 2u; ++ai) {
+            if (c->wroteAttrOut[ai]) {
+                UINT slot = (ai == 0u) ? TR9_LINK_COLOR0 : TR9_LINK_COLOR1;
+                emit_2op(b, D3D10_SB_OPCODE_MOV, D3D10_SB_INSTRUCTION_SATURATE_MASK,
+                         D3D10_SB_OPERAND_TYPE_OUTPUT, slot, 0xFu,
+                         D3D10_SB_OPERAND_TYPE_TEMP, c->rAttrOut[ai], SM4_SWIZ_XYZW);
+            }
         }
         if (c->vsKey && c->vsKey->clipPlaneMask) {
             for (UINT cp = 0; cp < 6; ++cp) {
@@ -2850,6 +2862,8 @@ static void *tr9_compile_d3d9_to_dxbc(const TRITON_SHADER9 *sh,
     ctx->rAL     = 54u;
     ctx->rP0     = 55u;
     ctx->rFogOut = 48u; /* VS only */
+    ctx->rAttrOut[0] = 49u; /* VS only: oD0 (saturated to [0,1] in epilogue) */
+    ctx->rAttrOut[1] = 50u; /* VS only: oD1 (saturated to [0,1] in epilogue) */
 
     if (!ctx->isPS && vsKey) {
         for (UINT slot = 1; slot < 14; ++slot) {
@@ -2967,6 +2981,9 @@ static void *tr9_compile_d3d9_to_dxbc(const TRITON_SHADER9 *sh,
     if (!ctx->isPS) {
         emit_mov_imm4(&ctx->code, ctx->rPos, 0xFu, 0.0f, 0.0f, 0.0f, 1.0f);
         emit_mov_imm4(&ctx->code, ctx->rA0, 0xFu, 0.0f, 0.0f, 0.0f, 0.0f);
+        emit_mov_imm4(&ctx->code, ctx->rFogOut, 0xFu, 1.0f, 1.0f, 1.0f, 1.0f);
+        emit_mov_imm4(&ctx->code, ctx->rAttrOut[0], 0xFu, 1.0f, 1.0f, 1.0f, 1.0f);
+        emit_mov_imm4(&ctx->code, ctx->rAttrOut[1], 0xFu, 0.0f, 0.0f, 0.0f, 1.0f);
         for (UINT slot = 1; slot < 14; ++slot) {
             BOOL decl = ctx->outNeedLink[slot] || (slot == TR9_LINK_FOG_PSIZE && ctx->wroteFogOut);
             if (!decl) continue;

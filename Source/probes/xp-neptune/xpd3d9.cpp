@@ -1252,9 +1252,6 @@ public:
     StateCacheEntry bsCache[XP_BS_CACHE_CAP];   UINT nBs;
     StateCacheEntry sampCache[XP_SAMP_CACHE_CAP]; UINT nSamp;
     UINT traceVsCount, tracePsCount, tracePrepFailCount, traceNotImplCount, traceDrawFailCount, traceIntBoolCount, traceVdeclCount;
-    UINT traceTexCount, traceRtCount, traceComboCount;
-    UINT64 seenCombos[48];
-    UINT nSeenCombos;
     UINT drawCount, presentCount;
     UINT64 lastIlDeclHash, lastIlSigHash;
     ULONGLONG lastIlId;
@@ -1373,12 +1370,6 @@ public:
                           w, h, levels, usage, (unsigned)fmt);
             delete t; return D3DERR_NOTAVAILABLE;
         }
-        if (usage != 0 || pool != D3DPOOL_MANAGED ||
-            (fmt != D3DFMT_A8R8G8B8 && fmt != D3DFMT_X8R8G8B8 &&
-             fmt != D3DFMT_DXT1 && fmt != D3DFMT_DXT3 && fmt != D3DFMT_DXT5)) {
-            trace_limited(&traceTexCount, 48, "CreateTexture %ux%u lvls=%u usage=0x%lx fmt=%u pool=%u\n",
-                          w, h, levels, usage, (unsigned)fmt, (unsigned)pool);
-        }
         *ppTex = t;
         return D3D_OK;
     }
@@ -1424,8 +1415,6 @@ public:
             trace_limited(&traceNotImplCount, 12, "CreateCubeTexture FAIL edge=%u fmt=%u\n", edge, (unsigned)format);
             delete tex; return D3DERR_NOTAVAILABLE;
         }
-        trace_limited(&traceTexCount, 48, "CreateCubeTexture OK edge=%u lvls=%u fmt=%u pool=%u\n",
-                      edge, levels, (unsigned)format, (unsigned)pool);
         *out = static_cast<IDirect3DCubeTexture9 *>(tex);
         return D3D_OK;
     }
@@ -1603,7 +1592,6 @@ public:
             curRT->AddRef();
             ffState.viewport.X = 0; ffState.viewport.Y = 0;
             ffState.viewport.Width = curRT->GetW(); ffState.viewport.Height = curRT->GetH();
-            trace_limited(&traceRtCount, 16, "SetRenderTarget w=%u h=%u\n", curRT->GetW(), curRT->GetH());
         }
         ffState.viewport.MinZ = 0.0f; ffState.viewport.MaxZ = 1.0f;
         vsMiscDirty = TRUE;
@@ -1891,16 +1879,8 @@ public:
         if (!ppVS || !pFn) return D3DERR_INVALIDCALL;
         XpVS *vs = new XpVS(this, pFn);
         if (!vs->sh.pTokens) { delete vs; return D3DERR_INVALIDCALL; }
-        if (traceVsCount < 48) {
-            ++traceVsCount;
-            trace_adapter("CreateVS #%u v%u.%u inMask=0x%x tokens=%u",
-                          traceVsCount, vs->sh.verMajor, vs->sh.verMinor, vs->sh.inMask, vs->sh.cTokens);
-            for (UINT r = 0; r < 16; ++r) {
-                if (vs->sh.inMask & (1u << r))
-                    trace_adapter(" v%u=%u:%u", r, (unsigned)vs->sh.inUsage[r], (unsigned)vs->sh.inUsageIdx[r]);
-            }
-            trace_adapter("\n");
-        }
+        trace_limited(&traceVsCount, 12, "CreateVS v%u.%u inMask=0x%x tokens=%u\n",
+                      vs->sh.verMajor, vs->sh.verMinor, vs->sh.inMask, vs->sh.cTokens);
         *ppVS = vs; return D3D_OK;
     }
     STDMETHOD(SetVertexShader)(IDirect3DVertexShader9 *pVS) {
@@ -1992,18 +1972,9 @@ public:
         if (!ppPS || !pFn) return D3DERR_INVALIDCALL;
         XpPS *ps = new XpPS(this, pFn);
         if (!ps->sh.pTokens) { delete ps; return D3DERR_INVALIDCALL; }
-        if (tracePsCount < 48) {
-            ++tracePsCount;
-            trace_adapter("CreatePS #%u v%u.%u psInMask=0x%x texMask=0x%x tokens=%u\n",
-                          tracePsCount, ps->sh.verMajor, ps->sh.verMinor, ps->sh.psInLinkMask,
-                          ps->sh.usesTexMask, ps->sh.cTokens);
-            UINT dumpN = ps->sh.cTokens < 256u ? ps->sh.cTokens : 256u;
-            for (UINT i = 0; i < dumpN; ++i) {
-                if ((i & 15u) == 0u) trace_adapter("  ps_tok:");
-                trace_adapter(" %08lx", (unsigned long)ps->sh.pTokens[i]);
-                if ((i & 15u) == 15u || i + 1u == dumpN) trace_adapter("\n");
-            }
-        }
+        trace_limited(&tracePsCount, 12, "CreatePS v%u.%u psInMask=0x%x texMask=0x%x tokens=%u\n",
+                      ps->sh.verMajor, ps->sh.verMinor, ps->sh.psInLinkMask,
+                      ps->sh.usesTexMask, ps->sh.cTokens);
         *ppPS = ps; return D3D_OK;
     }
     STDMETHOD(SetPixelShader)(IDirect3DPixelShader9 *pPS) {
@@ -2571,7 +2542,6 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
       curIB(NULL),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
-      traceTexCount(0), traceRtCount(0), traceComboCount(0), nSeenCombos(0),
       drawCount(0), presentCount(0),
       lastIlDeclHash(0), lastIlSigHash(0), lastIlId(0),
       vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE),
@@ -2605,7 +2575,6 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     memset(dsCache, 0, sizeof(dsCache));
     memset(bsCache, 0, sizeof(bsCache));
     memset(sampCache, 0, sizeof(sampCache));
-    memset(seenCombos, 0, sizeof(seenCombos));
 
     if (pp) {
         if (pp->BackBufferWidth) width = pp->BackBufferWidth;
@@ -3637,51 +3606,6 @@ BOOL XpD3D9Device::PrepareDraw() {
         boundPs = psId;
     }
     validBoundState = TRUE;
-    if (nSeenCombos < 48) {
-        UINT64 ch = (curVS ? curVS->sh.hash : 0ULL) ^
-                    ((curPS ? curPS->sh.hash : 0ULL) * 1315423911ULL) ^
-                    (curDecl ? curDecl->hash : 0ULL) ^
-                    ((UINT64)ffState.rs[D3DRS_ALPHABLENDENABLE] << 1) ^
-                    ((UINT64)ffState.rs[D3DRS_SRCBLEND] << 4) ^
-                    ((UINT64)ffState.rs[D3DRS_DESTBLEND] << 9) ^
-                    ((UINT64)(curRT != NULL) << 16);
-        BOOL seen = FALSE;
-        for (UINT i = 0; i < nSeenCombos; ++i) {
-            if (seenCombos[i] == ch) { seen = TRUE; break; }
-        }
-        if (!seen) {
-            seenCombos[nSeenCombos++] = ch;
-            ++traceComboCount;
-            UINT tf[6];
-            for (UINT s = 0; s < 6; ++s) {
-                if (!psTex[s]) tf[s] = 0u;
-                else if (psTex[s]->usage & D3DUSAGE_RENDERTARGET) tf[s] = 9999u;
-                else tf[s] = (UINT)psTex[s]->fmt;
-            }
-            trace_adapter(
-                "DrawCombo #%u rt=%d vs=(v%u.%u t=%u in=0x%x) ps=(v%u.%u t=%u ff=%u in=0x%x tex=0x%x) "
-                "decl=%u blend=(%lu,%lu,%lu,wm=0x%lx) z=(%lu,%lu,%lu) fog=%lu atest=(%lu,%lu) "
-                "tex=[%u,%u,%u,%u,%u,%u]\n",
-                traceComboCount, curRT != NULL ? 1 : 0,
-                curVS ? curVS->sh.verMajor : 0u, curVS ? curVS->sh.verMinor : 0u,
-                curVS ? curVS->sh.cTokens : 0u, curVS ? curVS->sh.inMask : 0u,
-                curPS ? curPS->sh.verMajor : 0u, curPS ? curPS->sh.verMinor : 0u,
-                curPS ? curPS->sh.cTokens : 0u, fpk.numStages,
-                curPS ? curPS->sh.psInLinkMask : 0u, curPS ? curPS->sh.usesTexMask : 0u,
-                curDecl ? curDecl->count : 0u,
-                (unsigned long)ffState.rs[D3DRS_ALPHABLENDENABLE],
-                (unsigned long)ffState.rs[D3DRS_SRCBLEND],
-                (unsigned long)ffState.rs[D3DRS_DESTBLEND],
-                (unsigned long)ffState.rs[D3DRS_COLORWRITEENABLE],
-                (unsigned long)ffState.rs[D3DRS_ZENABLE],
-                (unsigned long)ffState.rs[D3DRS_ZWRITEENABLE],
-                (unsigned long)ffState.rs[D3DRS_ZFUNC],
-                (unsigned long)fpk.fogMode,
-                (unsigned long)ffState.rs[D3DRS_ALPHATESTENABLE],
-                (unsigned long)ffState.rs[D3DRS_ALPHAFUNC],
-                tf[0], tf[1], tf[2], tf[3], tf[4], tf[5]);
-        }
-    }
     return TRUE;
 }
 

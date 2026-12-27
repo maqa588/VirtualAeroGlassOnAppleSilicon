@@ -1277,7 +1277,63 @@ int main(int argc, char **argv) {
         }
     }
     passed += (ok15 ? 1 : 0);
-    printf("SUMMARY: %d/15 PASS\n", passed);
+
+    /* Test 16: vs_1_1 oD0 [0,1] clamp (3DMark03 GT4 projected shadow dp3 oD0.xyz) */
+    bool ok16 = false;
+    {
+        static const DWORD vs16Tok[] = {
+            0xFFFE0101u,                                     /* vs_1_1 */
+            0x0000001Fu, 0x80000000u, 0x900F0000u,           /* dcl_position v0 */
+            0x0000001Fu, 0x80000003u, 0x900F0001u,           /* dcl_normal v1 */
+            0x00000001u, 0xC00F0000u, 0x90E40000u,           /* mov oPos, v0 */
+            0x00000008u, 0xD0070000u, 0xA0E40000u, 0x90E40001u, /* dp3 oD0.xyz, c0, v1 */
+            0x0000FFFFu
+        };
+        static const DWORD ps16Tok[] = {
+            0xFFFF0101u,                                     /* ps_1_1 */
+            0x00000002u, 0x800F0000u, 0xA0E40000u, 0x90E40000u, /* add r0, c0, v0 */
+            0x0000FFFFu
+        };
+        struct VtxPN { float x, y, z, nx, ny, nz; };
+        static const VtxPN v16[6] = {
+            { -1.0f,  1.0f, 0.5f, 0.0f, 1.0f, 0.0f },
+            {  1.0f,  1.0f, 0.5f, 0.0f, 1.0f, 0.0f },
+            {  1.0f, -1.0f, 0.5f, 0.0f, 1.0f, 0.0f },
+            { -1.0f,  1.0f, 0.5f, 0.0f, 1.0f, 0.0f },
+            {  1.0f, -1.0f, 0.5f, 0.0f, 1.0f, 0.0f },
+            { -1.0f, -1.0f, 0.5f, 0.0f, 1.0f, 0.0f },
+        };
+        static const float negDir[4] = { 0.0f, -2.0f, 0.0f, 0.0f };
+        static const float green4[4] = { 0.0f,  1.0f, 0.0f, 1.0f };
+        IDirect3DVertexShader9 *vs16 = NULL;
+        IDirect3DPixelShader9 *ps16 = NULL;
+        if (SUCCEEDED(dev->CreateVertexShader(vs16Tok, &vs16)) &&
+            SUCCEEDED(dev->CreatePixelShader(ps16Tok, &ps16))) {
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            dev->SetVertexShader(vs16);
+            dev->SetPixelShader(ps16);
+            dev->SetVertexShaderConstantF(0, negDir, 1);
+            dev->SetPixelShaderConstantF(0, green4, 1);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+            dev->BeginScene();
+            dev->SetFVF(D3DFVF_XYZ | D3DFVF_NORMAL);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v16, sizeof(v16[0]));
+            dev->EndScene();
+            dev->Present(NULL, NULL, NULL, NULL);
+            int r, g, b;
+            sample_bb(dev, 192, 192, &r, &g, &b);
+            ok16 = (r < 20 && g > 220 && b < 20);
+            printf("Test16(VS1.1-oD0-Clamp): rgb=(%d,%d,%d) %s\n", r, g, b, ok16 ? "PASS" : "FAIL");
+        } else {
+            printf("Test16(VS1.1-oD0-Clamp): shader create FAIL\n");
+        }
+        if (ps16) ps16->Release();
+        if (vs16) vs16->Release();
+    }
+    passed += (ok16 ? 1 : 0);
+    printf("SUMMARY: %d/16 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1301,5 +1357,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 15) ? 0 : 5;
+    return (passed == 16) ? 0 : 5;
 }

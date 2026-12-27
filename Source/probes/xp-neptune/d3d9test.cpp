@@ -141,6 +141,26 @@ static const DWORD kPS20_VolTex[] = {
     D3DPS_END()
 };
 
+/* SM1.1 VS: expp r0, c0.x; mul r0, r0, c1; mov oT2, r0 */
+static const DWORD kVS11_Expp[] = {
+    D3DVS_VERSION(1, 1),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_RASTOUT, D3DSRO_POSITION, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_EXPP, 2), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_REG(D3DSPR_CONST, 0) | D3DVS_X_X | D3DVS_Y_X | D3DVS_Z_X | D3DVS_W_X,
+    D9_OP(D3DSIO_MUL, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_CONST, 1),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEXCRDOUT, 2, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+    D3DVS_END()
+};
+
+/* SM1.4 PS: def c0, 0, 0, 0, 1; texcrd r0.rgb, t2.xyz; mov r0.a, c0.a */
+static const DWORD kPS14_Texcrd[] = {
+    D3DPS_VERSION(1, 4),
+    D9_OP(D3DSIO_DEF, 5), D9_DST(D3DSPR_CONST, 0, 0xF), 0u, 0u, 0u, 0x3F800000u,
+    D9_OP(D3DSIO_TEXCOORD, 2), D9_DST(D3DSPR_TEMP, 0, 0x7), D9_SRC(D3DSPR_TEXTURE, 2),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEMP, 0, 0x8), D9_SRC(D3DSPR_CONST, 0),
+    D3DPS_END()
+};
+
 /* SM3.0 PS: dcl_texcoord0 v0; dcl_2d s0; texld r0, v0, s0; mul r0, r0, c0; mov oC0, r0 */
 static const DWORD kPS30_TexTint[] = {
     D3DPS_VERSION(3, 0),
@@ -1151,7 +1171,60 @@ int main(int argc, char **argv) {
         if (volTex) volTex->Release();
     }
     passed += (ok13 ? 1 : 0);
-    printf("SUMMARY: %d/13 PASS\n", passed);
+
+    /* ---- Test 14: vs_1_1 expp + ps_1_4 texcrd r0, t2 ---- */
+    bool ok14 = false;
+    {
+        IDirect3DVertexShader9 *vs14 = NULL;
+        IDirect3DPixelShader9 *ps14 = NULL;
+        HRESULT hrVS = dev->CreateVertexShader(kVS11_Expp, &vs14);
+        HRESULT hrPS = dev->CreatePixelShader(kPS14_Texcrd, &ps14);
+        if (SUCCEEDED(hrVS) && vs14 && SUCCEEDED(hrPS) && ps14) {
+            static const float v14[6][3] = {
+                { -1.0f,  1.0f, 0.5f },
+                {  1.0f,  1.0f, 0.5f },
+                {  1.0f, -1.0f, 0.5f },
+                { -1.0f,  1.0f, 0.5f },
+                {  1.0f, -1.0f, 0.5f },
+                { -1.0f, -1.0f, 0.5f },
+            };
+            static const float c0[4] = { 3.25f, 0.0f, 0.0f, 0.0f };
+            static const float c1[4] = { 1.0f / 16.0f, 1.0f, 1.0f / 16.0f, 1.0f };
+
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+            dev->SetTexture(0, NULL);
+            dev->SetVertexShader(vs14);
+            dev->SetPixelShader(ps14);
+            dev->SetVertexShaderConstantF(0, c0, 1);
+            dev->SetVertexShaderConstantF(1, c1, 1);
+
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF101830u, 1.0f, 0);
+            dev->BeginScene();
+            dev->SetFVF(D3DFVF_XYZ);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v14, sizeof(v14[0]));
+            dev->EndScene();
+            dev->Present(NULL, NULL, NULL, NULL);
+
+            int r, g, b;
+            sample_bb(dev, 192, 192, &r, &g, &b);
+            /* expp(3.25) = (8.0, 0.25, 9.514, 1.0); * (1/16, 1, 1/16, 1) = (0.5, 0.25, 0.595, 1.0) */
+            ok14 = (r >= 110 && r <= 145 && g >= 50 && g <= 80 && b >= 135 && b <= 170);
+            printf("Test14(VS1.1-EXPP+PS1.4-TEXCRD): rgb=(%d,%d,%d) %s\n",
+                   r, g, b, ok14 ? "PASS" : "FAIL");
+        } else {
+            printf("Test14(VS1.1-EXPP+PS1.4-TEXCRD): create failed vs=0x%08lx ps=0x%08lx FAIL\n",
+                   (DWORD)hrVS, (DWORD)hrPS);
+        }
+        if (ps14) ps14->Release();
+        if (vs14) vs14->Release();
+    }
+    passed += (ok14 ? 1 : 0);
+    printf("SUMMARY: %d/14 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1175,5 +1248,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 13) ? 0 : 5;
+    return (passed == 14) ? 0 : 5;
 }

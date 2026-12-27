@@ -22,7 +22,7 @@ void npt_set_host_workaround_flags(uint32_t flags)
     g_npt_wa_flags = (ULONG)flags;
 }
 
-#define RING_BLOB_SIZE   589824UL
+#define RING_BLOB_SIZE   2162688UL
 
 #define RING_HEAD_OFF    0UL
 #define RING_TAIL_OFF    64UL
@@ -31,12 +31,13 @@ void npt_set_host_workaround_flags(uint32_t flags)
 #define RING_EXTRA_SIZE  4UL
 #define RING_WA_OFF      196UL
 #define RING_BUF_OFF     256UL
-#define RING_BUF_SIZE    524288UL
+#define RING_BUF_SIZE    2097152UL
 #define RING_BUF_MASK    (RING_BUF_SIZE - 1UL)
-#define RING_REPLY_OFF   524544UL
+#define RING_REPLY_OFF   2097408UL
 #define RING_REPLY_SIZE  32768UL
 #define RING_ID          1UL
 
+#define NPT_RING_STATUS_IDLE_BIT  1UL
 #define NPT_RING_STATUS_FATAL_BIT 2UL
 #define NPT_CMD_FLAG_REPLY        1UL
 #define NPT_MAP_ACCESS_READ       1UL
@@ -284,20 +285,40 @@ static BOOL ring_notify(NPT11_CLIENT *c)
     return submit_3d(c, &cmd, sizeof(cmd));
 }
 
+static BOOL ring_publish_and_wake(NPT11_CLIENT *c)
+{
+    full_barrier();
+    *c->tail = c->cur_tail;
+    full_barrier();
+    if (*c->status & NPT_RING_STATUS_IDLE_BIT) {
+        return ring_notify(c);
+    }
+    return TRUE;
+}
+
+static void ring_maybe_publish(NPT11_CLIENT *c)
+{
+    if ((ULONG)(c->cur_tail - *c->tail) >= 16384UL) {
+        full_barrier();
+        *c->tail = c->cur_tail;
+    }
+}
+
 static BOOL ring_wait_for_space(NPT11_CLIENT *c, ULONG needed)
 {
     ULONG start;
     ULONG spins = 0;
-    /* Publish pending complete commands and wake the host before waiting. */
-    full_barrier();
-    *c->tail = c->cur_tail;
-    full_barrier();
-    if (!ring_notify(c)) return FALSE;
+    /* Publish pending complete commands and wake the host if idle. */
+    if (!ring_publish_and_wake(c)) return FALSE;
     start = GetTickCount();
     for (;;) {
         ULONG head = *c->head;
+        ULONG st = *c->status;
         if (c->cur_tail + needed - head <= RING_BUF_SIZE) return TRUE;
-        if (*c->status & NPT_RING_STATUS_FATAL_BIT) return FALSE;
+        if (st & NPT_RING_STATUS_FATAL_BIT) return FALSE;
+        if (spins == 64 || (spins > 64 && (st & NPT_RING_STATUS_IDLE_BIT))) {
+            if (!ring_notify(c)) return FALSE;
+        }
         if (spins < 2000) {
             YieldProcessor();
         } else if (spins < 2064) {
@@ -353,10 +374,7 @@ BOOL npt11_flush_wait(NPT11_CLIENT *c, ULONG timeout_ms)
     ULONG target = c->cur_tail;
     ULONG start = GetTickCount();
     ULONG spins = 0;
-    full_barrier();
-    *c->tail = target;
-    full_barrier();
-    if (!ring_notify(c)) return FALSE;
+    if (!ring_publish_and_wake(c)) return FALSE;
     for (;;) {
         ULONG head = *c->head;
         ULONG st = *c->status;
@@ -365,6 +383,9 @@ BOOL npt11_flush_wait(NPT11_CLIENT *c, ULONG timeout_ms)
             return TRUE;
         }
         if (st & NPT_RING_STATUS_FATAL_BIT) return FALSE;
+        if (st & NPT_RING_STATUS_IDLE_BIT) {
+            if (!ring_notify(c)) return FALSE;
+        }
         if (spins < 2000) {
             YieldProcessor();
         } else if (spins < 2064) {
@@ -424,7 +445,9 @@ static BOOL ring_async(NPT11_CLIENT *c, WRITER *w)
     if (w->oom) return FALSE;
     w_finish(w);
     if (!ring_reserve(c, w->pos)) return FALSE;
-    return ring_write(c, w->buf, w->pos);
+    if (!ring_write(c, w->buf, w->pos)) return FALSE;
+    ring_maybe_publish(c);
+    return TRUE;
 }
 
 BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name, ULONG width, ULONG height)
@@ -515,7 +538,7 @@ BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name, ULONG width, ULONG height
     cr.buffer_size = RING_BUF_SIZE;
     cr.extra_offset = RING_EXTRA_OFF;
     cr.extra_size = RING_EXTRA_SIZE;
-    cr.idle_timeout = 1000000ULL;
+    cr.idle_timeout = 50000000ULL;
     cr.workaround_offset = RING_WA_OFF;
     if (!submit_3d(c, &cr, sizeof(cr))) {
         npt11_close(c);
@@ -1017,6 +1040,7 @@ BOOL npt11_update_buffer_range(NPT11_CLIENT *c, ULONGLONG res_id,
         if (aligned > chunk) {
             if (!ring_write(c, zeros, aligned - chunk)) return FALSE;
         }
+        ring_maybe_publish(c);
         off += chunk;
     }
     return TRUE;
@@ -1051,6 +1075,7 @@ BOOL npt11_update_cb(NPT11_CLIENT *c, ULONGLONG res_id,
     if (aligned > byte_size) {
         if (!ring_write(c, zeros, aligned - byte_size)) return FALSE;
     }
+    ring_maybe_publish(c);
     return TRUE;
 }
 
@@ -1112,6 +1137,7 @@ BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
         if (aligned > strip_bytes) {
             if (!ring_write(c, zeros, aligned - strip_bytes)) return FALSE;
         }
+        ring_maybe_publish(c);
         y = y_end;
     }
     return TRUE;
@@ -1172,6 +1198,7 @@ BOOL npt11_update_tex3d_slice(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG subres,
         if (aligned > strip_bytes) {
             if (!ring_write(c, zeros, aligned - strip_bytes)) return FALSE;
         }
+        ring_maybe_publish(c);
         y = y_end;
     }
     return TRUE;

@@ -1681,7 +1681,64 @@ int main(int argc, char **argv) {
     dev->SetRenderState(D3DRS_TEXTUREFACTOR, textureFactor);
     printf("Test24(FF-TextureFactor): default=0x%08lx %s\n", textureFactor, ok24 ? "PASS" : "FAIL");
     passed += (ok24 ? 1 : 0);
-    printf("SUMMARY: %d/24 PASS\n", passed);
+
+    /* Sample halfway between red and green FP16 texels while switching
+       between a short constant buffer and one that reaches c160. */
+    DWORD highTintCode[sizeof(kPS30_TexTint) / sizeof(DWORD)];
+    memcpy(highTintCode, kPS30_TexTint, sizeof(highTintCode));
+    highTintCode[sizeof(highTintCode) / sizeof(DWORD) - 5] = D9_SRC(D3DSPR_CONST, 160);
+    IDirect3DPixelShader9 *highTint = NULL;
+    IDirect3DTexture9 *filterTex = NULL;
+    D3DLOCKED_RECT filterLock;
+    bool ok25 = vs3 && ps3 &&
+        SUCCEEDED(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+            D3DUSAGE_QUERY_FILTER, D3DRTYPE_TEXTURE, hdrFmt)) &&
+        SUCCEEDED(dev->CreatePixelShader(highTintCode, &highTint)) &&
+        SUCCEEDED(dev->CreateTexture(2, 1, 1, 0, hdrFmt, D3DPOOL_MANAGED, &filterTex, NULL)) &&
+        SUCCEEDED(filterTex->LockRect(0, &filterLock, NULL, 0));
+    if (ok25) {
+        static const WORD texels[] = { 0x3c00, 0, 0, 0x3c00, 0, 0x3c00, 0, 0x3c00 };
+        memcpy(filterLock.pBits, texels, sizeof(texels));
+        ok25 = SUCCEEDED(filterTex->UnlockRect(0));
+        static const Vtx3DTex sampleQuad[] = {
+            { -1, 1, 0.5f, 0.5f, 0.5f }, { 1, 1, 0.5f, 0.5f, 0.5f },
+            { 1, -1, 0.5f, 0.5f, 0.5f }, { -1, -1, 0.5f, 0.5f, 0.5f }
+        };
+        const float white[] = { 1, 1, 1, 1 };
+        const float halfRed[] = { 0.5f, 1, 1, 1 };
+        const float halfGreen[] = { 1, 0.5f, 1, 1 };
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetTexture(0, filterTex);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetPixelShaderConstantF(0, white, 1);
+        dev->SetPixelShaderConstantF(160, halfRed, 1);
+        for (UINT pass = 0; pass < 4; ++pass) {
+            if (pass == 2) dev->SetPixelShaderConstantF(0, halfGreen, 1);
+            dev->SetPixelShader((pass & 1) ? highTint : ps3);
+            r = g = b = 0;
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+            dev->BeginScene();
+            const HRESULT draw = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, sampleQuad, sizeof(Vtx3DTex));
+            dev->EndScene();
+            const int expectedRed = (pass & 1) ? 64 : 128;
+            const int expectedGreen = pass == 2 ? 64 : 128;
+            const bool matches = SUCCEEDED(draw) && SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+                sample_bb(dev, 192, 192, &r, &g, &b) &&
+                abs(r - expectedRed) <= 4 && abs(g - expectedGreen) <= 4 && b < 5;
+            ok25 = ok25 && matches;
+            printf("Test25(FP16-Linear, shorter and full CB) pass %u: rgb=(%d,%d,%d) %s\n",
+                   pass + 1, r, g, b, matches ? "PASS" : "FAIL");
+        }
+        dev->SetTexture(0, NULL);
+        dev->SetPixelShader(NULL);
+    }
+    if (filterTex) filterTex->Release();
+    if (highTint) highTint->Release();
+    printf("Test25(FP16-Linear, shorter and full CB): %s\n", ok25 ? "PASS" : "FAIL");
+    passed += (ok25 ? 1 : 0);
+    printf("SUMMARY: %d/25 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1705,5 +1762,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 24) ? 0 : 5;
+    return (passed == 25) ? 0 : 5;
 }

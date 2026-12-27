@@ -727,6 +727,7 @@ struct VsCacheEntry {
     UINT64 sigHash;
     void *dxbc;
     SIZE_T cbDxbc;
+    UINT floatRegisters;
 };
 
 class XpVS : public IDirect3DVertexShader9 {
@@ -766,6 +767,7 @@ public:
 struct PsCacheEntry {
     TR9_PS_KEY key;
     ULONGLONG id;
+    UINT floatRegisters;
 };
 
 class XpPS : public IDirect3DPixelShader9 {
@@ -1345,7 +1347,7 @@ static const D3DRENDERSTATETYPE kDrawTailStates[] = {
 struct DrawTailTexture {
     ULONGLONG id, srv;
     UINT format, width, height, levels;
-    DWORD usage, minFilter, magFilter, srgb;
+    DWORD usage, minFilter, magFilter, mipFilter, srgb;
 };
 
 struct DrawTailEntry {
@@ -1361,6 +1363,23 @@ struct DrawTailEntry {
     DrawTailTexture textures[XP_SAMPLERS];
     UINT vertex[DRAW_TAIL_VERTICES], bytes[DRAW_TAIL_VERTICES];
     BYTE data[DRAW_TAIL_VERTICES][DRAW_TAIL_BYTES];
+};
+
+/* D3D11 UpdateSubresource writes the entire constant buffer. Keep a few
+ * packet sizes so a shader that uses a small prefix does not send 4 KB. */
+static const UINT kSmallFloatCbRegisters[] = { 8, 16, 64, 128 };
+enum { FLOAT_CB_FULL = sizeof(kSmallFloatCbRegisters) / sizeof(kSmallFloatCbRegisters[0]) };
+struct FloatConstantBuffers {
+    ULONGLONG ids[FLOAT_CB_FULL + 1];
+    UINT validMask;
+
+    FloatConstantBuffers() : validMask(0) { memset(ids, 0, sizeof(ids)); }
+    void InvalidateFrom(UINT start) {
+        UINT unaffected = 0;
+        for (UINT i = 0; i < FLOAT_CB_FULL && kSmallFloatCbRegisters[i] <= start; ++i)
+            unaffected |= 1u << i;
+        validMask &= unaffected;
+    }
 };
 
 /* ---- IDirect3DDevice9 ---- */
@@ -1382,7 +1401,8 @@ public:
     UINT scanoutCur;
     ULONGLONG rtTex, stgTex, rtv, dsTex, dsv;
     ULONGLONG upVB, upIB;
-    ULONGLONG cbFFVS, cbVSFloat, cbVSMisc, cbPSFloat, cbPSMisc, cbVSIntBool, cbPSIntBool;
+    ULONGLONG cbFFVS, cbVSMisc, cbPSMisc, cbVSIntBool, cbPSIntBool;
+    FloatConstantBuffers vsFloatBuffers, psFloatBuffers;
     BYTE *lastFrame;
 
     TRITON_DEVICE9 ffState;
@@ -1393,8 +1413,6 @@ public:
     INT psConstI[16 * 4];
     BOOL psConstB[16];
     BOOL vsIntBoolDirty, psIntBoolDirty;
-    UINT vsConstDirtyStart, vsConstDirtyEnd;
-    UINT psConstDirtyStart, psConstDirtyEnd;
     DWORD tss[8][36];
     DWORD sampState[XP_SAMPLERS][16];
     RECT  scissorRect;
@@ -1442,7 +1460,7 @@ public:
     UINT drawCount, presentCount;
     DWORD perfPresentTick;
     LARGE_INTEGER perfFrequency;
-    UINT perfDrawCalls, perfFloatUploads, perfUnchangedFloats;
+    UINT perfDrawCalls, perfFloatUploads, perfFloatUploadBytes, perfUnchangedFloats;
     PerfSamples perfDraw, perfEnqueue, perfPresent, perfFlushWait, perfFloatUpload;
     LONGLONG perfFloatRingTicks;
     bool tailEnabled, tailArmed, tailKeyDown;
@@ -1465,7 +1483,8 @@ public:
     ULONGLONG GetSamplerState(UINT slot);
     ULONGLONG GetInputLayout(const void *sigDxbc, SIZE_T cbSig, UINT64 sigHash, const TRITON_SHADER9 *progVS);
     BOOL PrepareDraw(bool sample);
-    BOOL UploadFloatConstants(ULONGLONG buffer, const FLOAT *data, UINT bytes, bool sample);
+    BOOL PrepareFloatConstants(FloatConstantBuffers &buffers, const FLOAT *data,
+                               UINT used, UINT capacity, bool sample, ULONGLONG &buffer);
     BOOL BindVertexTextures(UINT mask);
     bool SampleDrawTiming();
     BOOL SubmitDraw(UINT vertices, UINT start, bool sample);
@@ -2130,14 +2149,7 @@ public:
             return D3D_OK;
         }
         memcpy(dest, pData, bytes);
-        UINT end = start + vec4Count;
-        if (vsConstDirtyStart >= vsConstDirtyEnd) {
-            vsConstDirtyStart = start;
-            vsConstDirtyEnd = end;
-        } else {
-            if (start < vsConstDirtyStart) vsConstDirtyStart = start;
-            if (end > vsConstDirtyEnd) vsConstDirtyEnd = end;
-        }
+        vsFloatBuffers.InvalidateFrom(start);
         return D3D_OK;
     }
     STDMETHOD(GetVertexShaderConstantF)(UINT start, float *pData, UINT vec4Count) {
@@ -2231,14 +2243,7 @@ public:
             return D3D_OK;
         }
         memcpy(dest, pData, bytes);
-        UINT end = start + vec4Count;
-        if (psConstDirtyStart >= psConstDirtyEnd) {
-            psConstDirtyStart = start;
-            psConstDirtyEnd = end;
-        } else {
-            if (start < psConstDirtyStart) psConstDirtyStart = start;
-            if (end > psConstDirtyEnd) psConstDirtyEnd = end;
-        }
+        psFloatBuffers.InvalidateFrom(start);
         return D3D_OK;
     }
     STDMETHOD(GetPixelShaderConstantF)(UINT start, float *pData, UINT vec4Count) {
@@ -2861,19 +2866,17 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     : refs(1), parentD3D(parent), ok(FALSE), hwnd(h), width(384), height(384), hasDepth(FALSE),
       windowed(TRUE), directScanout(FALSE), scanoutCur(0),
       rtTex(0), stgTex(0), rtv(0), dsTex(0), dsv(0), upVB(0), upIB(0),
-      cbFFVS(0), cbVSFloat(0), cbVSMisc(0), cbPSFloat(0), cbPSMisc(0), cbVSIntBool(0), cbPSIntBool(0),
+      cbFFVS(0), cbVSMisc(0), cbPSMisc(0), cbVSIntBool(0), cbPSIntBool(0),
       lastFrame(NULL), curRT(NULL), curDS(NULL), curDecl(NULL), curVS(NULL), curPS(NULL),
       curIB(NULL), vsTexturesBound(false),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
       drawCount(0), presentCount(0), perfPresentTick(0), perfDrawCalls(0),
-      perfFloatUploads(0), perfUnchangedFloats(0), perfFloatRingTicks(0),
+      perfFloatUploads(0), perfFloatUploadBytes(0), perfUnchangedFloats(0), perfFloatRingTicks(0),
       tailEnabled(false), tailArmed(false), tailKeyDown(false), tailDrawMark(0), tailBusyFrames(0),
       tailEntries(0), drawTail(NULL),
       lastIlDeclHash(0), lastIlSigHash(0), lastIlId(0),
-      vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE),
-      vsConstDirtyStart(0), vsConstDirtyEnd(TR9_MAX_VS_CONST_F),
-      psConstDirtyStart(0), psConstDirtyEnd(TR9_MAX_PS_CONST_F)
+      vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE)
 {
     if (parentD3D) parentD3D->AddRef();
     perfFrequency.QuadPart = 0;
@@ -2949,9 +2952,9 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     if (!npt11_create_buffer(&npt, XP_MAX_UP_VB_BYTES, NPT11_USAGE_DEFAULT, NPT11_BIND_VERTEX_BUFFER, 0, &upVB)) return;
     if (!npt11_create_buffer(&npt, XP_MAX_UP_IB_BYTES, NPT11_USAGE_DEFAULT, NPT11_BIND_INDEX_BUFFER, 0, &upIB)) return;
     if (!npt11_create_buffer(&npt, 128 * 16, NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbFFVS)) return;
-    if (!npt11_create_buffer(&npt, 256 * 16, NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbVSFloat)) return;
+    if (!npt11_create_buffer(&npt, sizeof(vsConstF), NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &vsFloatBuffers.ids[FLOAT_CB_FULL])) return;
     if (!npt11_create_buffer(&npt, 8 * 16,   NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbVSMisc)) return;
-    if (!npt11_create_buffer(&npt, 224 * 16, NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbPSFloat)) return;
+    if (!npt11_create_buffer(&npt, sizeof(psConstF), NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &psFloatBuffers.ids[FLOAT_CB_FULL])) return;
     if (!npt11_create_buffer(&npt, 12 * 16,  NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbPSMisc)) return;
     if (!npt11_create_buffer(&npt, 20 * 16,  NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbVSIntBool)) return;
     if (!npt11_create_buffer(&npt, 20 * 16,  NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbPSIntBool)) return;
@@ -2989,9 +2992,11 @@ XpD3D9Device::~XpD3D9Device() {
     if (cbPSIntBool) npt11_release(&npt, cbPSIntBool);
     if (cbVSIntBool) npt11_release(&npt, cbVSIntBool);
     if (cbPSMisc)  npt11_release(&npt, cbPSMisc);
-    if (cbPSFloat) npt11_release(&npt, cbPSFloat);
     if (cbVSMisc)  npt11_release(&npt, cbVSMisc);
-    if (cbVSFloat) npt11_release(&npt, cbVSFloat);
+    for (UINT i = 0; i <= FLOAT_CB_FULL; ++i) {
+        if (vsFloatBuffers.ids[i]) npt11_release(&npt, vsFloatBuffers.ids[i]);
+        if (psFloatBuffers.ids[i]) npt11_release(&npt, psFloatBuffers.ids[i]);
+    }
     if (cbFFVS)    npt11_release(&npt, cbFFVS);
     if (upIB)      npt11_release(&npt, upIB);
     if (upVB)      npt11_release(&npt, upVB);
@@ -3104,8 +3109,7 @@ void XpD3D9Device::ReleaseDirectScanout() {
 }
 
 void XpD3D9Device::InitDefaults() {
-    vsConstDirtyStart = 0; vsConstDirtyEnd = TR9_MAX_VS_CONST_F;
-    psConstDirtyStart = 0; psConstDirtyEnd = TR9_MAX_PS_CONST_F;
+    vsFloatBuffers.validMask = psFloatBuffers.validMask = 0;
     vsIntBoolDirty = TRUE; psIntBoolDirty = TRUE;
     set_identity(&ffState.transforms[D3DTS_WORLD]);
     set_identity(&ffState.transforms[D3DTS_VIEW]);
@@ -3480,14 +3484,36 @@ static UINT16 compute_active_ps_in_mask(const XpPS *curPS, const TR9_FF_PS_KEY *
     return mask;
 }
 
-BOOL XpD3D9Device::UploadFloatConstants(ULONGLONG buffer, const FLOAT *data, UINT bytes, bool sample)
+BOOL XpD3D9Device::PrepareFloatConstants(FloatConstantBuffers &buffers, const FLOAT *data,
+                                           UINT used, UINT capacity, bool sample, ULONGLONG &buffer)
 {
+    buffer = 0;
+    if (!used) return TRUE;
+    if (used > capacity) return FALSE;
+
+    UINT slot = 0;
+    while (slot < FLOAT_CB_FULL && kSmallFloatCbRegisters[slot] < used)
+        ++slot;
+    if (slot < FLOAT_CB_FULL && !buffers.ids[slot] &&
+        !npt11_create_buffer(&npt, kSmallFloatCbRegisters[slot] * 16,
+                            NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &buffers.ids[slot]))
+        slot = FLOAT_CB_FULL;
+    buffer = buffers.ids[slot];
+    const UINT bit = 1u << slot;
+    if (buffers.validMask & bit) return TRUE;
+    const UINT bytes = (slot == FLOAT_CB_FULL ? capacity : kSmallFloatCbRegisters[slot]) * 16;
     const LONGLONG ringBefore = sample ? npt.ring_wait_ticks : 0;
     ScopedPerfTimer timer(perfFloatUpload, sample);
     const BOOL uploaded = npt11_update_cb(&npt, buffer, data, bytes);
     timer.Stop();
     if (sample) perfFloatRingTicks += npt.ring_wait_ticks - ringBefore;
-    if (uploaded && perfFrequency.QuadPart) ++perfFloatUploads;
+    if (uploaded) {
+        buffers.validMask |= bit;
+        if (perfFrequency.QuadPart) {
+            ++perfFloatUploads;
+            perfFloatUploadBytes += bytes;
+        }
+    }
     return uploaded;
 }
 
@@ -3620,14 +3646,17 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
                 }
             }
         }
+        UINT floatRegisters = 0;
         if (curVS->lastCacheIdx < curVS->nCache &&
             memcmp(&curVS->cache[curVS->lastCacheIdx].key, &vk, sizeof(vk)) == 0) {
             UINT li = curVS->lastCacheIdx;
+            floatRegisters = curVS->cache[li].floatRegisters;
             vsId = curVS->cache[li].id; sigDxbc = curVS->cache[li].dxbc;
             cbSig = curVS->cache[li].cbDxbc; sigHash = curVS->cache[li].sigHash;
         } else {
             for (UINT i = 0; i < curVS->nCache; ++i) {
                 if (memcmp(&curVS->cache[i].key, &vk, sizeof(vk)) == 0) {
+                    floatRegisters = curVS->cache[i].floatRegisters;
                     vsId = curVS->cache[i].id; sigDxbc = curVS->cache[i].dxbc;
                     cbSig = curVS->cache[i].cbDxbc; sigHash = curVS->cache[i].sigHash;
                     curVS->lastCacheIdx = i;
@@ -3637,7 +3666,7 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
         }
         if (!vsId) {
             SIZE_T cb = 0;
-            void *dxbc = tr9_compile_shader_dxbc_parsed(&curVS->sh, &vk, NULL, &cb, NULL);
+            void *dxbc = tr9_compile_shader_dxbc_parsed(&curVS->sh, &vk, NULL, &cb, &floatRegisters);
             if (dxbc) {
                 BOOL anyNonFloat = FALSE;
                 unsigned char compReg[32];
@@ -3674,15 +3703,15 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
             curVS->cache[curVS->nCache].sigHash = sigHash;
             curVS->cache[curVS->nCache].dxbc = dxbc;
             curVS->cache[curVS->nCache].cbDxbc = cb;
+            curVS->cache[curVS->nCache].floatRegisters = floatRegisters;
             ++curVS->nCache;
         }
         progVS = &curVS->sh;
-        if (vsConstDirtyStart < vsConstDirtyEnd) {
-            if (!UploadFloatConstants(cbVSFloat, vsConstF, sizeof(vsConstF), sample)) {
-                trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: VS float constants\n");
-                return FALSE;
-            }
-            vsConstDirtyStart = vsConstDirtyEnd = 0;
+        ULONGLONG floatBuffer;
+        if (!PrepareFloatConstants(vsFloatBuffers, vsConstF, floatRegisters,
+                                   TR9_MAX_VS_CONST_F, sample, floatBuffer)) {
+            trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: VS float constants\n");
+            return FALSE;
         }
         if (vsIntBoolDirty) {
             INT ibBuf[20 * 4];
@@ -3703,7 +3732,10 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
             }
             vsMiscDirty = FALSE;
         }
-        if (boundVsCb0 != cbVSFloat)   { npt11_vs_set_cb(&npt, 0, cbVSFloat);   boundVsCb0 = cbVSFloat; }
+        if (floatBuffer && boundVsCb0 != floatBuffer) {
+            if (!npt11_vs_set_cb(&npt, 0, floatBuffer)) return FALSE;
+            boundVsCb0 = floatBuffer;
+        }
         if (boundVsCb1 != cbVSIntBool) { npt11_vs_set_cb(&npt, 1, cbVSIntBool); boundVsCb1 = cbVSIntBool; }
         if (boundVsCb2 != cbVSMisc)    { npt11_vs_set_cb(&npt, 2, cbVSMisc);    boundVsCb2 = cbVSMisc; }
     } else {
@@ -3842,12 +3874,15 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
                 }
             }
         }
+        UINT floatRegisters = 0;
         if (curPS->lastCacheIdx < curPS->nCache &&
             memcmp(&curPS->cache[curPS->lastCacheIdx].key, &pk, sizeof(pk)) == 0) {
+            floatRegisters = curPS->cache[curPS->lastCacheIdx].floatRegisters;
             psId = curPS->cache[curPS->lastCacheIdx].id;
         } else {
             for (UINT i = 0; i < curPS->nCache; ++i) {
                 if (memcmp(&curPS->cache[i].key, &pk, sizeof(pk)) == 0) {
+                    floatRegisters = curPS->cache[i].floatRegisters;
                     psId = curPS->cache[i].id;
                     curPS->lastCacheIdx = i;
                     break;
@@ -3856,7 +3891,7 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
         }
         if (!psId) {
             SIZE_T cb = 0;
-            void *dxbc = tr9_compile_shader_dxbc_parsed(&curPS->sh, NULL, &pk, &cb, NULL);
+            void *dxbc = tr9_compile_shader_dxbc_parsed(&curPS->sh, NULL, &pk, &cb, &floatRegisters);
             if (!dxbc) return FALSE;
             BOOL okPs = npt11_create_ps(&npt, dxbc, (ULONG)cb, &psId);
             HeapFree(GetProcessHeap(), 0, dxbc);
@@ -3871,14 +3906,15 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
                 memmove(&curPS->cache[0], &curPS->cache[1], (XP_SHADER_CACHE_CAP - 1) * sizeof(PsCacheEntry));
                 curPS->nCache = XP_SHADER_CACHE_CAP - 1;
             }
-            curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
+            curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId;
+            curPS->cache[curPS->nCache].floatRegisters = floatRegisters;
+            ++curPS->nCache;
         }
-        if (psConstDirtyStart < psConstDirtyEnd) {
-            if (!UploadFloatConstants(cbPSFloat, psConstF, sizeof(psConstF), sample)) {
-                trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: PS float constants\n");
-                return FALSE;
-            }
-            psConstDirtyStart = psConstDirtyEnd = 0;
+        ULONGLONG floatBuffer;
+        if (!PrepareFloatConstants(psFloatBuffers, psConstF, floatRegisters,
+                                   TR9_MAX_PS_CONST_F, sample, floatBuffer)) {
+            trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: PS float constants\n");
+            return FALSE;
         }
         if (psIntBoolDirty) {
             INT ibBuf[20 * 4];
@@ -3886,7 +3922,10 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
             npt11_update_cb(&npt, cbPSIntBool, ibBuf, sizeof(ibBuf));
             psIntBoolDirty = FALSE;
         }
-        if (boundPsCb0 != cbPSFloat)   { npt11_ps_set_cb(&npt, 0, cbPSFloat);   boundPsCb0 = cbPSFloat; }
+        if (floatBuffer && boundPsCb0 != floatBuffer) {
+            if (!npt11_ps_set_cb(&npt, 0, floatBuffer)) return FALSE;
+            boundPsCb0 = floatBuffer;
+        }
         if (boundPsCb1 != cbPSIntBool) { npt11_ps_set_cb(&npt, 1, cbPSIntBool); boundPsCb1 = cbPSIntBool; }
         if (boundPsCb2 != cbPSMisc)    { npt11_ps_set_cb(&npt, 2, cbPSMisc);    boundPsCb2 = cbPSMisc; }
     } else {
@@ -4151,6 +4190,7 @@ void XpD3D9Device::CaptureDrawTail(D3DPRIMITIVETYPE pt, UINT prims, UINT first, 
         record.levels = tex->levels; record.usage = tex->usage;
         record.minFilter = sampState[i][D3DSAMP_MINFILTER];
         record.magFilter = sampState[i][D3DSAMP_MAGFILTER];
+        record.mipFilter = sampState[i][D3DSAMP_MIPFILTER];
         record.srgb = sampState[i][D3DSAMP_SRGBTEXTURE];
     }
     entry.posT = curDecl->hasPosT != FALSE;
@@ -4207,9 +4247,10 @@ void XpD3D9Device::FinishDrawTail()
                           d.colorOp, d.colorArg1, d.colorArg2, d.alphaOp, d.alphaArg1, d.alphaArg2, d.textureFactor);
             for (UINT s = 0; s < XP_SAMPLERS; ++s) {
                 const DrawTailTexture &t = d.textures[s];
-                if (t.id) trace_adapter("  tex %s%u id=%I64x boundSrv=%I64x fmt=%u %ux%u levels=%u usage=0x%lx min=%lu mag=%lu srgb=%lu\n",
+                if (t.id) trace_adapter("  tex %s%u id=%I64x boundSrv=%I64x fmt=%u %ux%u levels=%u usage=0x%lx min=%lu mag=%lu mip=%lu srgb=%lu\n",
                     s < XP_PS_SAMPLERS ? "PS" : "VS", s < XP_PS_SAMPLERS ? s : s - XP_PS_SAMPLERS,
-                    t.id, t.srv, t.format, t.width, t.height, t.levels, t.usage, t.minFilter, t.magFilter, t.srgb);
+                    t.id, t.srv, t.format, t.width, t.height, t.levels, t.usage, t.minFilter, t.magFilter,
+                    t.mipFilter, t.srgb);
             }
             for (UINT v = 0; v < d.elementCount; ++v) {
                 const D3DVERTEXELEMENT9 &e = d.elements[v];
@@ -4470,18 +4511,18 @@ void XpD3D9Device::TracePresentedFrame()
             _snprintf(details, sizeof(details) - 1,
                       " draw_calls=%u draw_samples=%u draw_sample_us=%.1f enqueue_samples=%u enqueue_sample_us=%.1f"
                       " present_calls=%u present_us=%.1f flush_wait_calls=%u flush_wait_us=%.1f flush_wait_max_us=%.1f"
-                      " float_uploads=%u unchanged_float_sets=%u"
+                      " float_uploads=%u float_upload_bytes=%u unchanged_float_sets=%u"
                       " cb_samples=%u cb_sample_us=%.1f cb_ring_sample_us=%.1f"
                       " ring_wait_calls=%lu ring_wait_us=%.1f ring_wait_max_us=%.1f",
                       perfDrawCalls, perfDraw.count, perfDraw.ticks * usPerTick, perfEnqueue.count,
                       perfEnqueue.ticks * usPerTick, perfPresent.count, perfPresent.ticks * usPerTick,
                       perfFlushWait.count, perfFlushWait.ticks * usPerTick, perfFlushWait.maxTicks * usPerTick,
-                      perfFloatUploads, perfUnchangedFloats, perfFloatUpload.count,
+                      perfFloatUploads, perfFloatUploadBytes, perfUnchangedFloats, perfFloatUpload.count,
                       perfFloatUpload.ticks * usPerTick, perfFloatRingTicks * usPerTick,
                       npt.ring_wait_count, npt.ring_wait_ticks * usPerTick, npt.ring_wait_max_ticks * usPerTick);
             details[sizeof(details) - 1] = '\0';
             perfDrawCalls = 0;
-            perfFloatUploads = perfUnchangedFloats = 0;
+            perfFloatUploads = perfFloatUploadBytes = perfUnchangedFloats = 0;
             perfFloatRingTicks = 0;
             npt.ring_wait_count = 0;
             npt.ring_wait_ticks = npt.ring_wait_max_ticks = 0;

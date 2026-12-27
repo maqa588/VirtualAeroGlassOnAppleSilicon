@@ -277,6 +277,7 @@ struct XpGLContext {
     HDC hdc;
     HWND hwnd;
     UINT width, height;
+    bool isFullscreen;
     IDirect3D9 *d3d9;
     IDirect3DDevice9 *dev9;
     bool inScene;
@@ -839,6 +840,7 @@ HGLRC WINAPI wglCreateContext(HDC hdc) {
     }
     XpGLContext *c = (XpGLContext *)calloc(1, sizeof(XpGLContext));
     c->hdc = hdc; c->hwnd = hwnd; c->width = w; c->height = h;
+    c->isFullscreen = !pp.Windowed;
     c->d3d9 = d3d9; c->dev9 = dev9;
     c->vpW = (GLint)w; c->vpH = (GLint)h;
     c->scW = (GLint)w; c->scH = (GLint)h;
@@ -913,8 +915,51 @@ BOOL WINAPI wglUseFontOutlinesW(HDC, DWORD, DWORD, DWORD, FLOAT, FLOAT, int, LPG
 
 static DWORD g_glSwapCount = 0, g_cntBegin = 0, g_cntDA = 0, g_cntDE = 0, g_cntDL = 0, g_cntTex = 0, g_cntProj = 0;
 
+static void draw_fullscreen_cursor(XpGLContext *c) {
+    if (!c || !c->isFullscreen || !c->dev9) return;
+    CURSORINFO ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
+    float cx = (float)ci.ptScreenPos.x;
+    float cy = (float)ci.ptScreenPos.y;
+    if (cx < 0 || cy < 0 || cx >= (float)c->width || cy >= (float)c->height) return;
+    /* Crisp screen-space arrow cursor (black outline + white fill) in XYZRHW */
+    struct CurVert { float x, y, z, rhw; DWORD col; };
+    const float sx = cx, sy = cy;
+    DWORD blk = 0xFF000000u, wht = 0xFFFFFFFFu;
+    CurVert outline[6] = {
+        { sx - 1.0f, sy - 1.0f, 0.0f, 1.0f, blk }, { sx + 14.0f, sy + 13.0f, 0.0f, 1.0f, blk }, { sx - 1.0f, sy + 19.0f, 0.0f, 1.0f, blk },
+        { sx + 4.0f, sy + 13.0f, 0.0f, 1.0f, blk }, { sx + 10.0f, sy + 21.0f, 0.0f, 1.0f, blk }, { sx + 6.0f, sy + 22.0f, 0.0f, 1.0f, blk }
+    };
+    CurVert fill[3] = {
+        { sx, sy + 1.0f, 0.0f, 1.0f, wht }, { sx + 11.0f, sy + 12.0f, 0.0f, 1.0f, wht }, { sx + 1.0f, sy + 16.0f, 0.0f, 1.0f, wht }
+    };
+    ensure_scene(c);
+    c->dev9->SetVertexShader(NULL);
+    c->dev9->SetPixelShader(NULL);
+    c->dev9->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    c->dev9->SetTexture(0, NULL);
+    c->dev9->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    c->dev9->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    c->dev9->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    c->dev9->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    c->dev9->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    c->dev9->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    c->dev9->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    c->dev9->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, outline, sizeof(CurVert));
+    c->dev9->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, fill, sizeof(CurVert));
+    c->fvfSet = false;
+    c->statesDirty = true;
+    c->texDirty = true;
+    c->sentTexInit[0] = false;
+    c->sentTexInit[1] = false;
+}
+
 BOOL WINAPI wglSwapBuffers(HDC hdc) {
     if (!g_curCtx || !g_curCtx->dev9) return FALSE;
+    draw_fullscreen_cursor(g_curCtx);
     if (g_curCtx->inScene) { g_curCtx->dev9->EndScene(); g_curCtx->inScene = false; }
     ++g_glSwapCount;
     if (g_glSwapCount <= 3 || g_glSwapCount == 60) {

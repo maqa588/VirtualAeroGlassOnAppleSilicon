@@ -63,15 +63,41 @@ static const char *perf_trace_path()
     return path;
 }
 
-static void trace_perf(const char *event, DWORD tick, UINT presents, UINT draws)
+static void trace_perf(const char *event, DWORD tick, UINT presents, UINT draws, const char *details = "")
 {
     const char *path = perf_trace_path();
     if (!path[0]) return;
     FILE *file = fopen(path, "a");
     if (!file) return;
-    fprintf(file, "[perf] %s tick=%lu presents=%u draws=%u\n", event, tick, presents, draws);
+    fprintf(file, "[perf] %s tick=%lu presents=%u draws=%u%s\n", event, tick, presents, draws, details);
     fclose(file);
 }
+
+struct PerfSamples {
+    UINT count;
+    LONGLONG ticks, maxTicks;
+};
+
+class ScopedPerfTimer {
+    PerfSamples *samples;
+    LARGE_INTEGER start;
+public:
+    ScopedPerfTimer(PerfSamples &target, bool enabled) : samples(NULL) {
+        if (enabled && QueryPerformanceCounter(&start)) samples = &target;
+    }
+    ~ScopedPerfTimer() { Stop(); }
+    void Stop() {
+        if (!samples) return;
+        LARGE_INTEGER end;
+        if (QueryPerformanceCounter(&end) && end.QuadPart >= start.QuadPart) {
+            const LONGLONG elapsed = end.QuadPart - start.QuadPart;
+            ++samples->count;
+            samples->ticks += elapsed;
+            if (elapsed > samples->maxTicks) samples->maxTicks = elapsed;
+        }
+        samples = NULL;
+    }
+};
 
 static const char *g_lastApi = "init";
 static UINT g_lastTexW = 0, g_lastTexH = 0, g_lastTexLvls = 0;
@@ -1278,6 +1304,9 @@ public:
     UINT traceVsCount, tracePsCount, tracePrepFailCount, traceNotImplCount, traceDrawFailCount, traceIntBoolCount, traceVdeclCount;
     UINT drawCount, presentCount;
     DWORD perfPresentTick;
+    LARGE_INTEGER perfFrequency;
+    UINT perfDrawCalls;
+    PerfSamples perfDraw, perfEnqueue, perfPresent, perfFlushWait;
     UINT64 lastIlDeclHash, lastIlSigHash;
     ULONGLONG lastIlId;
 
@@ -1295,6 +1324,10 @@ public:
     ULONGLONG GetSamplerState(UINT slot);
     ULONGLONG GetInputLayout(const void *sigDxbc, SIZE_T cbSig, UINT64 sigHash, const TRITON_SHADER9 *progVS);
     BOOL PrepareDraw();
+    bool SampleDrawTiming();
+    BOOL SubmitDraw(UINT vertices, UINT start, bool sample);
+    BOOL SubmitIndexedDraw(UINT indices, UINT start, INT base, bool sample);
+    BOOL WaitForScanout();
     BOOL ExpandFanIndices(UINT primCount, UINT startV, BOOL is32);
     BOOL ExpandIndexedFan(const void *idxSrc, UINT startI, UINT primCount, BOOL is32);
 
@@ -2592,13 +2625,19 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
       curIB(NULL),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
-      drawCount(0), presentCount(0), perfPresentTick(0),
+      drawCount(0), presentCount(0), perfPresentTick(0), perfDrawCalls(0),
       lastIlDeclHash(0), lastIlSigHash(0), lastIlId(0),
       vsIntBoolDirty(TRUE), psIntBoolDirty(TRUE),
       vsConstDirtyStart(0), vsConstDirtyEnd(TR9_MAX_VS_CONST_F),
       psConstDirtyStart(0), psConstDirtyEnd(TR9_MAX_PS_CONST_F)
 {
     if (parentD3D) parentD3D->AddRef();
+    perfFrequency.QuadPart = 0;
+    if (perf_trace_path()[0] && !QueryPerformanceFrequency(&perfFrequency)) perfFrequency.QuadPart = 0;
+    memset(&perfDraw, 0, sizeof(perfDraw));
+    memset(&perfEnqueue, 0, sizeof(perfEnqueue));
+    memset(&perfPresent, 0, sizeof(perfPresent));
+    memset(&perfFlushWait, 0, sizeof(perfFlushWait));
     presentLogged = presentFailureLogged = false;
     memset(&npt, 0, sizeof(npt));
     memset(scanoutTex, 0, sizeof(scanoutTex));
@@ -3741,7 +3780,27 @@ STDMETHODIMP XpD3D9Device::Clear(DWORD, const D3DRECT *, DWORD Flags, D3DCOLOR C
     return D3D_OK;
 }
 
+bool XpD3D9Device::SampleDrawTiming()
+{
+    // Sample sparsely so querying the guest clock does not dominate the draw path.
+    return perfFrequency.QuadPart != 0 && (++perfDrawCalls % 31u) == 0;
+}
+
+BOOL XpD3D9Device::SubmitDraw(UINT vertices, UINT start, bool sample)
+{
+    ScopedPerfTimer timer(perfEnqueue, sample);
+    return npt11_draw(&npt, vertices, start);
+}
+
+BOOL XpD3D9Device::SubmitIndexedDraw(UINT indices, UINT start, INT base, bool sample)
+{
+    ScopedPerfTimer timer(perfEnqueue, sample);
+    return npt11_draw_indexed(&npt, indices, start, base);
+}
+
 STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT primCount) {
+    const bool sample = SampleDrawTiming();
+    ScopedPerfTimer timer(perfDraw, sample);
     g_lastApi = "DrawPrimitive";
     if (!curVB[0] || !primCount) return D3DERR_INVALIDCALL;
     for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
@@ -3771,12 +3830,12 @@ STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT 
             boundIb = upIB; boundIbFmt = NPT11_DXGI_R16_UINT;
         }
         if (boundTopo != 4) { npt11_ia_set_topology(&npt, 4); boundTopo = 4; }
-        npt11_draw_indexed(&npt, primCount * 3u, 0, 0);
+        SubmitIndexedDraw(primCount * 3u, 0, 0, sample);
         return D3D_OK;
     }
     ULONG topo = map_topology(pt);
     if (boundTopo != topo) { npt11_ia_set_topology(&npt, topo); boundTopo = topo; }
-    if (!npt11_draw(&npt, prim_vert_count(pt, primCount), startV)) {
+    if (!SubmitDraw(prim_vert_count(pt, primCount), startV, sample)) {
         trace_limited(&traceDrawFailCount, 8, "DrawPrimitive FAIL: ring submit\n");
         return D3DERR_INVALIDCALL;
     }
@@ -3784,6 +3843,8 @@ STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT 
 }
 
 STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, UINT, UINT, UINT startI, UINT primCount) {
+    const bool sample = SampleDrawTiming();
+    ScopedPerfTimer timer(perfDraw, sample);
     g_lastApi = "DrawIndexedPrimitive";
     if (!curVB[0] || !curIB || !primCount) return D3DERR_INVALIDCALL;
     for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
@@ -3821,7 +3882,7 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, 
             boundIb = upIB; boundIbFmt = ibFmt;
         }
         if (boundTopo != 4) { npt11_ia_set_topology(&npt, 4); boundTopo = 4; }
-        if (!npt11_draw_indexed(&npt, primCount * 3u, 0, baseV)) {
+        if (!SubmitIndexedDraw(primCount * 3u, 0, baseV, sample)) {
             trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitive FAN FAIL: ring submit\n");
             return D3DERR_INVALIDCALL;
         }
@@ -3833,7 +3894,7 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, 
     }
     ULONG topo = map_topology(pt);
     if (boundTopo != topo) { npt11_ia_set_topology(&npt, topo); boundTopo = topo; }
-    if (!npt11_draw_indexed(&npt, prim_vert_count(pt, primCount), startI, baseV)) {
+    if (!SubmitIndexedDraw(prim_vert_count(pt, primCount), startI, baseV, sample)) {
         trace_limited(&traceDrawFailCount, 8, "DrawIndexedPrimitive FAIL: ring submit\n");
         return D3DERR_INVALIDCALL;
     }
@@ -3841,6 +3902,8 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, 
 }
 
 STDMETHODIMP XpD3D9Device::DrawPrimitiveUP(D3DPRIMITIVETYPE pt, UINT primCount, const void *pVerts, UINT stride) {
+    const bool sample = SampleDrawTiming();
+    ScopedPerfTimer timer(perfDraw, sample);
     g_lastApi = "DrawPrimitiveUP";
     UINT vc = prim_vert_count(pt, primCount);
     ULONG bytes = vc * stride;
@@ -3865,17 +3928,19 @@ STDMETHODIMP XpD3D9Device::DrawPrimitiveUP(D3DPRIMITIVETYPE pt, UINT primCount, 
             boundIb = upIB; boundIbFmt = NPT11_DXGI_R16_UINT;
         }
         if (boundTopo != 4) { npt11_ia_set_topology(&npt, 4); boundTopo = 4; }
-        npt11_draw_indexed(&npt, primCount * 3u, 0, 0);
+        SubmitIndexedDraw(primCount * 3u, 0, 0, sample);
         return D3D_OK;
     }
     ULONG topo = map_topology(pt);
     if (boundTopo != topo) { npt11_ia_set_topology(&npt, topo); boundTopo = topo; }
-    npt11_draw(&npt, vc, 0);
+    SubmitDraw(vc, 0, sample);
     return D3D_OK;
 }
 
 STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV, UINT numV, UINT primCount,
                                                   const void *pIdx, D3DFORMAT idxFmt, const void *pVerts, UINT stride) {
+    const bool sample = SampleDrawTiming();
+    ScopedPerfTimer timer(perfDraw, sample);
     g_lastApi = "DrawIndexedPrimitiveUP";
     UINT ic = prim_vert_count(pt, primCount);
     ULONG vbytes = (minV + numV) * stride;
@@ -3910,7 +3975,7 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV
             boundIb = upIB; boundIbFmt = ibFmt;
         }
         if (boundTopo != 4) { npt11_ia_set_topology(&npt, 4); boundTopo = 4; }
-        npt11_draw_indexed(&npt, primCount * 3u, 0, 0);
+        SubmitIndexedDraw(primCount * 3u, 0, 0, sample);
         return D3D_OK;
     }
     if (!npt11_update_subresource(&npt, upIB, pIdx, ibytes)) return D3DERR_INVALIDCALL;
@@ -3930,7 +3995,7 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV
     }
     ULONG topo = map_topology(pt);
     if (boundTopo != topo) { npt11_ia_set_topology(&npt, topo); boundTopo = topo; }
-    npt11_draw_indexed(&npt, ic, 0, 0);
+    SubmitIndexedDraw(ic, 0, 0, sample);
     return D3D_OK;
 }
 
@@ -3947,12 +4012,35 @@ void XpD3D9Device::TracePresentedFrame()
     if (!perf_trace_path()[0]) return;
     const DWORD tick = GetTickCount();
     if (!perfPresentTick || tick - perfPresentTick >= 5000) {
-        trace_perf("present", tick, presentCount, drawCount);
+        char details[384] = "";
+        if (perfFrequency.QuadPart) {
+            const double usPerTick = 1000000.0 / (double)perfFrequency.QuadPart;
+            _snprintf(details, sizeof(details) - 1,
+                      " draw_calls=%u draw_samples=%u draw_sample_us=%.1f enqueue_samples=%u enqueue_sample_us=%.1f"
+                      " present_calls=%u present_us=%.1f flush_wait_calls=%u flush_wait_us=%.1f flush_wait_max_us=%.1f",
+                      perfDrawCalls, perfDraw.count, perfDraw.ticks * usPerTick, perfEnqueue.count,
+                      perfEnqueue.ticks * usPerTick, perfPresent.count, perfPresent.ticks * usPerTick,
+                      perfFlushWait.count, perfFlushWait.ticks * usPerTick, perfFlushWait.maxTicks * usPerTick);
+            details[sizeof(details) - 1] = '\0';
+            perfDrawCalls = 0;
+            memset(&perfDraw, 0, sizeof(perfDraw));
+            memset(&perfEnqueue, 0, sizeof(perfEnqueue));
+            memset(&perfPresent, 0, sizeof(perfPresent));
+            memset(&perfFlushWait, 0, sizeof(perfFlushWait));
+        }
+        trace_perf("present", tick, presentCount, drawCount, details);
         perfPresentTick = tick;
     }
 }
 
+BOOL XpD3D9Device::WaitForScanout()
+{
+    ScopedPerfTimer timer(perfFlushWait, perfFrequency.QuadPart != 0);
+    return npt11_flush_wait(&npt, 2000);
+}
+
 STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const RGNDATA *) {
+    ScopedPerfTimer timer(perfPresent, perfFrequency.QuadPart != 0);
     g_lastApi = "Present";
     ++presentCount;
     if (directScanout) {
@@ -3966,7 +4054,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
         UINT idx = scanoutCur;
         if (!npt11_copy_resource(&npt, scanoutTex[idx], rtTex) ||
             !npt11_flush(&npt) ||
-            !npt11_flush_wait(&npt, 2000) ||
+            !WaitForScanout() ||
             !npt11_set_scanout_blob(&npt, scanoutResId[idx], width, height,
                                     NPT11_VIRTIO_FMT_B8G8R8A8_UNORM,
                                     scanoutStride[idx], scanoutOffset[idx])) {
@@ -3977,6 +4065,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
             ReleaseDirectScanout();
         } else {
             scanoutCur = idx ^ 1u;
+            timer.Stop();
             TracePresentedFrame();
             return D3D_OK;
         }
@@ -4017,6 +4106,7 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
             ReleaseDC(target, hdc);
         }
     }
+    timer.Stop();
     TracePresentedFrame();
     return D3D_OK;
 }

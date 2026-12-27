@@ -316,6 +316,8 @@ struct XpGLContext {
     UINT batchCount, batchCap;
     XpGLVertex *scratch;
     UINT scratchCap;
+    XpGLVertex *triBuf;
+    UINT triCount, triCap;
     IDirect3DVertexBuffer9 *largeVB9;
     UINT largeVBCapBytes;
 
@@ -686,41 +688,65 @@ static void submit_gl_prim(XpGLContext *c, D3DPRIMITIVETYPE pt, UINT primCount, 
     }
 }
 
+static void flush_tri_batch(XpGLContext *c) {
+    if (!c || !c->triCount) return;
+    UINT vc = c->triCount;
+    c->triCount = 0;
+    if (vc < 3) return;
+    sync_states(c);
+    submit_gl_prim(c, D3DPT_TRIANGLELIST, vc / 3, c->triBuf, vc);
+}
+
+static void append_tri(XpGLContext *c, const XpGLVertex &a, const XpGLVertex &b, const XpGLVertex &d) {
+    if (c->triCount + 3 > c->triCap) {
+        UINT nc = c->triCap ? c->triCap * 2 : 1024;
+        if (nc < c->triCount + 3) nc = c->triCount + 1024;
+        XpGLVertex *np = (XpGLVertex *)realloc(c->triBuf, nc * sizeof(XpGLVertex));
+        if (!np) return;
+        c->triBuf = np; c->triCap = nc;
+    }
+    c->triBuf[c->triCount++] = a;
+    c->triBuf[c->triCount++] = b;
+    c->triBuf[c->triCount++] = d;
+    if (c->triCount * sizeof(XpGLVertex) >= 180000u) flush_tri_batch(c);
+}
+
 static void draw_gl_verts(XpGLContext *c, GLenum mode, const XpGLVertex *verts, UINT count) {
     if (!c || !c->dev9 || !verts || !count) return;
-    sync_states(c);
     if (mode == GL_TRIANGLES && count >= 3) {
-        submit_gl_prim(c, D3DPT_TRIANGLELIST, count / 3, verts, count);
+        for (UINT i = 0; i + 2 < count; i += 3) append_tri(c, verts[i], verts[i + 1], verts[i + 2]);
     } else if (mode == GL_TRIANGLE_STRIP && count >= 3) {
-        submit_gl_prim(c, D3DPT_TRIANGLESTRIP, count - 2, verts, count);
-    } else if (mode == GL_TRIANGLE_FAN && count >= 3) {
-        submit_gl_prim(c, D3DPT_TRIANGLEFAN, count - 2, verts, count);
-    } else if (mode == GL_QUADS && count >= 4) {
-        UINT q = count / 4;
-        XpGLVertex *tmp = get_scratch(c, q * 6);
-        if (!tmp) return;
-        for (UINT i = 0; i < q; ++i) {
-            const XpGLVertex *s = verts + i * 4;
-            XpGLVertex *d = tmp + i * 6;
-            d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
-            d[3] = s[0]; d[4] = s[2]; d[5] = s[3];
+        for (UINT i = 0; i + 2 < count; ++i) {
+            if ((i & 1) == 0) append_tri(c, verts[i], verts[i + 1], verts[i + 2]);
+            else              append_tri(c, verts[i + 1], verts[i], verts[i + 2]);
         }
-        submit_gl_prim(c, D3DPT_TRIANGLELIST, q * 2, tmp, q * 6);
+    } else if ((mode == GL_TRIANGLE_FAN || mode == GL_POLYGON) && count >= 3) {
+        for (UINT i = 1; i + 1 < count; ++i) append_tri(c, verts[0], verts[i], verts[i + 1]);
+    } else if (mode == GL_QUADS && count >= 4) {
+        for (UINT i = 0; i + 3 < count; i += 4) {
+            append_tri(c, verts[i], verts[i + 1], verts[i + 2]);
+            append_tri(c, verts[i], verts[i + 2], verts[i + 3]);
+        }
     } else if (mode == GL_QUAD_STRIP && count >= 4) {
-        submit_gl_prim(c, D3DPT_TRIANGLESTRIP, count - 2, verts, count);
-    } else if (mode == GL_POLYGON && count >= 3) {
-        submit_gl_prim(c, D3DPT_TRIANGLEFAN, count - 2, verts, count);
+        for (UINT i = 0; i + 2 < count; ++i) {
+            if ((i & 1) == 0) append_tri(c, verts[i], verts[i + 1], verts[i + 2]);
+            else              append_tri(c, verts[i + 1], verts[i], verts[i + 2]);
+        }
     } else if (mode == GL_LINES && count >= 2) {
+        flush_tri_batch(c); sync_states(c);
         submit_gl_prim(c, D3DPT_LINELIST, count / 2, verts, count);
     } else if (mode == GL_LINE_STRIP && count >= 2) {
+        flush_tri_batch(c); sync_states(c);
         submit_gl_prim(c, D3DPT_LINESTRIP, count - 1, verts, count);
     } else if (mode == GL_LINE_LOOP && count >= 2) {
+        flush_tri_batch(c); sync_states(c);
         XpGLVertex *tmp = get_scratch(c, count + 1);
         if (!tmp) return;
         memcpy(tmp, verts, count * sizeof(XpGLVertex));
         tmp[count] = verts[0];
         submit_gl_prim(c, D3DPT_LINESTRIP, count, tmp, count + 1);
     } else if (mode == GL_POINTS && count >= 1) {
+        flush_tri_batch(c); sync_states(c);
         submit_gl_prim(c, D3DPT_POINTLIST, count, verts, count);
     }
 }
@@ -881,6 +907,7 @@ BOOL WINAPI wglDeleteContext(HGLRC hglrc) {
     }
     free(c->batch);
     free(c->scratch);
+    free(c->triBuf);
     if (c->largeVB9) c->largeVB9->Release();
     if (c->dev9) c->dev9->Release();
     if (c->d3d9) c->d3d9->Release();
@@ -915,6 +942,7 @@ static DWORD g_glSwapCount = 0, g_cntBegin = 0, g_cntDA = 0, g_cntDE = 0, g_cntD
 
 BOOL WINAPI wglSwapBuffers(HDC hdc) {
     if (!g_curCtx || !g_curCtx->dev9) return FALSE;
+    flush_tri_batch(g_curCtx);
     if (g_curCtx->inScene) { g_curCtx->dev9->EndScene(); g_curCtx->inScene = false; }
     ++g_glSwapCount;
     if (g_glSwapCount <= 3 || g_glSwapCount == 60) {
@@ -1146,7 +1174,10 @@ GLenum APIENTRY glGetError(void) {
 
 void APIENTRY glFlush(void) {}
 void APIENTRY glFinish(void) {
-    if (g_curCtx && g_curCtx->dev9 && g_curCtx->inScene) { g_curCtx->dev9->EndScene(); g_curCtx->inScene = false; }
+    if (g_curCtx && g_curCtx->dev9) {
+        flush_tri_batch(g_curCtx);
+        if (g_curCtx->inScene) { g_curCtx->dev9->EndScene(); g_curCtx->inScene = false; }
+    }
 }
 
 void APIENTRY glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
@@ -1157,6 +1188,7 @@ void APIENTRY glClearStencil(GLint s) { if (g_curCtx) g_curCtx->clearStencil = s
 
 void APIENTRY glClear(GLbitfield mask) {
     if (!g_curCtx || !g_curCtx->dev9) return;
+    flush_tri_batch(g_curCtx);
     DWORD fl = 0;
     if (mask & GL_COLOR_BUFFER_BIT) fl |= D3DCLEAR_TARGET;
     if (mask & GL_DEPTH_BUFFER_BIT) fl |= D3DCLEAR_ZBUFFER;
@@ -1166,18 +1198,20 @@ void APIENTRY glClear(GLbitfield mask) {
 
 void APIENTRY glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     if (!g_curCtx) return;
+    flush_tri_batch(g_curCtx);
     g_curCtx->vpX = x; g_curCtx->vpY = y; g_curCtx->vpW = w; g_curCtx->vpH = h;
     sync_viewport(g_curCtx);
 }
 void APIENTRY glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
-    if (!g_curCtx) return; g_curCtx->scX = x; g_curCtx->scY = y; g_curCtx->scW = w; g_curCtx->scH = h;
+    if (!g_curCtx) return; flush_tri_batch(g_curCtx); g_curCtx->scX = x; g_curCtx->scY = y; g_curCtx->scW = w; g_curCtx->scH = h; g_curCtx->statesDirty = true;
 }
 void APIENTRY glDepthRange(GLclampd n, GLclampd f) {
-    if (!g_curCtx) return; g_curCtx->depthNear = n; g_curCtx->depthFar = f; sync_viewport(g_curCtx);
+    if (!g_curCtx) return; flush_tri_batch(g_curCtx); g_curCtx->depthNear = n; g_curCtx->depthFar = f; sync_viewport(g_curCtx);
 }
 
 static void set_cap(XpGLContext *c, GLenum cap, bool on) {
     if (c->recordingList) { list_push_cmd(c, on ? OP_ENABLE : OP_DISABLE, cap, 0, 0, 0, 0); if (c->recordingMode == GL_COMPILE) return; }
+    flush_tri_batch(c);
     switch (cap) {
     case GL_DEPTH_TEST:    c->depthTest = on; break;
     case GL_BLEND:         c->blend = on; break;
@@ -1215,40 +1249,42 @@ GLboolean APIENTRY glIsEnabled(GLenum cap) {
     }
 }
 
-void APIENTRY glDepthMask(GLboolean flag) { if (g_curCtx) { g_curCtx->depthMask = (flag != GL_FALSE); g_curCtx->statesDirty = true; } }
-void APIENTRY glDepthFunc(GLenum fn) { if (g_curCtx) { g_curCtx->depthFunc = fn; g_curCtx->statesDirty = true; } }
-void APIENTRY glBlendFunc(GLenum s, GLenum d) { if (g_curCtx) { g_curCtx->blendSrc = s; g_curCtx->blendDst = d; g_curCtx->statesDirty = true; } }
-void APIENTRY glAlphaFunc(GLenum fn, GLclampf ref) { if (g_curCtx) { g_curCtx->alphaFunc = fn; g_curCtx->alphaRef = ref; g_curCtx->statesDirty = true; } }
-void APIENTRY glCullFace(GLenum m) { if (g_curCtx) { g_curCtx->cullMode = m; g_curCtx->statesDirty = true; } }
-void APIENTRY glFrontFace(GLenum m) { if (g_curCtx) { g_curCtx->frontFace = m; g_curCtx->statesDirty = true; } }
+void APIENTRY glDepthMask(GLboolean flag) { if (g_curCtx) { bool n = (flag != GL_FALSE); if (g_curCtx->depthMask != n) { flush_tri_batch(g_curCtx); g_curCtx->depthMask = n; g_curCtx->statesDirty = true; } } }
+void APIENTRY glDepthFunc(GLenum fn) { if (g_curCtx && g_curCtx->depthFunc != fn) { flush_tri_batch(g_curCtx); g_curCtx->depthFunc = fn; g_curCtx->statesDirty = true; } }
+void APIENTRY glBlendFunc(GLenum s, GLenum d) { if (g_curCtx && (g_curCtx->blendSrc != s || g_curCtx->blendDst != d)) { flush_tri_batch(g_curCtx); g_curCtx->blendSrc = s; g_curCtx->blendDst = d; g_curCtx->statesDirty = true; } }
+void APIENTRY glAlphaFunc(GLenum fn, GLclampf ref) { if (g_curCtx && (g_curCtx->alphaFunc != fn || g_curCtx->alphaRef != ref)) { flush_tri_batch(g_curCtx); g_curCtx->alphaFunc = fn; g_curCtx->alphaRef = ref; g_curCtx->statesDirty = true; } }
+void APIENTRY glCullFace(GLenum m) { if (g_curCtx && g_curCtx->cullMode != m) { flush_tri_batch(g_curCtx); g_curCtx->cullMode = m; g_curCtx->statesDirty = true; } }
+void APIENTRY glFrontFace(GLenum m) { if (g_curCtx && g_curCtx->frontFace != m) { flush_tri_batch(g_curCtx); g_curCtx->frontFace = m; g_curCtx->statesDirty = true; } }
 void APIENTRY glShadeModel(GLenum m) {
     if (!g_curCtx) return;
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_SHADE_MODEL, m, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
-    if (g_curCtx->shadeModel != m) { g_curCtx->shadeModel = m; g_curCtx->statesDirty = true; }
+    if (g_curCtx->shadeModel != m) { flush_tri_batch(g_curCtx); g_curCtx->shadeModel = m; g_curCtx->statesDirty = true; }
 }
-void APIENTRY glPolygonMode(GLenum, GLenum mode) { if (g_curCtx) { g_curCtx->polyMode = mode; g_curCtx->statesDirty = true; } }
+void APIENTRY glPolygonMode(GLenum, GLenum mode) { if (g_curCtx && g_curCtx->polyMode != mode) { flush_tri_batch(g_curCtx); g_curCtx->polyMode = mode; g_curCtx->statesDirty = true; } }
 void APIENTRY glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
-    if (!g_curCtx) return; g_curCtx->colorMaskR = r; g_curCtx->colorMaskG = g; g_curCtx->colorMaskB = b; g_curCtx->colorMaskA = a; g_curCtx->statesDirty = true;
+    if (!g_curCtx) return; flush_tri_batch(g_curCtx); g_curCtx->colorMaskR = r; g_curCtx->colorMaskG = g; g_curCtx->colorMaskB = b; g_curCtx->colorMaskA = a; g_curCtx->statesDirty = true;
 }
 void APIENTRY glStencilFunc(GLenum fn, GLint ref, GLuint mask) {
-    if (!g_curCtx) return; g_curCtx->stencilFunc = fn; g_curCtx->stencilRef = ref; g_curCtx->stencilMask = mask; g_curCtx->statesDirty = true;
+    if (!g_curCtx) return; flush_tri_batch(g_curCtx); g_curCtx->stencilFunc = fn; g_curCtx->stencilRef = ref; g_curCtx->stencilMask = mask; g_curCtx->statesDirty = true;
 }
 void APIENTRY glStencilOp(GLenum f, GLenum zf, GLenum zp) {
-    if (!g_curCtx) return; g_curCtx->stencilFail = f; g_curCtx->stencilZFail = zf; g_curCtx->stencilZPass = zp; g_curCtx->statesDirty = true;
+    if (!g_curCtx) return; flush_tri_batch(g_curCtx); g_curCtx->stencilFail = f; g_curCtx->stencilZFail = zf; g_curCtx->stencilZPass = zp; g_curCtx->statesDirty = true;
 }
-void APIENTRY glStencilMask(GLuint m) { if (g_curCtx) { g_curCtx->stencilWriteMask = m; g_curCtx->statesDirty = true; } }
+void APIENTRY glStencilMask(GLuint m) { if (g_curCtx) { flush_tri_batch(g_curCtx); g_curCtx->stencilWriteMask = m; g_curCtx->statesDirty = true; } }
 
 /* ---- Matrix operations ---- */
 void APIENTRY glMatrixMode(GLenum mode) { if (g_curCtx) g_curCtx->matrixMode = mode; }
-void APIENTRY glLoadIdentity(void) { if (g_curCtx) { mat4_identity(cur_matrix(g_curCtx)); g_curCtx->mtxDirty = true; } }
-void APIENTRY glLoadMatrixf(const GLfloat *m) { if (g_curCtx && m) { memcpy(cur_matrix(g_curCtx), m, 64); g_curCtx->mtxDirty = true; } }
+void APIENTRY glLoadIdentity(void) { if (g_curCtx) { flush_tri_batch(g_curCtx); mat4_identity(cur_matrix(g_curCtx)); g_curCtx->mtxDirty = true; } }
+void APIENTRY glLoadMatrixf(const GLfloat *m) { if (g_curCtx && m) { flush_tri_batch(g_curCtx); memcpy(cur_matrix(g_curCtx), m, 64); g_curCtx->mtxDirty = true; } }
 void APIENTRY glLoadMatrixd(const GLdouble *m) {
     if (!g_curCtx || !m) return;
+    flush_tri_batch(g_curCtx);
     float *d = cur_matrix(g_curCtx); for (int i = 0; i < 16; ++i) d[i] = (float)m[i];
     g_curCtx->mtxDirty = true;
 }
 void APIENTRY glMultMatrixf(const GLfloat *m) {
     if (!g_curCtx || !m) return;
+    flush_tri_batch(g_curCtx);
     float *dst = cur_matrix(g_curCtx);
     mat4_mul(dst, dst, m);
     g_curCtx->mtxDirty = true;
@@ -1260,6 +1296,7 @@ void APIENTRY glMultMatrixd(const GLdouble *m) {
 void APIENTRY glPushMatrix(void) {
     if (!g_curCtx) return;
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_PUSH_MTX, 0, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
+    flush_tri_batch(g_curCtx);
     if (g_curCtx->matrixMode == GL_PROJECTION && g_curCtx->projTop + 1 < XPGL_MTX_STACK_MAX) {
         memcpy(g_curCtx->projStack[g_curCtx->projTop + 1], g_curCtx->projStack[g_curCtx->projTop], 64); ++g_curCtx->projTop;
     } else if (g_curCtx->matrixMode == GL_MODELVIEW && g_curCtx->mvTop + 1 < XPGL_MTX_STACK_MAX) {
@@ -1274,6 +1311,7 @@ void APIENTRY glPushMatrix(void) {
 void APIENTRY glPopMatrix(void) {
     if (!g_curCtx) return;
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_POP_MTX, 0, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
+    flush_tri_batch(g_curCtx);
     if (g_curCtx->matrixMode == GL_PROJECTION && g_curCtx->projTop > 0) --g_curCtx->projTop;
     else if (g_curCtx->matrixMode == GL_MODELVIEW && g_curCtx->mvTop > 0) --g_curCtx->mvTop;
     else if (g_curCtx->matrixMode == GL_TEXTURE) {
@@ -1454,7 +1492,7 @@ void APIENTRY glBindTexture(GLenum target, GLuint texture) {
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_BIND_TEX, texture, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
     if (texture) (void)get_or_create_tex(g_curCtx, texture);
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    if (g_curCtx->boundTex[u] != texture) { g_curCtx->boundTex[u] = texture; g_curCtx->texDirty = true; }
+    if (g_curCtx->boundTex[u] != texture) { flush_tri_batch(g_curCtx); g_curCtx->boundTex[u] = texture; g_curCtx->texDirty = true; }
 }
 GLboolean APIENTRY glIsTexture(GLuint id) { return (g_curCtx && find_tex(g_curCtx, id)) ? GL_TRUE : GL_FALSE; }
 
@@ -1544,8 +1582,7 @@ void APIENTRY glTexParameterfv(GLenum t, GLenum p, const GLfloat *v) { if (v) gl
 void APIENTRY glTexEnvi(GLenum target, GLenum pname, GLint param) {
     if (!g_curCtx || target != GL_TEXTURE_ENV || pname != GL_TEXTURE_ENV_MODE) return;
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    g_curCtx->texEnvMode[u] = (GLenum)param;
-    g_curCtx->texDirty = true;
+    if (g_curCtx->texEnvMode[u] != (GLenum)param) { flush_tri_batch(g_curCtx); g_curCtx->texEnvMode[u] = (GLenum)param; g_curCtx->texDirty = true; }
 }
 void APIENTRY glTexEnvf(GLenum t, GLenum p, GLfloat v) { glTexEnvi(t, p, (GLint)v); }
 void APIENTRY glTexEnviv(GLenum t, GLenum p, const GLint *v) { if (v) glTexEnvi(t, p, *v); }
@@ -1899,6 +1936,7 @@ static void compile_display_list(XpGLContext *c, XpGLDisplayList *l) {
 void APIENTRY glCallList(GLuint list) {
     ++g_cntDL;
     if (!g_curCtx) return;
+    flush_tri_batch(g_curCtx);
     XpGLDisplayList *l = find_list(g_curCtx, list);
     if (!l) return;
     if (!l->compiled && !l->compileFailed) compile_display_list(g_curCtx, l);
@@ -1953,6 +1991,7 @@ void APIENTRY glCallLists(GLsizei n, GLenum type, const GLvoid *lists) {
 /* ---- ReadPixels & GetIntegerv ---- */
 void APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum, GLvoid *pixels) {
     if (!g_curCtx || !g_curCtx->dev9 || !pixels || width <= 0 || height <= 0) return;
+    flush_tri_batch(g_curCtx);
     if (g_curCtx->inScene) { g_curCtx->dev9->EndScene(); g_curCtx->inScene = false; }
     IDirect3DSurface9 *bb = NULL;
     if (FAILED(g_curCtx->dev9->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;

@@ -4,10 +4,13 @@
 
 **先做 B 的离屏三角形探针，原生兼容性再评估 A。** 保留 XP 的标准 VGA 和 XDDM 桌面，给测试 VM 添加一块独立的非 VGA VirtIO-GPU（保留一个 GL 输出，XP 桌面不用它），由小型 XP x86 WDM 驱动提交现有 Neptune 协议。三角形由 DXMT 经 Metal 渲染，回读后用 GDI 交给 XP 应用窗口。第一步用自有 Win32 测试程序驱动这条链路。通过验证后，再给同一程序接入应用目录内的 D3D9 API 子集，确认 Direct3D 调用可以沿这条路径到达 GPU。
 
-- **已验证（实测）**：[XP x86 独立驱动实验](Source/probes/xp-neptune/README.md)（v0.3）已在 XP SP3 x86 上通过常驻 WDM 驱动 `xpnpt.sys`（`\\.\XpNeptune0`，IOCTL ABI v1）和用户态 `xptri.exe` 打通完整离屏渲染链路：共享命令环提交 Neptune v2 D3D11 命令 → `libdxmt-native.dylib`（`FL=0xb000`）→ Metal 渲染两帧不同场景（256×256 BGRA8）→ `CopyResource` + `NPT_TRANSPORT_RESOURCE_MAP` 回读 → Win32 `StretchDIBits` 显示。像素采样（Frame 1 与 Frame 2 全部 `PASS`）、宿主 `DXMT-PROF`（`render_passes=2`、`blit_passes=2`、`shader_compiles=2` / 重复运行 `shader_disk_hits=2`、`gpu_finish_ns=3.72 ms / 2.91 ms`）、重复运行（`ctx=2`）、卸载负对照均已验证通过，`vagvbe` 保持 `RUNNING`。已从同一应用随附 ISO 读取 XP miniport 和 Vista x86 Neptune UMD 的 PE 头及导入表。
+- **已验证（实测）**：[XP x86 独立驱动与局部 D3D9 实验](Source/probes/xp-neptune/README.md) 已完成 **P1–P4** 里程碑：
+  - v0.3：`xpnpt.sys`（`\\.\XpNeptune0`，IOCTL ABI v1）+ `xptri.exe` 打通共享命令环 → `libdxmt-native.dylib`（`FL=0xb000`）→ Metal 离屏绘制（256×256 BGRA8）→ `RESOURCE_MAP` 回读 → Win32 `StretchDIBits` 显示（双帧 `PASS`，`gpu_finish_ns=3.72 ms / 2.91 ms`）。
+  - v0.4（P4）：抽取无 WDDM 依赖的 Triton D3D9 核心（`Source/probes/xp-neptune/triton9/`），封装 `xpnpt_d3d11.{h,c}`，构建应用目录内局部 `d3d9.dll`（`Direct3DCreate9`），标准 `<d3d9.h>` 程序 `d3d9test.exe` 三项实测全部 `PASS`（FF `XYZRHW|DIFFUSE`、FF 3D + WVP + VB + Metal 24 位 Z-buffer 遮挡、Triton 实时翻译 `vs_2_0`/`ps_2_0` + 常量着色 `193→173`）。宿主 `DXMT-PROF` 验证 `render_passes=3`, `shader_compiles=5`（复跑 `shader_disk_hits=5`）, `pso_compiles=3`。卸载负对照 `CreateDevice failed hr=0x8876086a`，`vagvbe` 保持 `RUNNING`。
+  - 已从同一应用随附 ISO 读取 XP miniport 和 Vista x86 Neptune UMD 的 PE 头及导入表。
 - **已核对（源码）**：默认 XP 显示链路没有 VirtIO 队列。Neptune 宿主按 capset/context 分发协议，Triton 的 D3D9 转译通过 WDDM 回调接入。已检查固定依赖版本及项目补丁。
-- **推断**：现有 Neptune/DXMT 可服务 XP 端的新协议客户端。双设备拓扑减少了 2D 回归面。预计首先修改来宾端和实验性启动参数。
-- **待验证**：P4 局部 `d3d9.dll` / Triton D3D9 转译接入、D3DMetal 后端对照测试、Xcode/Instruments Metal GPU Capture 归档以及原生 XPDM HAL。
+- **推断**：现有 Neptune/DXMT 可持续服务扩展后的 XP `d3d9.dll` 客户端及后续 XPDM HAL。双设备拓扑减少了 2D 回归面。
+- **待验证**：纹理/采样器/完整 D3D9.0c 状态覆盖、D3DMetal 后端对照测试、Xcode/Instruments Metal GPU Capture 归档、D3D8/8.1/DirectDraw/D3D7、OpenGL 1.1–2.1 以及原生 XPDM HAL。
 
 已克隆并核对上游、固定图形依赖和三个对照项目。源码基线为上游 `440f93eb64917870d25d34512f905768517dc95f`，工作区为用户分支基线 `b634c072f7cf6224f9455e7d367076e41e7cef57`。XP miniport、INF、Windows profile、Windows 驱动构建脚本及依赖清单两边逐文件比较一致。工作区的 `VIMSession.m` 与上游存在差异，以下设备选择和 DXMT 环境配置在两边均有对应实现。已安装应用是独立的实测样本，其 QEMU 自报版本 `11.1.50`，发布产物与上述源码提交的构建对应关系待确认。 [上游源码](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/tree/440f93eb64917870d25d34512f905768517dc95f) · [依赖固定版本](https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/blob/440f93eb64917870d25d34512f905768517dc95f/Source/vendor/upstream-sources.json)
 
@@ -118,7 +121,7 @@ Triton 的用户态 shader 翻译适合优先用于 B。A 若复用同类算法�
 2. **P1 · 只做设备和协议握手。** 用 WDM 功能驱动绑定副设备。检查标准 VGA 仍是主设备，并读取 XP 实际分配的 64 位 BAR 地址和范围。只实现 modern PCI capabilities、最小控制 virtqueue、特性协商、`DRIVER_OK`、capset 枚举与 Neptune context 创建/销毁。初版允许有限时轮询 used ring，内核拥有描述符、DMA 缓冲和资源生命周期。用 ACL 受限的测试设备接口和有长度上限的版本化 IOCTL，初版只开放握手和固定绘制请求。验收为来宾发起的请求、正确 response type、capset/wire version 及宿主日志能配对，反复退出/重启可重新握手。
 3. **P2 · 从来宾触发 GPU 绘制。（✅ 2026-12-27 已通过实测）** `xpnpt.sys` v0.3 + `xptri.exe` 已在 XP SP3 x86 上通过共享命令环创建 DXMT D3D11 设备（`FL=0xb000`），完成两帧不同场景（深绿底倒置 CMY 三角形与深蓝底正置 RGB 三角形）的 256×256 BGRA8 离屏渲染、staging `CopyResource`、`NPT_TRANSPORT_RESOURCE_MAP` 回读（`pitch=1024`, `mapped=262144`）与 Win32 `StretchDIBits` 显示。全部采样点断言 `PASS`。
 4. **P3 · GPU 证据与负对照。（✅ 已通过 `DXMT-PROF` 与负对照）** 宿主日志记录了两次独立会话（`ctx=1`/`ctx=2`）的 `render_passes=2`、`blit_passes=2`、`shader_compiles=2`（重复运行命中 `shader_disk_hits=2`）、`pso_compiles=1`/`pso_hits=1` 及 `gpu_finish_ns=3.72 ms / 2.91 ms`，且均干净 `res_unref` / `ctx_destroy`。`lab remove` 后 `xpnpt` 为 `STOPPED`，负对照 `xptri` 报 `err=2` 打开失败，`vagvbe` 保持 `RUNNING`。若需进一步图形化证据，可补抓 Xcode/Instruments Metal trace。
-5. **P4 · D3D9 API PoC 和后续出口。** 将测试程序改为经应用目录内局部 `d3d9.dll` 的 `Direct3DCreate9`、最小设备创建、clear/draw/present 子集驱动同一数据通路，确认模块实际路径。第一阶段传输证明与 D3D9 API 接通应分别记录。GDI 在每一阶段做回归。优先推进 D3D9.0c，再复用固定功能和表面逻辑推进 D3D8/8.1、DirectDraw 与 D3D7。OpenGL 1.1–2.1 从传输握手通过后独立验证。A 路线系统 HAL 达标后才运行 dxdiag 和 3DMark03/05/06；B 路线以显式接入的应用为验证对象。D3D11 用于内部转译，XP 的 Direct3D 应用接口目标覆盖 7 至 9.0c。
+5. **P4 · D3D9 API PoC 和后续出口。（✅ 最小子集已于 2026-12-27 通过实测）** 已抽取无 WDDM 依赖的 Triton 核心（`tritonDxbc.{h,c}`、`tritonDDI9_sm4.h`、`tritonDDI9_shader.c`、`tritonDDI9_ff.c`），配合局部 `C:\xpnpt\d3d9.dll` 与 `xpnpt.sys` 在 XP SP3 x86 上跑通 `Direct3DCreate9` → `IDirect3DDevice9` → `Clear`/`DrawPrimitive`/`DrawPrimitiveUP`/`Present`。`d3d9test.exe` 验证模块路径为 `C:\xpnpt\d3d9.dll`，FF `XYZRHW`、FF 3D + WVP + VB + Z-buffer 遮挡、SM2.0 VS/PS + 常量着色三项均 `PASS`，卸载后 `CreateDevice` 返回 `0x8876086a`。后续按纹理/采样器/D3D9.0c 状态 → D3D8/8.1 → DirectDraw/D3D7 逐步扩充，同时独立验证 OpenGL 1.1–2.1 与 D3DMetal 后端。A 路线系统 HAL 达标后才运行 dxdiag 和 3DMark03/05/06。
 
 ## 8. 技术风险与改动边界
 

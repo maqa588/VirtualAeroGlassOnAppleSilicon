@@ -2,10 +2,17 @@
 setlocal
 set "KIT=C:\WinDDK\7600.16385.1"
 if not exist C:\xpnpt mkdir C:\xpnpt
+if not exist C:\xpnpt\triton9 mkdir C:\xpnpt\triton9
+if not exist C:\xpnpt\triton9\compat mkdir C:\xpnpt\triton9\compat
 copy /y "%~dp0xpnpt.*" C:\xpnpt\ >nul
 copy /y "%~dp0xpnpt_ioctl.h" C:\xpnpt\ >nul
+copy /y "%~dp0xpnpt_d3d11.*" C:\xpnpt\ >nul
+copy /y "%~dp0xpd3d9.*" C:\xpnpt\ >nul
+copy /y "%~dp0d3d9test.cpp" C:\xpnpt\ >nul
 copy /y "%~dp0lab.c" C:\xpnpt\ >nul
 copy /y "%~dp0xptri.c" C:\xpnpt\ >nul
+copy /y "%~dp0triton9\*.*" C:\xpnpt\triton9\ >nul
+copy /y "%~dp0triton9\compat\*.*" C:\xpnpt\triton9\compat\ >nul
 if not defined DDKBUILDENV call "%KIT%\bin\setenv.bat" %KIT% fre x86 WXP
 if errorlevel 1 exit /b 1
 cd /d C:\xpnpt
@@ -17,4 +24,15 @@ cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 lab.c /link /subs
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 xptri.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib
 if errorlevel 1 exit /b 1
-echo XP Neptune driver, lab, and xptri built in C:\xpnpt
+set "TRINC=/I C:\xpnpt\triton9\compat /I C:\xpnpt\triton9 /I "%KIT%\inc\ddk" /I "%KIT%\inc\api" /I "%KIT%\inc\crt""
+cl /nologo /c /TP /W2 /O1 /MT /DTR9_XP_STANDALONE /D_WIN32_WINNT=0x0501 %TRINC% triton9\tritonDxbc.c triton9\tritonDDI9_shader.c triton9\tritonDDI9_ff.c
+if errorlevel 1 exit /b 1
+cl /nologo /c /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I"%KIT%\inc\api" /I"%KIT%\inc\crt" xpnpt_d3d11.c
+if errorlevel 1 exit /b 1
+cl /nologo /c /W3 /O1 /MT /DTR9_XP_STANDALONE /D_WIN32_WINNT=0x0501 /I C:\xpnpt %TRINC% xpd3d9.cpp
+if errorlevel 1 exit /b 1
+link /nologo /dll /def:xpd3d9.def /subsystem:windows,5.01 /machine:x86 /out:d3d9.dll xpd3d9.obj xpnpt_d3d11.obj tritonDxbc.obj tritonDDI9_shader.obj tritonDDI9_ff.obj /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib uuid.lib libcmt.lib oldnames.lib
+if errorlevel 1 exit /b 1
+cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I"%KIT%\inc\api" /I"%KIT%\inc\crt" d3d9test.cpp /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib
+if errorlevel 1 exit /b 1
+echo XP Neptune v0.4 (xpnpt.sys, xptri.exe, d3d9.dll, d3d9test.exe) built in C:\xpnpt

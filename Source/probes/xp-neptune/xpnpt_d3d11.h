@@ -1,0 +1,170 @@
+/* SPDX-License-Identifier: MIT
+ * Reusable Neptune v2 D3D11 wire client over xpnpt.sys (\\.\XpNeptune0).
+ * Strict C89 compatible, callable from both C and C++.
+ */
+#ifndef XPNPT_D3D11_H
+#define XPNPT_D3D11_H
+
+#include <windows.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NPT11_DXGI_R32G32B32A32_FLOAT 2UL
+#define NPT11_DXGI_R32G32B32_FLOAT    6UL
+#define NPT11_DXGI_R32G32_FLOAT       16UL
+#define NPT11_DXGI_R32_FLOAT          41UL
+#define NPT11_DXGI_R32_UINT           42UL
+#define NPT11_DXGI_D24_UNORM_S8_UINT  45UL
+#define NPT11_DXGI_R16_UINT           57UL
+#define NPT11_DXGI_B8G8R8A8_UNORM     87UL
+
+#define NPT11_USAGE_DEFAULT           0UL
+#define NPT11_USAGE_STAGING           3UL
+
+#define NPT11_BIND_VERTEX_BUFFER      0x01UL
+#define NPT11_BIND_INDEX_BUFFER       0x02UL
+#define NPT11_BIND_CONSTANT_BUFFER    0x04UL
+#define NPT11_BIND_SHADER_RESOURCE    0x08UL
+#define NPT11_BIND_RENDER_TARGET      0x20UL
+#define NPT11_BIND_DEPTH_STENCIL      0x40UL
+
+#define NPT11_CPU_ACCESS_READ         0x20000UL
+
+#define NPT11_FILL_WIREFRAME          2UL
+#define NPT11_FILL_SOLID              3UL
+#define NPT11_CULL_NONE               1UL
+#define NPT11_CULL_FRONT              2UL
+#define NPT11_CULL_BACK               3UL
+
+#define NPT11_CLEAR_DEPTH             1UL
+#define NPT11_CLEAR_STENCIL           2UL
+
+typedef struct _NPT11_INPUT_ELEM {
+    const char *semantic_name;
+    ULONG semantic_index;
+    ULONG dxgi_format;
+    ULONG input_slot;
+    ULONG byte_offset;
+    ULONG slot_class;
+    ULONG step_rate;
+} NPT11_INPUT_ELEM;
+
+typedef struct _NPT11_VIEWPORT {
+    float top_left_x;
+    float top_left_y;
+    float width;
+    float height;
+    float min_depth;
+    float max_depth;
+} NPT11_VIEWPORT;
+
+typedef struct _NPT11_BLEND_DESC {
+    ULONG blend_enable;
+    ULONG src_blend;
+    ULONG dest_blend;
+    ULONG blend_op;
+    ULONG src_blend_alpha;
+    ULONG dest_blend_alpha;
+    ULONG blend_op_alpha;
+    ULONG write_mask;
+} NPT11_BLEND_DESC;
+
+typedef struct _NPT11_DS_DESC {
+    ULONG depth_enable;
+    ULONG depth_write_mask;
+    ULONG depth_func;
+    ULONG stencil_enable;
+    ULONG stencil_read_mask;
+    ULONG stencil_write_mask;
+    ULONG front_fail, front_depth_fail, front_pass, front_func;
+    ULONG back_fail, back_depth_fail, back_pass, back_func;
+} NPT11_DS_DESC;
+
+typedef struct _NPT11_CLIENT {
+    HANDLE dev;
+    ULONG ctx_id;
+    ULONG ring_res_id;
+    ULONG read_res_id;
+    unsigned char *ring_va;
+    unsigned char *read_va;
+    volatile ULONG *head;
+    volatile ULONG *tail;
+    volatile ULONG *status;
+    unsigned char *ring_buf;
+    unsigned char *reply_buf;
+    ULONG cur_tail;
+    BOOL ring_created;
+    ULONGLONG dev_id;
+    ULONGLONG ctx_obj_id;
+    ULONGLONG next_obj_id;
+    ULONG feature_level;
+    ULONG caps_flags;
+    ULONG hostmem_size;
+} NPT11_CLIENT;
+
+BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name);
+void npt11_close(NPT11_CLIENT *c);
+BOOL npt11_create_device(NPT11_CLIENT *c, ULONG *out_fl);
+BOOL npt11_flush_wait(NPT11_CLIENT *c, ULONG timeout_ms);
+void npt11_release(NPT11_CLIENT *c, ULONGLONG obj_id);
+
+/* Device creation methods (sync) */
+BOOL npt11_create_buffer(NPT11_CLIENT *c, ULONG byte_width, ULONG usage,
+                         ULONG bind_flags, ULONG cpu_access, ULONGLONG *out_id);
+BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG dxgi_fmt,
+                        ULONG usage, ULONG bind_flags, ULONG cpu_access,
+                        ULONGLONG *out_id);
+BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
+BOOL npt11_create_dsv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
+BOOL npt11_create_vs(NPT11_CLIENT *c, const void *dxbc, ULONG len, ULONGLONG *out_id);
+BOOL npt11_create_ps(NPT11_CLIENT *c, const void *dxbc, ULONG len, ULONGLONG *out_id);
+BOOL npt11_create_input_layout(NPT11_CLIENT *c, const NPT11_INPUT_ELEM *elems,
+                               ULONG count, const void *sig_dxbc, ULONG sig_len,
+                               ULONGLONG *out_id);
+BOOL npt11_create_rs_state(NPT11_CLIENT *c, ULONG fill_mode, ULONG cull_mode,
+                           ULONG front_ccw, ULONG depth_clip, ULONG scissor,
+                           ULONGLONG *out_id);
+BOOL npt11_create_ds_state(NPT11_CLIENT *c, const NPT11_DS_DESC *desc,
+                           ULONGLONG *out_id);
+BOOL npt11_create_blend_state(NPT11_CLIENT *c, const NPT11_BLEND_DESC *desc,
+                              ULONGLONG *out_id);
+
+/* Context commands (async) */
+BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
+                              const void *data, ULONG byte_size);
+BOOL npt11_om_set_rt(NPT11_CLIENT *c, ULONGLONG rtv_id, ULONGLONG dsv_id);
+BOOL npt11_om_set_blend(NPT11_CLIENT *c, ULONGLONG bs_id, const float factor[4],
+                        ULONG sample_mask);
+BOOL npt11_om_set_ds(NPT11_CLIENT *c, ULONGLONG ds_id, ULONG stencil_ref);
+BOOL npt11_rs_set_state(NPT11_CLIENT *c, ULONGLONG rs_id);
+BOOL npt11_rs_set_viewport(NPT11_CLIENT *c, const NPT11_VIEWPORT *vp);
+BOOL npt11_clear_rtv(NPT11_CLIENT *c, ULONGLONG rtv_id, const float rgba[4]);
+BOOL npt11_clear_dsv(NPT11_CLIENT *c, ULONGLONG dsv_id, ULONG flags,
+                     float depth, ULONG stencil);
+BOOL npt11_ia_set_il(NPT11_CLIENT *c, ULONGLONG il_id);
+BOOL npt11_ia_set_vb(NPT11_CLIENT *c, ULONG slot, ULONGLONG vb_id,
+                     ULONG stride, ULONG offset);
+BOOL npt11_ia_set_ib(NPT11_CLIENT *c, ULONGLONG ib_id, ULONG dxgi_fmt, ULONG offset);
+BOOL npt11_ia_set_topology(NPT11_CLIENT *c, ULONG topology);
+BOOL npt11_vs_set_shader(NPT11_CLIENT *c, ULONGLONG vs_id);
+BOOL npt11_ps_set_shader(NPT11_CLIENT *c, ULONGLONG ps_id);
+BOOL npt11_vs_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id);
+BOOL npt11_ps_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id);
+BOOL npt11_draw(NPT11_CLIENT *c, ULONG vertex_count, ULONG start_vertex);
+BOOL npt11_draw_indexed(NPT11_CLIENT *c, ULONG index_count,
+                        ULONG start_index, LONG base_vertex);
+BOOL npt11_copy_resource(NPT11_CLIENT *c, ULONGLONG dst_id, ULONGLONG src_id);
+BOOL npt11_flush(NPT11_CLIENT *c);
+
+/* Staging texture readback (copies w*h BGRA8 rows into out_bgra) */
+BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
+                          ULONG w, ULONG h, unsigned char *out_bgra,
+                          ULONG *out_pitch);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XPNPT_D3D11_H */

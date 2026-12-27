@@ -4,9 +4,15 @@ set -eu
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/src"
-for file in build.cmd status.cmd lab.c xpnpt.c xpnpt.inf xpnpt_ioctl.h xptri.c; do
+mkdir -p "$work/src/triton9/compat"
+for file in build.cmd status.cmd lab.c xpnpt.c xpnpt.inf xpnpt_ioctl.h xptri.c xpnpt_d3d11.h xpnpt_d3d11.c xpd3d9.cpp xpd3d9.def d3d9test.cpp; do
     perl -pe 's/\r?\n/\r\n/' "$file" > "$work/src/$file"
+done
+for file in tritonDDI9.h tritonDDI9_ff.c tritonDDI9_shader.c tritonDDI9_sm4.h tritonDxbc.c tritonDxbc.h; do
+    perl -pe 's/\r?\n/\r\n/' "triton9/$file" > "$work/src/triton9/$file"
+done
+for file in stdint.h triton_log.h npt_workaround.h; do
+    perl -pe 's/\r?\n/\r\n/' "triton9/compat/$file" > "$work/src/triton9/compat/$file"
 done
 out=$(mktemp -d)/xpnpt.iso
 hdiutil makehybrid -iso -joliet -default-volume-name XPNPT -o "$out" "$work/src"

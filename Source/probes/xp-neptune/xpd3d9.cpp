@@ -54,6 +54,7 @@ static void trace_limited(UINT *counter, UINT limit, const char *format, ...)
 static const char *g_lastApi = "init";
 static UINT g_lastTexW = 0, g_lastTexH = 0, g_lastTexLvls = 0;
 static DWORD g_lastTexFmt = 0, g_lastTexUsage = 0;
+static HANDLE g_scanoutDevHandle = INVALID_HANDLE_VALUE;
 
 extern "C" void xpd3d9_tr9_log(const char *fmt, ...)
 {
@@ -99,6 +100,12 @@ static LONG WINAPI xp_crash_filter(EXCEPTION_POINTERS *ep)
                       ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]);
     }
 #endif
+    /* Close the active scanout device handle so xpnpt.sys restores the XP 2D
+     * desktop immediately instead of hiding the crash dialog behind a frozen frame. */
+    if (g_scanoutDevHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_scanoutDevHandle);
+        g_scanoutDevHandle = INVALID_HANDLE_VALUE;
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -352,9 +359,11 @@ static void fill_device_caps(D3DCAPS9 *c)
                  D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_TEXTURESYSTEMMEMORY;
     c->PrimitiveMiscCaps = D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW |
                            D3DPMISCCAPS_COLORWRITEENABLE | D3DPMISCCAPS_BLENDOP |
-                           D3DPMISCCAPS_SEPARATEALPHABLEND | D3DPMISCCAPS_MASKZ;
+                           D3DPMISCCAPS_SEPARATEALPHABLEND | D3DPMISCCAPS_MASKZ |
+                           D3DPMISCCAPS_TSSARGTEMP;
     c->RasterCaps = D3DPRASTERCAPS_SCISSORTEST | D3DPRASTERCAPS_FOGVERTEX |
-                    D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_ZTEST;
+                    D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_ZTEST |
+                    D3DPRASTERCAPS_MIPMAPLODBIAS | D3DPRASTERCAPS_ANISOTROPY;
     c->ZCmpCaps = 0xFFu;
     c->AlphaCmpCaps = 0xFFu;
     c->SrcBlendCaps = 0x3FFFu;
@@ -377,11 +386,21 @@ static void fill_device_caps(D3DCAPS9 *c)
                             D3DPTADDRESSCAPS_INDEPENDENTUV;
     c->TextureOpCaps = 0xFFFFFFu;
     c->MaxTextureWidth = c->MaxTextureHeight = 4096;
+    c->MaxVolumeExtent = 256;
     c->MaxTextureRepeat = 8192;
     c->MaxTextureAspectRatio = 4096;
     c->MaxPointSize = 64.0f;
+    c->MaxVertexW = 1e10f;
     c->NumSimultaneousRTs = 1;
     c->StencilCaps = 0x1FFu;
+    c->FVFCaps = 8u | D3DFVFCAPS_PSIZE;
+    c->PresentationIntervals = D3DPRESENT_INTERVAL_DEFAULT | D3DPRESENT_INTERVAL_ONE | D3DPRESENT_INTERVAL_IMMEDIATE;
+    c->CursorCaps = D3DCURSORCAPS_COLOR;
+    c->LineCaps = D3DLINECAPS_TEXTURE | D3DLINECAPS_ZTEST | D3DLINECAPS_BLEND |
+                  D3DLINECAPS_ALPHACMP | D3DLINECAPS_FOG;
+    c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET;
+    c->MaxVertexBlendMatrices = 4;
+    c->MaxVertexBlendMatrixIndex = 8;
     c->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 |
                               D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS |
                               D3DVTXPCAPS_LOCALVIEWER;
@@ -2453,6 +2472,7 @@ BOOL XpD3D9Device::InitDirectScanout() {
     }
     scanoutCur = 0;
     directScanout = TRUE;
+    g_scanoutDevHandle = npt.dev;
     trace_adapter("DirectScanout enabled %ux%u res=(%lu,%lu) stride=%lu off=%lu\n",
                   width, height, scanoutResId[0], scanoutResId[1],
                   scanoutStride[0], scanoutOffset[0]);
@@ -2462,6 +2482,7 @@ BOOL XpD3D9Device::InitDirectScanout() {
 void XpD3D9Device::ReleaseDirectScanout() {
     BOOL hadAny = directScanout || scanoutTex[0] || scanoutTex[1] || scanoutResId[0] || scanoutResId[1];
     directScanout = FALSE;
+    if (g_scanoutDevHandle == npt.dev) g_scanoutDevHandle = INVALID_HANDLE_VALUE;
     if (!hadAny) return;
     for (UINT i = 0; i < 2; ++i) {
         if (scanoutTex[i]) {

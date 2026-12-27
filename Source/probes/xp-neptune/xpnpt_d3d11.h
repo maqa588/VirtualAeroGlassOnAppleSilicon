@@ -169,7 +169,7 @@ BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG mips,
                              ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
                              ULONG cpu_access, ULONGLONG *out_id);
 BOOL npt11_create_cube(NPT11_CLIENT *c, ULONG edge, ULONG mips, ULONG format,
-                       ULONGLONG *out_id);
+                       ULONG bind_flags, ULONGLONG *out_id);
 BOOL npt11_create_tex3d(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG d, ULONG mips,
                         ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
                         ULONG cpu_access, ULONG misc_flags, ULONGLONG *out_id);
@@ -177,6 +177,8 @@ BOOL npt11_create_srv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
 BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
 BOOL npt11_create_rtv_mip(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
                           ULONG mip_slice, ULONGLONG *out_id);
+BOOL npt11_create_rtv_cube_face(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
+                                ULONG mip_slice, ULONG face, ULONGLONG *out_id);
 BOOL npt11_create_dsv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
 BOOL npt11_create_sampler(NPT11_CLIENT *c, const NPT11_SAMPLER_DESC *desc,
                           ULONGLONG *out_id);

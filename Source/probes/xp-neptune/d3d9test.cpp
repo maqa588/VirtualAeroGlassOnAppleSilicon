@@ -214,20 +214,32 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
         0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00, 0xffff00ff, 0xff00ffff
     };
     static const WORD colors565[6] = { 0xf800, 0x07e0, 0x001f, 0xffe0, 0xf81f, 0x07ff };
-    const bool compressed = format != D3DFMT_A8R8G8B8;
+    const bool renderTarget = format == D3DFMT_R32F;
+    const bool compressed = format == D3DFMT_DXT1 || format == D3DFMT_DXT3;
     IDirect3DCubeTexture9 *cube = NULL;
-    HRESULT hr = dev->CreateCubeTexture(8, 4, 0, format, D3DPOOL_MANAGED, &cube, NULL);
+    HRESULT hr = dev->CreateCubeTexture(8, 4, renderTarget ? D3DUSAGE_RENDERTARGET : 0,
+        format, renderTarget ? D3DPOOL_DEFAULT : D3DPOOL_MANAGED, &cube, NULL);
     if (FAILED(hr) || !cube) {
         printf("Cube format %08lx CreateCubeTexture = %08lx\n", (DWORD)format, (DWORD)hr);
         return false;
     }
     bool ok = true;
+    IDirect3DSurface9 *savedRT = NULL;
+    if (renderTarget) ok = SUCCEEDED(dev->GetRenderTarget(0, &savedRT)) && savedRT;
     for (UINT face = 0; face < 6 && ok; ++face) {
         IDirect3DSurface9 *surface = NULL;
         D3DLOCKED_RECT lock;
         hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 3, &surface);
-        if (SUCCEEDED(hr)) hr = surface->LockRect(&lock, NULL, 0);
-        if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(hr) && renderTarget) {
+            hr = dev->SetRenderTarget(0, surface);
+            if (SUCCEEDED(hr)) {
+                const D3DCOLOR color = 0xff000000u | ((face + 1) * 32u << 16);
+                hr = dev->Clear(0, NULL, D3DCLEAR_TARGET, color, 1.0f, 0);
+            }
+        } else if (SUCCEEDED(hr)) {
+            hr = surface->LockRect(&lock, NULL, 0);
+        }
+        if (SUCCEEDED(hr) && !renderTarget) {
             BYTE *data = (BYTE *)lock.pBits;
             if (compressed) {
                 const UINT alpha = format == D3DFMT_DXT3 ? 8 : 0;
@@ -241,6 +253,15 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
         }
         if (surface) surface->Release();
         ok = SUCCEEDED(hr);
+    }
+    if (savedRT) {
+        ok = SUCCEEDED(dev->SetRenderTarget(0, savedRT)) && ok;
+        savedRT->Release();
+    }
+    if (renderTarget) {
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_POINT);
     }
     dev->SetVertexShader(NULL);
     dev->SetPixelShader(NULL);
@@ -279,10 +300,11 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     ok = SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) && ok;
     for (UINT face = 0; face < 6 && ok; ++face) {
         int r = 0, g = 0, b = 0;
+        const DWORD color = renderTarget ? (face + 1) * 32u << 16 : colors[face];
         ok = sample_bb(dev, 64 + (face % 3) * 112, 64 + (face / 3) * 112, &r, &g, &b) &&
-             abs(r - (int)((colors[face] >> 16) & 255)) <= 4 &&
-             abs(g - (int)((colors[face] >> 8) & 255)) <= 4 &&
-             abs(b - (int)(colors[face] & 255)) <= 4;
+             abs(r - (int)((color >> 16) & 255)) <= 4 &&
+             abs(g - (int)((color >> 8) & 255)) <= 4 &&
+             abs(b - (int)(color & 255)) <= 4;
         if (!ok) printf("Cube format %08lx face %u: (%d,%d,%d)\n", (DWORD)format, face, r, g, b);
     }
     dev->SetTexture(0, NULL);
@@ -1350,7 +1372,13 @@ int main(int argc, char **argv) {
            (DWORD)depthTextureCaps, (DWORD)depthTextureCreate, (DWORD)depthSurfaceCaps,
            ok17 ? "PASS" : "FAIL");
     passed += (ok17 ? 1 : 0);
-    printf("SUMMARY: %d/17 PASS\n", passed);
+
+    const HRESULT cubeRtCaps = d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+        D3DUSAGE_RENDERTARGET, D3DRTYPE_CUBETEXTURE, D3DFMT_R32F);
+    const bool ok18 = cubeRtCaps == D3D_OK && test_cube(dev, D3DFMT_R32F);
+    printf("Test18(R32F-CubeRT): query=0x%08lx %s\n", (DWORD)cubeRtCaps, ok18 ? "PASS" : "FAIL");
+    passed += (ok18 ? 1 : 0);
+    printf("SUMMARY: %d/18 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1374,5 +1402,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 17) ? 0 : 5;
+    return (passed == 18) ? 0 : 5;
 }

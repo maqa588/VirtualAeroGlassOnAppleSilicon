@@ -672,10 +672,10 @@ BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips
 }
 
 BOOL npt11_create_cube(NPT11_CLIENT *c, ULONG edge, ULONG mips, ULONG format,
-                       ULONGLONG *out_id)
+                       ULONG bind_flags, ULONGLONG *out_id)
 {
     return create_tex2d_array(c, edge, edge, mips, format, NPT11_USAGE_DEFAULT,
-                              NPT11_BIND_SHADER_RESOURCE, 0, 6, 4, out_id);
+                              bind_flags, 0, 6, 4, out_id);
 }
 
 BOOL npt11_create_tex3d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG d_px,
@@ -751,6 +751,26 @@ BOOL npt11_create_rtv_mip(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
 BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id)
 {
     return npt11_create_rtv_mip(c, tex_id, 0UL, 0UL, out_id);
+}
+
+BOOL npt11_create_rtv_cube_face(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
+                                ULONG mip_slice, ULONG face, ULONGLONG *out_id)
+{
+    unsigned char buf[128];
+    WRITER w;
+    ULONGLONG id = alloc_id(c);
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_DEV, 6), NPT_CMD_FLAG_REPLY, c->dev_id);
+    w_u64(&w, tex_id);
+    w_ptr(&w, 1);
+    w_u32(&w, dxgi_fmt);
+    w_u32(&w, 5UL); /* D3D11_RTV_DIMENSION_TEXTURE2DARRAY */
+    w_u32(&w, mip_slice);
+    w_u32(&w, face);
+    w_u32(&w, 1UL); /* ArraySize */
+    w_u64(&w, id);
+    if (!ring_sync_hr(c, &w)) return FALSE;
+    *out_id = id;
+    return TRUE;
 }
 
 BOOL npt11_create_sampler(NPT11_CLIENT *c, const NPT11_SAMPLER_DESC *d,

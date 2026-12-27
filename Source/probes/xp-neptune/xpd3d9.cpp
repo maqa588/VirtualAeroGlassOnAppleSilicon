@@ -395,9 +395,11 @@ static void convert_tex_row(UINT convKind, UINT w, const BYTE *s, BYTE *d)
     }
 }
 
-static BOOL supports_cube_format(D3DFORMAT format)
+static BOOL supports_cube_format(D3DFORMAT format, DWORD usage)
 {
-    return format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 ||
+    if (usage == D3DUSAGE_RENDERTARGET) return format == D3DFMT_R32F;
+    if (usage) return FALSE;
+    return format == D3DFMT_R32F || format == D3DFMT_A8R8G8B8 || format == D3DFMT_X8R8G8B8 ||
            format == D3DFMT_DXT1 || format == D3DFMT_DXT3;
 }
 
@@ -877,7 +879,7 @@ public:
     XpTexFmtInfo fi;
     ULONGLONG texId;
     ULONGLONG srvId;
-    ULONGLONG rtvIds[XP_MAX_MIPS];
+    ULONGLONG rtvIds[6 * XP_MAX_MIPS];
     BYTE *mipData[6 * XP_MAX_MIPS];
     UINT mipW[XP_MAX_MIPS];
     UINT mipH[XP_MAX_MIPS];
@@ -899,7 +901,7 @@ public:
         if (faces == 6) return static_cast<IDirect3DCubeTexture9 *>(this);
         return static_cast<IDirect3DTexture9 *>(this);
     }
-    ULONGLONG EnsureRtv(UINT lvl);
+    ULONGLONG EnsureRtv(UINT lvl, UINT face = 0);
 
     STDMETHOD(QueryInterface)(REFIID riid, void **ppv) {
         if (!ppv) return E_POINTER;
@@ -1015,7 +1017,7 @@ public:
     ~XpTexSurface() {
         if (ownerTex) ownerTex->Release();
     }
-    ULONGLONG GetRtv() { return ownerTex ? ownerTex->EnsureRtv(mipLevel) : 0; }
+    ULONGLONG GetRtv() { return ownerTex ? ownerTex->EnsureRtv(mipLevel, face) : 0; }
     UINT GetW() { return ownerTex ? ownerTex->mipW[mipLevel] : 0; }
     UINT GetH() { return ownerTex ? ownerTex->mipH[mipLevel] : 0; }
     BYTE *GetCpuPixels(UINT *outPitch, UINT *outW, UINT *outH, XpTexFmtInfo *outFi) {
@@ -1408,21 +1410,27 @@ public:
     }
     STDMETHOD(CreateCubeTexture)(UINT edge, UINT levels, DWORD usage, D3DFORMAT format,
                                   D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared) {
+        g_lastApi = "CreateCubeTexture";
         if (!out) return D3DERR_INVALIDCALL;
         *out = NULL;
         if (!edge || edge > 4096 || (edge & (edge - 1)) || levels > calc_mip_count(edge, edge, 0))
             return D3DERR_INVALIDCALL;
-        if (usage || shared || (pool != D3DPOOL_MANAGED && pool != D3DPOOL_DEFAULT) ||
-            !supports_cube_format(format)) {
+        if (shared || (pool != D3DPOOL_MANAGED && pool != D3DPOOL_DEFAULT) ||
+            ((usage & D3DUSAGE_RENDERTARGET) && pool != D3DPOOL_DEFAULT) ||
+            !supports_cube_format(format, usage)) {
             trace_limited(&traceNotImplCount, 12, "CreateCubeTexture NOTAVAIL edge=%u usage=0x%lx fmt=%u\n",
                           edge, usage, (unsigned)format);
             return D3DERR_NOTAVAILABLE;
         }
         XpTexture *tex = new XpTexture(this, edge, edge, levels, usage, format, pool, 6);
-        if (!tex->srvId) {
-            trace_limited(&traceNotImplCount, 12, "CreateCubeTexture FAIL edge=%u fmt=%u\n", edge, (unsigned)format);
+        if (!tex->srvId || ((usage & D3DUSAGE_RENDERTARGET) && !tex->EnsureRtv(0))) {
+            trace_limited(&traceNotImplCount, 12, "CreateCubeTexture FAIL edge=%u usage=0x%lx fmt=%u\n",
+                          edge, usage, (unsigned)format);
             delete tex; return D3DERR_NOTAVAILABLE;
         }
+        if (usage & D3DUSAGE_RENDERTARGET)
+            trace_adapter("CreateCubeTexture OK edge=%u lvls=%u usage=0x%lx fmt=%u\n",
+                          edge, tex->levels, usage, (unsigned)format);
         *out = static_cast<IDirect3DCubeTexture9 *>(tex);
         return D3D_OK;
     }
@@ -2234,7 +2242,7 @@ XpTexture::XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFOR
         if (!npt11_create_tex3d(&dev->npt, w, h, depth, levels, fi.dxgi, NPT11_USAGE_DEFAULT, bind, 0, 0, &texId))
             return;
     } else if (faces == 6) {
-        if (!npt11_create_cube(&dev->npt, w, levels, fi.dxgi, &texId)) return;
+        if (!npt11_create_cube(&dev->npt, w, levels, fi.dxgi, bind, &texId)) return;
     } else if (!npt11_create_tex2d_mips(&dev->npt, w, h, levels, fi.dxgi, NPT11_USAGE_DEFAULT, bind, 0, &texId))
         return;
     if (!npt11_create_srv(&dev->npt, texId, &srvId)) {
@@ -2266,7 +2274,7 @@ XpTexture::XpTexture(XpD3D9Device *d, UINT w, UINT h, UINT lvls, DWORD u, D3DFOR
 }
 
 XpTexture::~XpTexture() {
-    for (UINT i = 0; i < levels; ++i) {
+    for (UINT i = 0; i < faces * levels; ++i) {
         if (rtvIds[i]) npt11_release(&dev->npt, rtvIds[i]);
     }
     for (UINT i = 0; i < faces * levels; ++i) {
@@ -2276,12 +2284,16 @@ XpTexture::~XpTexture() {
     if (texId) npt11_release(&dev->npt, texId);
 }
 
-ULONGLONG XpTexture::EnsureRtv(UINT lvl) {
-    if (lvl >= levels || !texId || !(usage & D3DUSAGE_RENDERTARGET)) return 0;
-    if (!rtvIds[lvl]) {
-        npt11_create_rtv_mip(&dev->npt, texId, (lvl == 0) ? 0UL : fi.dxgi, lvl, &rtvIds[lvl]);
+ULONGLONG XpTexture::EnsureRtv(UINT lvl, UINT face) {
+    if (lvl >= levels || face >= faces || !texId || !(usage & D3DUSAGE_RENDERTARGET)) return 0;
+    ULONGLONG &view = rtvIds[face * levels + lvl];
+    if (!view) {
+        if (faces == 6)
+            npt11_create_rtv_cube_face(&dev->npt, texId, fi.dxgi, lvl, face, &view);
+        else
+            npt11_create_rtv_mip(&dev->npt, texId, (lvl == 0) ? 0UL : fi.dxgi, lvl, &view);
     }
-    return rtvIds[lvl];
+    return view;
 }
 
 BOOL XpTexture::FlushDirtyMips() {
@@ -2394,13 +2406,17 @@ STDMETHODIMP XpTexture::GetCubeMapSurface(D3DCUBEMAP_FACES face, UINT lvl, IDire
     if (!surface) return D3DERR_INVALIDCALL;
     *surface = NULL;
     if (faces != 6 || (UINT)face >= faces || lvl >= levels) return D3DERR_INVALIDCALL;
+    if ((usage & D3DUSAGE_RENDERTARGET) && !EnsureRtv(lvl, (UINT)face)) {
+        trace_adapter("GetCubeMapSurface FAIL face=%u mip=%u fmt=%u\n", (UINT)face, lvl, (unsigned)fmt);
+        return D3DERR_NOTAVAILABLE;
+    }
     *surface = new XpTexSurface(dev, this, lvl, (UINT)face);
     return D3D_OK;
 }
 
 STDMETHODIMP XpTexture::LockRect(D3DCUBEMAP_FACES face, UINT lvl, D3DLOCKED_RECT *locked,
                                 const RECT *rect, DWORD flags) {
-    if (!locked || faces != 6 || (UINT)face >= faces || lvl >= levels)
+    if (!locked || faces != 6 || (UINT)face >= faces || lvl >= levels || (usage & D3DUSAGE_RENDERTARGET))
         return D3DERR_INVALIDCALL;
     const UINT sub = (UINT)face * levels + lvl;
     if (faceLocked[sub]) return D3DERR_INVALIDCALL;
@@ -4023,10 +4039,11 @@ public:
     }
     STDMETHOD(CheckDeviceFormat)(UINT, D3DDEVTYPE, D3DFORMAT adapter, DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT fmt) {
         HRESULT result = D3D_OK;
-        if (resource == D3DRTYPE_CUBETEXTURE &&
-            ((usage & ~(DWORD)(D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP)) ||
-             !supports_cube_format(fmt))) {
-            result = D3DERR_NOTAVAILABLE;
+        if (resource == D3DRTYPE_CUBETEXTURE) {
+            const DWORD queryFlags = D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP;
+            if (!supports_cube_format(fmt, usage & ~queryFlags) ||
+                (fmt == D3DFMT_R32F && (usage & D3DUSAGE_QUERY_FILTER)))
+                result = D3DERR_NOTAVAILABLE;
         } else if (resource == D3DRTYPE_TEXTURE || resource == D3DRTYPE_VOLUMETEXTURE) {
             // Depth-stencil surfaces have a DSV path, but textures cannot be sampled as depth.
             XpTexFmtInfo tmp;

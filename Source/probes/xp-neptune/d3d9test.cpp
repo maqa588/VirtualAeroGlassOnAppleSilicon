@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: MIT
-// Standard <d3d9.h> XP SP3 test app exercising the local d3d9.dll:
-//   Test 1: Fixed-function transformed XYZRHW | DIFFUSE triangle (DrawPrimitiveUP)
+// Standard <d3d9.h> XP SP3 test suite exercising local d3d9.dll:
+//   Test 1: Fixed-function transformed XYZRHW | DIFFUSE (DrawPrimitiveUP)
 //   Test 2: Fixed-function 3D XYZ | DIFFUSE + WVP + VB + Z-buffer occlusion
-//   Test 3: Programmable D3D9 vs_2_0 / ps_2_0 shaders via Triton translator + constants
+//   Test 3: Programmable SM2.0 vs_2_0 / ps_2_0 via Triton + PS constant tint
+//   Test 4: 2D Texture + FF MODULATE + Point sampler + TRIANGLEFAN expansion
+//   Test 5: Alpha Blend + Alpha Test + Scissor Rect
+//   Test 6: Render-To-Texture (RTT) + IndexBuffer + DrawIndexedPrimitive
+//   Test 7: Fixed-Function Directional Lighting + Material + Normals
+//   Test 8: Programmable SM3.0 vs_3_0 / ps_3_0 texld + constant tint
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <d3d9.h>
+#include <d3d9types.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,37 +24,65 @@ typedef IDirect3D9 *(WINAPI *PFN_Direct3DCreate9)(UINT);
 #define WIN_W 384
 #define WIN_H 384
 
-struct VtxRhw { float x, y, z, rhw; DWORD color; };
-struct Vtx3D  { float x, y, z; DWORD color; };
+struct VtxRhw    { float x, y, z, rhw; DWORD color; };
+struct VtxRhwTex { float x, y, z, rhw; DWORD color; float u, v; };
+struct Vtx3D     { float x, y, z; DWORD color; };
+struct Vtx3DNorm { float x, y, z; float nx, ny, nz; };
+struct Vtx3DTex  { float x, y, z; float u, v; };
 
-/* Standard D3D9 SM2.0 vertex shader:
- *   vs_2_0
- *   dcl_position v0
- *   dcl_color0   v1
- *   add oPos, v0, c0
- *   mov oD0, v1
- */
+/* Helper macros for clean, exact D3D9 shader token streams */
+#define D9_REG(type, num) \
+    (0x80000000u | \
+     (((DWORD)(type) << D3DSP_REGTYPE_SHIFT) & D3DSP_REGTYPE_MASK) | \
+     (((DWORD)(type) << D3DSP_REGTYPE_SHIFT2) & D3DSP_REGTYPE_MASK2) | \
+     ((DWORD)(num) & D3DSP_REGNUM_MASK))
+#define D9_DST(type, num, mask) (D9_REG(type, num) | (((DWORD)(mask) & 0xFu) << 16))
+#define D9_SRC(type, num)       (D9_REG(type, num) | D3DVS_NOSWIZZLE)
+#define D9_OP(op, len)          ((DWORD)(op) | (((DWORD)(len) & 0xFu) << D3DSI_INSTLENGTH_SHIFT))
+#define D9_DCL_USAGE(u, idx)    (0x80000000u | ((DWORD)(u) & D3DSP_DCL_USAGE_MASK) | \
+                                 (((DWORD)(idx) << D3DSP_DCL_USAGEINDEX_SHIFT) & D3DSP_DCL_USAGEINDEX_MASK))
+#define D9_DCL_TEX(tt)          (0x80000000u | (DWORD)(tt))
+
+/* SM2.0 VS: add oPos, v0, c0; mov oD0, v1 */
 static const DWORD kVS20_PassOffset[] = {
-    0xFFFE0200u,
-    0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl_position v0 */
-    0x0200001Fu, 0x8000000Au, 0x900F0001u, /* dcl_color0   v1 */
-    0x03000002u, 0xC00F0000u, 0x90E40000u, 0xA0E40000u, /* add oPos, v0, c0 */
-    0x02000001u, 0xD00F0000u, 0x90E40001u, /* mov oD0, v1 */
-    0x0000FFFFu
+    D3DVS_VERSION(2, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_COLOR, 0),    D9_DST(D3DSPR_INPUT, 1, 0xF),
+    D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_RASTOUT, D3DSRO_POSITION, 0xF), D9_SRC(D3DSPR_INPUT, 0), D9_SRC(D3DSPR_CONST, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_ATTROUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 1),
+    D3DVS_END()
 };
 
-/* Standard D3D9 SM2.0 pixel shader:
- *   ps_2_0
- *   dcl v0
- *   mul r0, v0, c0
- *   mov oC0, r0
- */
+/* SM2.0 PS: mul r0, v0, c0; mov oC0, r0 */
 static const DWORD kPS20_Tint[] = {
-    0xFFFF0200u,
-    0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl v0 */
-    0x03000005u, 0x800F0000u, 0x90E40000u, 0xA0E40000u, /* mul r0, v0, c0 */
-    0x02000001u, 0x800F0800u, 0x80E40000u, /* mov oC0, r0 */
-    0x0000FFFFu
+    D3DPS_VERSION(2, 0),
+    D9_OP(D3DSIO_DCL, 2), 0x80000000u, D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_MUL, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0), D9_SRC(D3DSPR_CONST, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+    D3DPS_END()
+};
+
+/* SM3.0 VS: dcl_position v0; dcl_texcoord0 v1; dcl_position o0; dcl_texcoord0 o1; mov o0, v0; mov o1, v1 */
+static const DWORD kVS30_Tex[] = {
+    D3DVS_VERSION(3, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT,  0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT,  1, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_OUTPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_OUTPUT, 1, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_OUTPUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_OUTPUT, 1, 0xF), D9_SRC(D3DSPR_INPUT, 1),
+    D3DVS_END()
+};
+
+/* SM3.0 PS: dcl_texcoord0 v0; dcl_2d s0; texld r0, v0, s0; mul r0, r0, c0; mov oC0, r0 */
+static const DWORD kPS30_TexTint[] = {
+    D3DPS_VERSION(3, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_TEX(D3DSTT_2D),                  D9_DST(D3DSPR_SAMPLER, 0, 0xF),
+    D9_OP(D3DSIO_TEX, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0), D9_SRC(D3DSPR_SAMPLER, 0),
+    D9_OP(D3DSIO_MUL, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),  D9_SRC(D3DSPR_CONST, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+    D3DPS_END()
 };
 
 static void set_identity(D3DMATRIX *m) {
@@ -66,6 +100,26 @@ static bool sample_bb(IDirect3DDevice9 *dev, int x, int y, int *r, int *g, int *
     bb->UnlockRect();
     bb->Release();
     return true;
+}
+
+static IDirect3DTexture9 *make_quad_tex(IDirect3DDevice9 *dev) {
+    IDirect3DTexture9 *tex = NULL;
+    if (FAILED(dev->CreateTexture(64, 64, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, NULL)) || !tex)
+        return NULL;
+    D3DLOCKED_RECT lr;
+    if (SUCCEEDED(tex->LockRect(0, &lr, NULL, 0))) {
+        for (int y = 0; y < 64; ++y) {
+            DWORD *row = (DWORD *)((unsigned char *)lr.pBits + y * lr.Pitch);
+            for (int x = 0; x < 64; ++x) {
+                if (y < 32 && x < 32)      row[x] = 0xFFFF0000u; /* TL: Red */
+                else if (y < 32)           row[x] = 0xFF00FF00u; /* TR: Green */
+                else if (x < 32)           row[x] = 0xFF0000FFu; /* BL: Blue */
+                else                       row[x] = 0xFFFFFF00u; /* BR: Yellow */
+            }
+        }
+        tex->UnlockRect(0);
+    }
+    return tex;
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -104,7 +158,7 @@ int main(int argc, char **argv) {
     RECT wr = { 0, 0, WIN_W, WIN_H };
     AdjustWindowRect(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE);
     HWND hwnd = CreateWindowA("XpD3D9TestCls",
-                              "XP D3D9 (Triton -> Neptune -> Metal)",
+                              "XP D3D9.0c (Triton -> Neptune -> Metal)",
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                               40, 20, wr.right - wr.left, wr.bottom - wr.top,
                               NULL, NULL, wc.hInstance, NULL);
@@ -131,6 +185,9 @@ int main(int argc, char **argv) {
     dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     dev->SetRenderState(D3DRS_LIGHTING, FALSE);
 
+    int r=0, g=0, b=0, r2=0, g2=0, b2=0, r3=0, g3=0, b3=0, r4=0, g4=0, b4=0;
+    D3DMATRIX id; set_identity(&id);
+
     /* ---- Test 1: Fixed-function transformed XYZRHW | DIFFUSE ---- */
     static const VtxRhw v1[3] = {
         { 192.0f,  42.0f, 0.5f, 1.0f, 0xFFFF0000u },
@@ -144,7 +201,6 @@ int main(int argc, char **argv) {
     dev->EndScene();
     dev->Present(NULL, NULL, NULL, NULL);
 
-    int r=0, g=0, b=0, r2=0, g2=0, b2=0, r3=0, g3=0, b3=0;
     sample_bb(dev, 8, 8, &r, &g, &b);
     sample_bb(dev, 192, 95, &r2, &g2, &b2);
     sample_bb(dev, 290, 300, &r3, &g3, &b3);
@@ -153,7 +209,6 @@ int main(int argc, char **argv) {
            r, g, b, r2, g2, b2, r3, g3, b3, ok1 ? "PASS" : "FAIL");
 
     /* ---- Test 2: FF 3D + WVP + VB + Z-buffer occlusion ---- */
-    D3DMATRIX id; set_identity(&id);
     dev->SetTransform(D3DTS_WORLD, &id);
     dev->SetTransform(D3DTS_VIEW, &id);
     dev->SetTransform(D3DTS_PROJECTION, &id);
@@ -161,7 +216,6 @@ int main(int argc, char **argv) {
     dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
     dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
 
-    /* Draw near GREEN triangle (z=0.3) FIRST, then far RED quad (z=0.8) SECOND */
     Vtx3D v2[9] = {
         {  0.00f,  0.60f, 0.3f, 0xFF00FF00u },
         {  0.55f, -0.50f, 0.3f, 0xFF00FF00u },
@@ -188,18 +242,18 @@ int main(int argc, char **argv) {
     dev->EndScene();
     dev->Present(NULL, NULL, NULL, NULL);
 
-    sample_bb(dev, 192, 192, &r, &g, &b);   /* center: near GREEN wins Z-test */
-    sample_bb(dev, 50, 50, &r2, &g2, &b2);  /* outer: far RED visible */
+    sample_bb(dev, 192, 192, &r, &g, &b);
+    sample_bb(dev, 50, 50, &r2, &g2, &b2);
     bool ok2 = (g > 180 && r < 40) && (r2 > 180 && g2 < 40);
     printf("Test2(FF-3D+VB+ZBuf): center=(%d,%d,%d) outer=(%d,%d,%d) %s\n",
            r, g, b, r2, g2, b2, ok2 ? "PASS" : "FAIL");
     if (vb) vb->Release();
 
     /* ---- Test 3: Programmable SM2.0 VS/PS via Triton translator ---- */
-    IDirect3DVertexShader9 *vs = NULL;
-    IDirect3DPixelShader9 *ps = NULL;
-    hr = dev->CreateVertexShader(kVS20_PassOffset, &vs);
-    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader(kPS20_Tint, &ps);
+    IDirect3DVertexShader9 *vs2 = NULL;
+    IDirect3DPixelShader9 *ps2 = NULL;
+    hr = dev->CreateVertexShader(kVS20_PassOffset, &vs2);
+    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader(kPS20_Tint, &ps2);
 
     static const Vtx3D v3[3] = {
         {  0.00f,  0.78f, 0.5f, 0xFFFF0000u },
@@ -212,8 +266,8 @@ int main(int argc, char **argv) {
     dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF142448u, 1.0f, 0);
     dev->BeginScene();
     dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
-    dev->SetVertexShader(vs);
-    dev->SetPixelShader(ps);
+    dev->SetVertexShader(vs2);
+    dev->SetPixelShader(ps2);
     dev->SetVertexShaderConstantF(0, vsOff, 1);
     dev->SetPixelShaderConstantF(0, psTint, 1);
     dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, v3, sizeof(Vtx3D));
@@ -223,15 +277,255 @@ int main(int argc, char **argv) {
     sample_bb(dev, 8, 8, &r, &g, &b);
     sample_bb(dev, 192, 95, &r2, &g2, &b2);
     sample_bb(dev, 285, 300, &r3, &g3, &b3);
-    int r4=0, g4=0, b4=0;
     sample_bb(dev, 99, 300, &r4, &g4, &b4);
-    bool ok3 = (vs && ps) &&
+    bool ok3 = (vs2 && ps2) &&
                (b > r + 30 && b > 50) &&
                (r2 > 160 && r2 > g2 + 80) &&
                (g3 > 140 && g3 > r3 + 60) &&
                (b4 > 160 && b4 > r4 + 80);
     printf("Test3(SM2.0-VS/PS): bg=(%d,%d,%d) top=(%d,%d,%d) br=(%d,%d,%d) bl=(%d,%d,%d) %s\n",
            r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4, ok3 ? "PASS" : "FAIL");
+    dev->SetVertexShader(NULL);
+    dev->SetPixelShader(NULL);
+
+    /* ---- Test 4: 2D Texture + FF MODULATE + Point Sampler + TRIANGLEFAN ---- */
+    IDirect3DTexture9 *quadTex = make_quad_tex(dev);
+    static const VtxRhwTex v4[4] = {
+        {  32.0f,  32.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f },
+        { 352.0f,  32.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f },
+        { 352.0f, 352.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f },
+        {  32.0f, 352.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f },
+    };
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetTexture(0, quadTex);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+    dev->BeginScene();
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v4, sizeof(VtxRhwTex));
+    dev->EndScene();
+    dev->Present(NULL, NULL, NULL, NULL);
+
+    sample_bb(dev, 112, 112, &r, &g, &b);   /* TL: Red */
+    sample_bb(dev, 272, 112, &r2, &g2, &b2);/* TR: Green */
+    sample_bb(dev, 112, 272, &r3, &g3, &b3);/* BL: Blue */
+    sample_bb(dev, 272, 272, &r4, &g4, &b4);/* BR: Yellow */
+    bool ok4 = quadTex &&
+               (r > 200 && g < 30 && b < 30) &&
+               (g2 > 200 && r2 < 30 && b2 < 30) &&
+               (b3 > 200 && r3 < 30 && g3 < 30) &&
+               (r4 > 200 && g4 > 200 && b4 < 30);
+    printf("Test4(Tex2D+FF+Fan): tl=(%d,%d,%d) tr=(%d,%d,%d) bl=(%d,%d,%d) br=(%d,%d,%d) %s\n",
+           r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4, ok4 ? "PASS" : "FAIL");
+    dev->SetTexture(0, NULL);
+
+    /* ---- Test 5: Alpha Blend + Alpha Test + Scissor Rect ---- */
+    IDirect3DStateBlock9 *sb = NULL;
+    dev->CreateStateBlock(D3DSBT_ALL, &sb);
+
+    static const VtxRhw v5_blend[4] = {
+        {   0.0f,   0.0f, 0.5f, 1.0f, 0x80FF0000u },
+        { 384.0f,   0.0f, 0.5f, 1.0f, 0x80FF0000u },
+        { 384.0f, 384.0f, 0.5f, 1.0f, 0x80FF0000u },
+        {   0.0f, 384.0f, 0.5f, 1.0f, 0x80FF0000u },
+    };
+    static const VtxRhw v5_pass[4] = {
+        { 128.0f, 160.0f, 0.5f, 1.0f, 0xC800FF00u }, /* alpha=200 > 128: PASS */
+        { 192.0f, 160.0f, 0.5f, 1.0f, 0xC800FF00u },
+        { 192.0f, 224.0f, 0.5f, 1.0f, 0xC800FF00u },
+        { 128.0f, 224.0f, 0.5f, 1.0f, 0xC800FF00u },
+    };
+    static const VtxRhw v5_fail[4] = {
+        { 192.0f, 160.0f, 0.5f, 1.0f, 0x4000FF00u }, /* alpha=64 <= 128: DISCARD */
+        { 256.0f, 160.0f, 0.5f, 1.0f, 0x4000FF00u },
+        { 256.0f, 224.0f, 0.5f, 1.0f, 0x4000FF00u },
+        { 192.0f, 224.0f, 0.5f, 1.0f, 0x4000FF00u },
+    };
+    RECT sc = { 96, 96, 288, 288 };
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000080u, 1.0f, 0);
+    dev->BeginScene();
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    dev->SetScissorRect(&sc);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v5_blend, sizeof(VtxRhw));
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+    dev->SetRenderState(D3DRS_ALPHAREF, 128);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v5_pass, sizeof(VtxRhw));
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v5_fail, sizeof(VtxRhw));
+    dev->EndScene();
+    dev->Present(NULL, NULL, NULL, NULL);
+
+    sample_bb(dev, 32, 32, &r, &g, &b);     /* outside scissor: pure blue (0,0,128) */
+    sample_bb(dev, 112, 112, &r2, &g2, &b2);/* inside scissor: blended purple (~128,0,64) */
+    sample_bb(dev, 160, 192, &r3, &g3, &b3);/* alpha test pass: green (0,255,0) */
+    sample_bb(dev, 224, 192, &r4, &g4, &b4);/* alpha test fail: stays purple (~128,0,64) */
+    bool ok5 = (r < 20 && g < 20 && b > 100) &&
+               (r2 > 95 && r2 < 165 && b2 > 40 && b2 < 95) &&
+               (g3 > 200 && r3 < 30) &&
+               (r4 > 95 && g4 < 30 && b4 > 40);
+    printf("Test5(Blend+ATest+Scissor): out=(%d,%d,%d) in=(%d,%d,%d) pass=(%d,%d,%d) disc=(%d,%d,%d) %s\n",
+           r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4, ok5 ? "PASS" : "FAIL");
+    if (sb) { sb->Apply(); sb->Release(); }
+
+    /* ---- Test 6: Render-To-Texture + IndexBuffer + DrawIndexedPrimitive ---- */
+    IDirect3DTexture9 *rttTex = NULL;
+    IDirect3DSurface9 *rttSurf = NULL, *bbSurf = NULL;
+    IDirect3DVertexBuffer9 *vb6 = NULL;
+    IDirect3DIndexBuffer9 *ib6 = NULL;
+    dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bbSurf);
+    hr = dev->CreateTexture(128, 128, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                            D3DPOOL_DEFAULT, &rttTex, NULL);
+    bool ok6 = false;
+    if (SUCCEEDED(hr) && rttTex && SUCCEEDED(rttTex->GetSurfaceLevel(0, &rttSurf))) {
+        static const VtxRhw rttTri[3] = {
+            {  64.0f,  16.0f, 0.5f, 1.0f, 0xFFFFFF00u },
+            { 112.0f, 112.0f, 0.5f, 1.0f, 0xFFFFFF00u },
+            {  16.0f, 112.0f, 0.5f, 1.0f, 0xFFFFFF00u },
+        };
+        dev->SetRenderTarget(0, rttSurf);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF00DCE0u, 1.0f, 0);
+        dev->BeginScene();
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, rttTri, sizeof(VtxRhw));
+        dev->EndScene();
+
+        dev->SetRenderTarget(0, bbSurf);
+        static const VtxRhwTex q6[4] = {
+            {  64.0f,  64.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f },
+            { 320.0f,  64.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f },
+            { 320.0f, 320.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f },
+            {  64.0f, 320.0f, 0.5f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f },
+        };
+        static const WORD i6[6] = { 0, 1, 2, 0, 2, 3 };
+        dev->CreateVertexBuffer(sizeof(q6), 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1, D3DPOOL_DEFAULT, &vb6, NULL);
+        dev->CreateIndexBuffer(sizeof(i6), 0, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ib6, NULL);
+        void *p = NULL;
+        if (vb6 && SUCCEEDED(vb6->Lock(0, 0, &p, 0))) { memcpy(p, q6, sizeof(q6)); vb6->Unlock(); }
+        if (ib6 && SUCCEEDED(ib6->Lock(0, 0, &p, 0))) { memcpy(p, i6, sizeof(i6)); ib6->Unlock(); }
+
+        dev->SetTexture(0, rttTex);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF141414u, 1.0f, 0);
+        dev->BeginScene();
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        dev->SetStreamSource(0, vb6, 0, sizeof(VtxRhwTex));
+        dev->SetIndices(ib6);
+        dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2);
+        dev->EndScene();
+        dev->Present(NULL, NULL, NULL, NULL);
+        dev->SetTexture(0, NULL);
+
+        sample_bb(dev, 16, 16, &r, &g, &b);     /* bg dark gray */
+        sample_bb(dev, 80, 80, &r2, &g2, &b2);  /* RTT corner: cyan */
+        sample_bb(dev, 192, 200, &r3, &g3, &b3);/* RTT center: yellow */
+        ok6 = (r < 40 && g < 40 && b < 40) &&
+              (r2 < 30 && g2 > 180 && b2 > 180) &&
+              (r3 > 200 && g3 > 200 && b3 < 30);
+    }
+    printf("Test6(RTT+IB+DIP): bg=(%d,%d,%d) corner=(%d,%d,%d) center=(%d,%d,%d) %s\n",
+           r, g, b, r2, g2, b2, r3, g3, b3, ok6 ? "PASS" : "FAIL");
+    if (ib6) ib6->Release();
+    if (vb6) vb6->Release();
+    if (rttSurf) rttSurf->Release();
+    if (rttTex) rttTex->Release();
+    if (bbSurf) bbSurf->Release();
+
+    /* ---- Test 7: Fixed-Function Directional Lighting ---- */
+    D3DMATERIAL9 mat;
+    memset(&mat, 0, sizeof(mat));
+    mat.Diffuse.r = mat.Diffuse.g = mat.Diffuse.b = mat.Diffuse.a = 1.0f;
+    mat.Ambient.r = mat.Ambient.g = mat.Ambient.b = mat.Ambient.a = 1.0f;
+    D3DLIGHT9 lt;
+    memset(&lt, 0, sizeof(lt));
+    lt.Type = D3DLIGHT_DIRECTIONAL;
+    lt.Diffuse.r = 1.0f; lt.Diffuse.g = 0.5f; lt.Diffuse.b = 0.0f; lt.Diffuse.a = 1.0f;
+    lt.Direction.x = 0.0f; lt.Direction.y = 0.0f; lt.Direction.z = 1.0f;
+    dev->SetTransform(D3DTS_WORLD, &id);
+    dev->SetTransform(D3DTS_VIEW, &id);
+    dev->SetTransform(D3DTS_PROJECTION, &id);
+    dev->SetMaterial(&mat);
+    dev->SetLight(0, &lt);
+    dev->LightEnable(0, TRUE);
+    dev->SetRenderState(D3DRS_LIGHTING, TRUE);
+    dev->SetRenderState(D3DRS_COLORVERTEX, FALSE);
+    dev->SetRenderState(D3DRS_AMBIENT, 0xFF101010u);
+
+    static const Vtx3DNorm v7_lit[4] = {
+        { -0.8f,  0.6f, 0.5f,  0.0f, 0.0f, -1.0f },
+        { -0.1f,  0.6f, 0.5f,  0.0f, 0.0f, -1.0f },
+        { -0.1f, -0.6f, 0.5f,  0.0f, 0.0f, -1.0f },
+        { -0.8f, -0.6f, 0.5f,  0.0f, 0.0f, -1.0f },
+    };
+    static const Vtx3DNorm v7_dark[4] = {
+        {  0.1f,  0.6f, 0.5f,  0.0f, 0.0f,  1.0f },
+        {  0.8f,  0.6f, 0.5f,  0.0f, 0.0f,  1.0f },
+        {  0.8f, -0.6f, 0.5f,  0.0f, 0.0f,  1.0f },
+        {  0.1f, -0.6f, 0.5f,  0.0f, 0.0f,  1.0f },
+    };
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000020u, 1.0f, 0);
+    dev->BeginScene();
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_NORMAL);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v7_lit, sizeof(Vtx3DNorm));
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v7_dark, sizeof(Vtx3DNorm));
+    dev->EndScene();
+    dev->Present(NULL, NULL, NULL, NULL);
+
+    sample_bb(dev, 110, 192, &r, &g, &b);   /* lit orange */
+    sample_bb(dev, 274, 192, &r2, &g2, &b2);/* dark ambient */
+    bool ok7 = (r > 200 && g > 95 && g < 165 && b < 40) &&
+               (r2 < 40 && g2 < 40 && b2 < 40);
+    printf("Test7(FF-Lighting): lit=(%d,%d,%d) dark=(%d,%d,%d) %s\n",
+           r, g, b, r2, g2, b2, ok7 ? "PASS" : "FAIL");
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_COLORVERTEX, TRUE);
+
+    /* ---- Test 8: Programmable SM3.0 VS/PS with texld + constant tint ---- */
+    IDirect3DVertexShader9 *vs3 = NULL;
+    IDirect3DPixelShader9 *ps3 = NULL;
+    hr = dev->CreateVertexShader(kVS30_Tex, &vs3);
+    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader(kPS30_TexTint, &ps3);
+    static const Vtx3DTex v8[4] = {
+        { -0.82f,  0.82f, 0.5f, 0.0f, 0.0f },
+        {  0.82f,  0.82f, 0.5f, 1.0f, 0.0f },
+        {  0.82f, -0.82f, 0.5f, 1.0f, 1.0f },
+        { -0.82f, -0.82f, 0.5f, 0.0f, 1.0f },
+    };
+    const float ps3Tint[4] = { 0.5f, 1.0f, 1.0f, 1.0f };
+    dev->SetTexture(0, quadTex);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF101828u, 1.0f, 0);
+    dev->BeginScene();
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+    dev->SetVertexShader(vs3);
+    dev->SetPixelShader(ps3);
+    dev->SetPixelShaderConstantF(0, ps3Tint, 1);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+    dev->EndScene();
+    dev->Present(NULL, NULL, NULL, NULL);
+
+    sample_bb(dev, 112, 112, &r, &g, &b);   /* TL: half-Red (~128,0,0) */
+    sample_bb(dev, 272, 112, &r2, &g2, &b2);/* TR: Green (0,255,0) */
+    sample_bb(dev, 112, 272, &r3, &g3, &b3);/* BL: Blue (0,0,255) */
+    sample_bb(dev, 272, 272, &r4, &g4, &b4);/* BR: green-tinted Yellow (~128,255,0) */
+    bool ok8 = (vs3 && ps3 && quadTex) &&
+               (r > 95 && r < 160 && g < 30 && b < 30) &&
+               (g2 > 200 && r2 < 30 && b2 < 30) &&
+               (b3 > 200 && r3 < 30 && g3 < 30) &&
+               (r4 > 95 && r4 < 160 && g4 > 200 && b4 < 30);
+    printf("Test8(SM3.0-texld): tl=(%d,%d,%d) tr=(%d,%d,%d) bl=(%d,%d,%d) br=(%d,%d,%d) %s\n",
+           r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4, ok8 ? "PASS" : "FAIL");
+
+    int passed = (ok1?1:0)+(ok2?1:0)+(ok3?1:0)+(ok4?1:0)+(ok5?1:0)+(ok6?1:0)+(ok7?1:0)+(ok8?1:0);
+    printf("SUMMARY: %d/8 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -246,11 +540,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (ps) ps->Release();
-    if (vs) vs->Release();
+    if (ps3) ps3->Release();
+    if (vs3) vs3->Release();
+    if (ps2) ps2->Release();
+    if (vs2) vs2->Release();
+    if (quadTex) quadTex->Release();
     dev->Release();
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (ok1 && ok2 && ok3) ? 0 : 5;
+    return (passed == 8) ? 0 : 5;
 }

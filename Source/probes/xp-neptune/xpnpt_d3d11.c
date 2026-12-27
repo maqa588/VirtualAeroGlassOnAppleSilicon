@@ -4,9 +4,23 @@
  */
 #include "xpnpt_d3d11.h"
 #include "xpnpt_ioctl.h"
+#include "triton9/compat/stdint.h"
+#include "triton9/compat/npt_workaround.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static ULONG g_npt_wa_flags = 0UL;
+
+uint32_t npt_host_workaround_flags(void)
+{
+    return (uint32_t)g_npt_wa_flags;
+}
+
+void npt_set_host_workaround_flags(uint32_t flags)
+{
+    g_npt_wa_flags = (ULONG)flags;
+}
 
 #define RING_BLOB_SIZE   131072UL
 #define READ_BLOB_SIZE   (2UL * 1024UL * 1024UL)
@@ -16,6 +30,7 @@
 #define RING_STATUS_OFF  128UL
 #define RING_EXTRA_OFF   192UL
 #define RING_EXTRA_SIZE  4UL
+#define RING_WA_OFF      196UL
 #define RING_BUF_OFF     256UL
 #define RING_BUF_SIZE    65536UL
 #define RING_BUF_MASK    (RING_BUF_SIZE - 1UL)
@@ -421,6 +436,7 @@ BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name)
     *c->head = 0;
     *c->tail = 0;
     *c->status = 0;
+    *(volatile ULONG *)(c->ring_va + RING_WA_OFF) = 0;
     full_barrier();
 
     memset(&cr, 0, sizeof(cr));
@@ -436,9 +452,18 @@ BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name)
     cr.extra_offset = RING_EXTRA_OFF;
     cr.extra_size = RING_EXTRA_SIZE;
     cr.idle_timeout = 1000000ULL;
+    cr.workaround_offset = RING_WA_OFF;
     if (!submit_3d(c, &cr, sizeof(cr))) {
         npt11_close(c);
         return FALSE;
+    }
+    {
+        ULONG raw_wa;
+        full_barrier();
+        raw_wa = *(volatile ULONG *)(c->ring_va + RING_WA_OFF);
+        c->workaround_flags = (raw_wa & NPT_WA_FLAGS_PRESENT)
+            ? (raw_wa & ~NPT_WA_FLAGS_PRESENT) : 0UL;
+        npt_set_host_workaround_flags(c->workaround_flags);
     }
     c->ring_created = TRUE;
     c->dev_id = 1ULL;
@@ -519,6 +544,14 @@ BOOL npt11_create_device(NPT11_CLIENT *c, ULONG *out_fl)
     if (w.oom || !ring_sync(c, w.buf, w.pos, rep, sizeof(rep))) return FALSE;
     memcpy(&fl, rep + 16, 4);
     c->feature_level = fl;
+    {
+        ULONG raw_wa;
+        full_barrier();
+        raw_wa = *(volatile ULONG *)(c->ring_va + RING_WA_OFF);
+        c->workaround_flags = (raw_wa & NPT_WA_FLAGS_PRESENT)
+            ? (raw_wa & ~NPT_WA_FLAGS_PRESENT) : 0UL;
+        npt_set_host_workaround_flags(c->workaround_flags);
+    }
     if (out_fl) *out_fl = fl;
     return TRUE;
 }
@@ -544,9 +577,9 @@ BOOL npt11_create_buffer(NPT11_CLIENT *c, ULONG byte_width, ULONG usage,
     return TRUE;
 }
 
-BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG dxgi_fmt,
-                        ULONG usage, ULONG bind_flags, ULONG cpu_access,
-                        ULONGLONG *out_id)
+BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG mips,
+                             ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
+                             ULONG cpu_access, ULONGLONG *out_id)
 {
     unsigned char buf[256];
     WRITER w;
@@ -555,7 +588,7 @@ BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG dxgi_fmt,
     w_ptr(&w, 1);
     w_u32(&w, w_px);
     w_u32(&w, h_px);
-    w_u32(&w, 1);
+    w_u32(&w, mips ? mips : 1UL);
     w_u32(&w, 1);
     w_u32(&w, dxgi_fmt);
     w_u32(&w, 1);
@@ -571,14 +604,77 @@ BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG dxgi_fmt,
     return TRUE;
 }
 
-BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id)
+BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w_px, ULONG h_px, ULONG dxgi_fmt,
+                        ULONG usage, ULONG bind_flags, ULONG cpu_access,
+                        ULONGLONG *out_id)
+{
+    return npt11_create_tex2d_mips(c, w_px, h_px, 1UL, dxgi_fmt,
+                                   usage, bind_flags, cpu_access, out_id);
+}
+
+BOOL npt11_create_srv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id)
+{
+    unsigned char buf[128];
+    WRITER w;
+    ULONGLONG id = alloc_id(c);
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_DEV, 4), NPT_CMD_FLAG_REPLY, c->dev_id);
+    w_u64(&w, tex_id);
+    w_ptr(&w, 0);
+    w_u64(&w, id);
+    if (!ring_sync_hr(c, &w)) return FALSE;
+    *out_id = id;
+    return TRUE;
+}
+
+BOOL npt11_create_rtv_mip(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
+                          ULONG mip_slice, ULONGLONG *out_id)
 {
     unsigned char buf[128];
     WRITER w;
     ULONGLONG id = alloc_id(c);
     w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_DEV, 6), NPT_CMD_FLAG_REPLY, c->dev_id);
     w_u64(&w, tex_id);
-    w_ptr(&w, 0);
+    if (mip_slice == 0 && dxgi_fmt == 0) {
+        w_ptr(&w, 0);
+    } else {
+        w_ptr(&w, 1);
+        w_u32(&w, dxgi_fmt);
+        w_u32(&w, 4UL); /* D3D11_RTV_DIMENSION_TEXTURE2D */
+        w_u32(&w, mip_slice);
+    }
+    w_u64(&w, id);
+    if (!ring_sync_hr(c, &w)) return FALSE;
+    *out_id = id;
+    return TRUE;
+}
+
+BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id)
+{
+    return npt11_create_rtv_mip(c, tex_id, 0UL, 0UL, out_id);
+}
+
+BOOL npt11_create_sampler(NPT11_CLIENT *c, const NPT11_SAMPLER_DESC *d,
+                          ULONGLONG *out_id)
+{
+    unsigned char buf[256];
+    WRITER w;
+    ULONGLONG id = alloc_id(c);
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_DEV, 20), NPT_CMD_FLAG_REPLY, c->dev_id);
+    w_ptr(&w, 1);
+    w_u32(&w, d->filter);
+    w_u32(&w, d->addr_u);
+    w_u32(&w, d->addr_v);
+    w_u32(&w, d->addr_w);
+    w_f32(&w, d->mip_lod_bias);
+    w_u32(&w, d->max_aniso);
+    w_u32(&w, d->cmp_func);
+    w_count(&w, 4);
+    w_f32(&w, d->border[0]);
+    w_f32(&w, d->border[1]);
+    w_f32(&w, d->border[2]);
+    w_f32(&w, d->border[3]);
+    w_f32(&w, d->min_lod);
+    w_f32(&w, d->max_lod);
     w_u64(&w, id);
     if (!ring_sync_hr(c, &w)) return FALSE;
     *out_id = id;
@@ -755,31 +851,103 @@ BOOL npt11_create_blend_state(NPT11_CLIENT *c, const NPT11_BLEND_DESC *d,
 BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
                               const void *data, ULONG byte_size)
 {
-    NPT_CMD_RES_UPDATE upd;
-    ULONG aligned = (byte_size + 7UL) & ~7UL;
+    const unsigned char *src = (const unsigned char *)data;
+    ULONG off = 0;
     static const unsigned char zeros[8] = { 0 };
-    if (!byte_size || aligned > 49152UL) return FALSE;
-    if (c->cur_tail + sizeof(upd) + aligned - *c->head > RING_BUF_SIZE) {
-        if (!npt11_flush_wait(c, 15000)) return FALSE;
+    if (!byte_size || !data) return FALSE;
+    while (off < byte_size) {
+        NPT_CMD_RES_UPDATE upd;
+        ULONG chunk = byte_size - off;
+        ULONG aligned;
+        if (chunk > 32768UL) chunk = 32768UL;
+        aligned = (chunk + 7UL) & ~7UL;
+        if (c->cur_tail + sizeof(upd) + aligned - *c->head > RING_BUF_SIZE) {
+            if (!npt11_flush_wait(c, 15000)) return FALSE;
+        }
+        memset(&upd, 0, sizeof(upd));
+        upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
+        upd.header.object_id = res_id;
+        upd.header.cmd_size = sizeof(upd) + aligned;
+        upd.row_pitch = chunk;
+        upd.byte_size = chunk;
+        upd.has_box = 1;
+        upd.box_left = off;
+        upd.box_top = 0;
+        upd.box_front = 0;
+        upd.box_right = off + chunk;
+        upd.box_bottom = 1;
+        upd.box_back = 1;
+        upd.context_id = c->ctx_obj_id;
+        if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
+        if (!ring_write(c, src + off, chunk)) return FALSE;
+        if (aligned > chunk) {
+            if (!ring_write(c, zeros, aligned - chunk)) return FALSE;
+        }
+        off += chunk;
     }
-    memset(&upd, 0, sizeof(upd));
-    upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
-    upd.header.object_id = res_id;
-    upd.header.cmd_size = sizeof(upd) + aligned;
-    upd.row_pitch = byte_size;
-    upd.byte_size = byte_size;
-    upd.has_box = 1;
-    upd.box_left = 0;
-    upd.box_top = 0;
-    upd.box_front = 0;
-    upd.box_right = byte_size;
-    upd.box_bottom = 1;
-    upd.box_back = 1;
-    upd.context_id = c->ctx_obj_id;
-    if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
-    if (!ring_write(c, data, byte_size)) return FALSE;
-    if (aligned > byte_size) {
-        if (!ring_write(c, zeros, aligned - byte_size)) return FALSE;
+    return TRUE;
+}
+
+BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
+                                    ULONG subres, ULONG w_px, ULONG h_px,
+                                    ULONG row_pitch, const void *data,
+                                    BOOL is_bc)
+{
+    const unsigned char *src = (const unsigned char *)data;
+    ULONG y = 0;
+    ULONG box_r = is_bc ? ((w_px + 3UL) & ~3UL) : w_px;
+    ULONG max_units;
+    static const unsigned char zeros[8] = { 0 };
+
+    if (!w_px || !h_px || !row_pitch || !data) return FALSE;
+    max_units = 32768UL / row_pitch;
+    if (max_units == 0) max_units = 1UL;
+
+    while (y < h_px) {
+        NPT_CMD_RES_UPDATE upd;
+        ULONG y_end, strip_bytes, aligned, src_off, box_b;
+        if (is_bc) {
+            ULONG total_rows_bc = (h_px + 3UL) & ~3UL;
+            ULONG step_rows = max_units * 4UL;
+            y_end = y + step_rows;
+            if (y_end > total_rows_bc) y_end = total_rows_bc;
+            src_off = (y / 4UL) * row_pitch;
+            strip_bytes = ((y_end - y) / 4UL) * row_pitch;
+            box_b = y_end;
+        } else {
+            y_end = y + max_units;
+            if (y_end > h_px) y_end = h_px;
+            src_off = y * row_pitch;
+            strip_bytes = (y_end - y) * row_pitch;
+            box_b = y_end;
+        }
+        aligned = (strip_bytes + 7UL) & ~7UL;
+        if (sizeof(upd) + aligned > RING_BUF_SIZE) return FALSE;
+        if (c->cur_tail + sizeof(upd) + aligned - *c->head > RING_BUF_SIZE) {
+            if (!npt11_flush_wait(c, 15000)) return FALSE;
+        }
+        memset(&upd, 0, sizeof(upd));
+        upd.header.cmd_type = NPT_CMD_RESOURCE_UPDATE;
+        upd.header.object_id = tex_id;
+        upd.header.cmd_size = sizeof(upd) + aligned;
+        upd.subresource = subres;
+        upd.row_pitch = row_pitch;
+        upd.depth_pitch = strip_bytes;
+        upd.byte_size = strip_bytes;
+        upd.has_box = 1;
+        upd.box_left = 0;
+        upd.box_top = y;
+        upd.box_front = 0;
+        upd.box_right = box_r;
+        upd.box_bottom = box_b;
+        upd.box_back = 1;
+        upd.context_id = c->ctx_obj_id;
+        if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
+        if (!ring_write(c, src + src_off, strip_bytes)) return FALSE;
+        if (aligned > strip_bytes) {
+            if (!ring_write(c, zeros, aligned - strip_bytes)) return FALSE;
+        }
+        y = y_end;
     }
     return TRUE;
 }
@@ -839,6 +1007,18 @@ BOOL npt11_rs_set_viewport(NPT11_CLIENT *c, const NPT11_VIEWPORT *vp)
     w_f32(&w, vp->top_left_x); w_f32(&w, vp->top_left_y);
     w_f32(&w, vp->width); w_f32(&w, vp->height);
     w_f32(&w, vp->min_depth); w_f32(&w, vp->max_depth);
+    return ring_async(c, &w);
+}
+
+BOOL npt11_rs_set_scissor(NPT11_CLIENT *c, LONG left, LONG top,
+                          LONG right, LONG bottom)
+{
+    unsigned char buf[128];
+    WRITER w;
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 38), 0, c->ctx_obj_id);
+    w_u32(&w, 1); w_count(&w, 1);
+    w_i32(&w, left); w_i32(&w, top);
+    w_i32(&w, right); w_i32(&w, bottom);
     return ring_async(c, &w);
 }
 
@@ -940,6 +1120,38 @@ BOOL npt11_ps_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id)
     WRITER w;
     w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 9), 0, c->ctx_obj_id);
     w_u32(&w, slot); w_u32(&w, 1); w_count(&w, 1); w_u64(&w, cb_id);
+    return ring_async(c, &w);
+}
+
+BOOL npt11_ps_set_srvs(NPT11_CLIENT *c, ULONG start_slot, ULONG num_views,
+                       const ULONGLONG *srv_ids)
+{
+    unsigned char buf[256];
+    WRITER w;
+    ULONG i;
+    if (num_views > 16) return FALSE;
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 1), 0, c->ctx_obj_id);
+    w_u32(&w, start_slot);
+    w_u32(&w, num_views);
+    w_count(&w, num_views);
+    for (i = 0; i < num_views; ++i)
+        w_u64(&w, srv_ids ? srv_ids[i] : 0ULL);
+    return ring_async(c, &w);
+}
+
+BOOL npt11_ps_set_samplers(NPT11_CLIENT *c, ULONG start_slot, ULONG num_samps,
+                           const ULONGLONG *samp_ids)
+{
+    unsigned char buf[256];
+    WRITER w;
+    ULONG i;
+    if (num_samps > 16) return FALSE;
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 3), 0, c->ctx_obj_id);
+    w_u32(&w, start_slot);
+    w_u32(&w, num_samps);
+    w_count(&w, num_samps);
+    for (i = 0; i < num_samps; ++i)
+        w_u64(&w, samp_ids ? samp_ids[i] : 0ULL);
     return ring_async(c, &w);
 }
 

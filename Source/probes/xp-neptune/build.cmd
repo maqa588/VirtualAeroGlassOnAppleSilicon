@@ -35,4 +35,4 @@ link /nologo /dll /def:xpd3d9.def /subsystem:windows,5.01 /machine:x86 /out:d3d9
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I"%KIT%\inc\api" /I"%KIT%\inc\crt" d3d9test.cpp /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib
 if errorlevel 1 exit /b 1
-echo XP Neptune v0.4 (xpnpt.sys, xptri.exe, d3d9.dll, d3d9test.exe) built in C:\xpnpt
+echo XP Neptune v0.5 (xpnpt.sys, xptri.exe, d3d9.dll, d3d9test.exe) built in C:\xpnpt

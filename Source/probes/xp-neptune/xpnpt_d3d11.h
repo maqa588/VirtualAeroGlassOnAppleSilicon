@@ -18,6 +18,13 @@ extern "C" {
 #define NPT11_DXGI_R32_UINT           42UL
 #define NPT11_DXGI_D24_UNORM_S8_UINT  45UL
 #define NPT11_DXGI_R16_UINT           57UL
+#define NPT11_DXGI_R8_UNORM           61UL
+#define NPT11_DXGI_A8_UNORM           65UL
+#define NPT11_DXGI_BC1_UNORM          71UL
+#define NPT11_DXGI_BC2_UNORM          74UL
+#define NPT11_DXGI_BC3_UNORM          77UL
+#define NPT11_DXGI_B5G6R5_UNORM       85UL
+#define NPT11_DXGI_B5G5R5A1_UNORM     86UL
 #define NPT11_DXGI_B8G8R8A8_UNORM     87UL
 
 #define NPT11_USAGE_DEFAULT           0UL
@@ -82,6 +89,19 @@ typedef struct _NPT11_DS_DESC {
     ULONG back_fail, back_depth_fail, back_pass, back_func;
 } NPT11_DS_DESC;
 
+typedef struct _NPT11_SAMPLER_DESC {
+    ULONG filter;
+    ULONG addr_u;
+    ULONG addr_v;
+    ULONG addr_w;
+    float mip_lod_bias;
+    ULONG max_aniso;
+    ULONG cmp_func;
+    float border[4];
+    float min_lod;
+    float max_lod;
+} NPT11_SAMPLER_DESC;
+
 typedef struct _NPT11_CLIENT {
     HANDLE dev;
     ULONG ctx_id;
@@ -100,6 +120,7 @@ typedef struct _NPT11_CLIENT {
     ULONGLONG ctx_obj_id;
     ULONGLONG next_obj_id;
     ULONG feature_level;
+    ULONG workaround_flags;
     ULONG caps_flags;
     ULONG hostmem_size;
 } NPT11_CLIENT;
@@ -116,8 +137,16 @@ BOOL npt11_create_buffer(NPT11_CLIENT *c, ULONG byte_width, ULONG usage,
 BOOL npt11_create_tex2d(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG dxgi_fmt,
                         ULONG usage, ULONG bind_flags, ULONG cpu_access,
                         ULONGLONG *out_id);
+BOOL npt11_create_tex2d_mips(NPT11_CLIENT *c, ULONG w, ULONG h, ULONG mips,
+                             ULONG dxgi_fmt, ULONG usage, ULONG bind_flags,
+                             ULONG cpu_access, ULONGLONG *out_id);
+BOOL npt11_create_srv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
 BOOL npt11_create_rtv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
+BOOL npt11_create_rtv_mip(NPT11_CLIENT *c, ULONGLONG tex_id, ULONG dxgi_fmt,
+                          ULONG mip_slice, ULONGLONG *out_id);
 BOOL npt11_create_dsv(NPT11_CLIENT *c, ULONGLONG tex_id, ULONGLONG *out_id);
+BOOL npt11_create_sampler(NPT11_CLIENT *c, const NPT11_SAMPLER_DESC *desc,
+                          ULONGLONG *out_id);
 BOOL npt11_create_vs(NPT11_CLIENT *c, const void *dxbc, ULONG len, ULONGLONG *out_id);
 BOOL npt11_create_ps(NPT11_CLIENT *c, const void *dxbc, ULONG len, ULONGLONG *out_id);
 BOOL npt11_create_input_layout(NPT11_CLIENT *c, const NPT11_INPUT_ELEM *elems,
@@ -134,12 +163,18 @@ BOOL npt11_create_blend_state(NPT11_CLIENT *c, const NPT11_BLEND_DESC *desc,
 /* Context commands (async) */
 BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
                               const void *data, ULONG byte_size);
+BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
+                                    ULONG subres, ULONG w, ULONG h,
+                                    ULONG row_pitch, const void *data,
+                                    BOOL is_bc);
 BOOL npt11_om_set_rt(NPT11_CLIENT *c, ULONGLONG rtv_id, ULONGLONG dsv_id);
 BOOL npt11_om_set_blend(NPT11_CLIENT *c, ULONGLONG bs_id, const float factor[4],
                         ULONG sample_mask);
 BOOL npt11_om_set_ds(NPT11_CLIENT *c, ULONGLONG ds_id, ULONG stencil_ref);
 BOOL npt11_rs_set_state(NPT11_CLIENT *c, ULONGLONG rs_id);
 BOOL npt11_rs_set_viewport(NPT11_CLIENT *c, const NPT11_VIEWPORT *vp);
+BOOL npt11_rs_set_scissor(NPT11_CLIENT *c, LONG left, LONG top,
+                          LONG right, LONG bottom);
 BOOL npt11_clear_rtv(NPT11_CLIENT *c, ULONGLONG rtv_id, const float rgba[4]);
 BOOL npt11_clear_dsv(NPT11_CLIENT *c, ULONGLONG dsv_id, ULONG flags,
                      float depth, ULONG stencil);
@@ -152,6 +187,10 @@ BOOL npt11_vs_set_shader(NPT11_CLIENT *c, ULONGLONG vs_id);
 BOOL npt11_ps_set_shader(NPT11_CLIENT *c, ULONGLONG ps_id);
 BOOL npt11_vs_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id);
 BOOL npt11_ps_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id);
+BOOL npt11_ps_set_srvs(NPT11_CLIENT *c, ULONG start_slot, ULONG num_views,
+                       const ULONGLONG *srv_ids);
+BOOL npt11_ps_set_samplers(NPT11_CLIENT *c, ULONG start_slot, ULONG num_samps,
+                           const ULONGLONG *samp_ids);
 BOOL npt11_draw(NPT11_CLIENT *c, ULONG vertex_count, ULONG start_vertex);
 BOOL npt11_draw_indexed(NPT11_CLIENT *c, ULONG index_count,
                         ULONG start_index, LONG base_vertex);

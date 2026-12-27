@@ -193,3 +193,25 @@ flowchart LR
 | 原生 XPDM 接入 | **传输桥约 150–400 行，HAL 独立估算** | 桥接量假设已有可用的 XPDM display DLL/miniport 入口。当前项目只有 XP miniport，原生 display DLL、GDI 协作、DirectDraw/DP2、共享表面、模式切换和恢复都需要另外开发，暂无足够依据给总体行数。 |
 
 区间排除生成的协议代码、构建/签名/安装脚本和回归用例。若 modern PCI 的共享窗口在 XP x86 上无法映射、无法满足 DMA/cache 约束，或现有 ring 库的 NT5 依赖超过预期，应先更新估算和边界。**最早能证伪设计的顺序是 XP capset 查询 → HOST3D blob 双向访问 → Neptune ring 命令及回复 → GPU staging 回读。** 完成这四步后才值得抽取 Triton 的 DDI 前端。目前已验证 capset 和通过 SUBMIT_3D 触发的共享页写回，尚未验证 ring 消费 XP 写入的命令。
+
+## 11. 实测里程碑更新（v0.3–v0.5，2026-12-27）
+
+以上四步已全部在 Windows XP SP3 x86 真机虚拟环境验证打通，并完成 **DXMT** 与 **Apple D3DMetal 4.0 beta 4** 双宿主后端实测：
+
+| 里程碑 | 核心成果 | 实测结论 |
+|---|---|---|
+| v0.3 | 常驻 `xpnpt.sys`（`\\.\XpNeptune0`）+ `xptri.exe` 直连 Neptune v2 D3D11 | 离屏绘制、staging 回读、Win32 显示及卸载均通过 |
+| v0.4 (P4) | 抽取无 WDDM `triton9/` + 可复用 `xpnpt_d3d11.{h,c}` + 局部 `d3d9.dll` | 标准 `<d3d9.h>` 3 项测试全过（FF 2D、FF 3D+ZBuf、SM2.0 VS/PS） |
+| **v0.5** | **D3D9.0c 扩展 + `workaround_offset` 协商 + 双后端对比** | **DXMT (`caps=0x000000b6`) 与 Apple D3DMetal 4.0 beta 4 (`caps=0x00000041`) 均 `SUMMARY: 8/8 PASS`，像素输出完全一致** |
+
+v0.5 已实测通过的 D3D9.0c 能力包括：固定功能 `XYZRHW`、3D WVP + VB + Metal 24 位深度遮挡、2D 纹理（含 mipmap、格式转换、BC1/2/3 与分条 `has_box=1` 上传）+ 采样器 + FF TSS、`D3DPT_TRIANGLEFAN` 展开、Alpha 混合 + Alpha 测试 + 裁剪矩形、Render-To-Texture (RTT，绑定前先清空 PS SRV 避开 D3D11 RT+SRV 冲突) + IB + `DrawIndexedPrimitive`、固定功能平行光光照、最小 `CreateStateBlock`、以及 Triton 翻译的 **SM2.0 / SM3.0（`vs_3_0`/`ps_3_0` + `texld` + 常量乘法）**。
+
+卸载 `xpnpt.sys` 后两个后端的负对照测试均正常返回 `CreateDevice failed hr=0x8876086a`，原有 2D 驱动 `vagvbe` 保持 `RUNNING`。详见 [Source/probes/xp-neptune/README.md](Source/probes/xp-neptune/README.md)。
+
+### 后续分阶段路线图
+
+1. **D3D9.0c 深化**：Cube/Volume 纹理、MRT、雾效、用户裁剪面、多流顶点与真实 XP 游戏/基准实测。
+2. **Direct3D 8/8.1**：在独立 `d3d8.dll` 中复用 `xpnpt_d3d11` 与 `triton9/`。
+3. **DirectDraw + Direct3D 7**：表面管理、8 位调色板、ColorKey、Blt/Flip 与纹理加速。
+4. **OpenGL 1.1–2.1**：评估并验证 WGL/ICD → Venus → KosmicKrisp/Metal 传输链路。
+5. **原生 XPDM 集成**：保持 `vagvbe` 2D/GDI 基线，增加 display DLL / miniport 与 `xpnpt.sys` 的桥接。

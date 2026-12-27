@@ -331,7 +331,7 @@ struct XpGLContext {
     GLint stencilRef;
     GLuint stencilMask, stencilWriteMask;
     GLboolean colorMaskR, colorMaskG, colorMaskB, colorMaskA;
-    GLint unpackAlign;
+    GLint unpackAlign, unpackRowLen, unpackSkipRows, unpackSkipPixels;
 
     /* Lighting & material */
     bool lightEnabled[XPGL_MAX_LIGHTS];
@@ -349,7 +349,12 @@ struct XpGLContext {
     /* Textures & bound textures */
     GLuint nextTexId;
     XpGLTexture *texList;
+    XpGLTexture *texHash[1024];
     GLuint boundTex[XPGL_MAX_TEX_UNITS];
+    IDirect3DTexture9 *sentTex9[XPGL_MAX_TEX_UNITS];
+    GLenum sentTexEnv[XPGL_MAX_TEX_UNITS];
+    bool sentTexEnabled[XPGL_MAX_TEX_UNITS];
+    bool sentTexInit[XPGL_MAX_TEX_UNITS];
 
     /* VBOs */
     GLuint nextBufId;
@@ -377,8 +382,28 @@ static int g_curPixelFormat = 1;
 
 static XpGLTexture *find_tex(XpGLContext *c, GLuint id) {
     if (!id) return NULL;
-    for (XpGLTexture *t = c->texList; t; t = t->next) if (t->id == id) return t;
+    XpGLTexture *h = c->texHash[id & 1023u];
+    if (h && h->id == id) return h;
+    for (XpGLTexture *t = c->texList; t; t = t->next) {
+        if (t->id == id) { c->texHash[id & 1023u] = t; return t; }
+    }
     return NULL;
+}
+
+static XpGLTexture *get_or_create_tex(XpGLContext *c, GLuint id) {
+    if (!id) return NULL;
+    XpGLTexture *t = find_tex(c, id);
+    if (t) return t;
+    t = (XpGLTexture *)calloc(1, sizeof(XpGLTexture));
+    if (!t) return NULL;
+    t->id = id;
+    t->minFilter = GL_NEAREST_MIPMAP_LINEAR;
+    t->magFilter = GL_LINEAR;
+    t->wrapS = t->wrapT = GL_REPEAT;
+    t->next = c->texList; c->texList = t;
+    c->texHash[id & 1023u] = t;
+    if (id >= c->nextTexId) c->nextTexId = id + 1;
+    return t;
 }
 
 static XpGLBuffer *find_buf(XpGLContext *c, GLuint id) {
@@ -457,17 +482,28 @@ static void sync_viewport(XpGLContext *c) {
 
 static void sync_texture(XpGLContext *c, UINT unit) {
     if (!c->dev9) return;
-    if (!c->tex2D[unit] || !c->boundTex[unit]) {
-        c->dev9->SetTexture(unit, NULL);
-        c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, D3DTOP_DISABLE);
-        c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    bool wantOn = c->tex2D[unit] && c->boundTex[unit] != 0;
+    if (!wantOn) {
+        if (!c->sentTexInit[unit] || c->sentTexEnabled[unit] || c->sentTex9[unit] != NULL) {
+            c->dev9->SetTexture(unit, NULL);
+            c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            c->sentTex9[unit] = NULL;
+            c->sentTexEnabled[unit] = false;
+            c->sentTexInit[unit] = true;
+        }
         return;
     }
     XpGLTexture *t = find_tex(c, c->boundTex[unit]);
     if (!t || !t->pixels) {
-        c->dev9->SetTexture(unit, NULL);
-        c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, D3DTOP_DISABLE);
-        c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        if (!c->sentTexInit[unit] || c->sentTexEnabled[unit] || c->sentTex9[unit] != NULL) {
+            c->dev9->SetTexture(unit, NULL);
+            c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            c->sentTex9[unit] = NULL;
+            c->sentTexEnabled[unit] = false;
+            c->sentTexInit[unit] = true;
+        }
         return;
     }
     if (!t->tex9) {
@@ -485,24 +521,31 @@ static void sync_texture(XpGLContext *c, UINT unit) {
             t->dirty = false;
         }
     }
-    c->dev9->SetTexture(unit, t->tex9);
-    c->dev9->SetSamplerState(unit, D3DSAMP_ADDRESSU, map_gl_wrap(t->wrapS));
-    c->dev9->SetSamplerState(unit, D3DSAMP_ADDRESSV, map_gl_wrap(t->wrapT));
-    c->dev9->SetSamplerState(unit, D3DSAMP_MINFILTER, map_gl_filter(t->minFilter, true));
-    c->dev9->SetSamplerState(unit, D3DSAMP_MAGFILTER, map_gl_filter(t->magFilter, false));
-    c->dev9->SetSamplerState(unit, D3DSAMP_MIPFILTER, map_gl_mipfilter(t->minFilter));
-
-    DWORD cOp = D3DTOP_MODULATE, aOp = D3DTOP_MODULATE;
-    if (c->texEnvMode[unit] == GL_REPLACE) { cOp = D3DTOP_SELECTARG1; aOp = D3DTOP_SELECTARG1; }
-    else if (c->texEnvMode[unit] == GL_DECAL) { cOp = D3DTOP_BLENDTEXTUREALPHA; aOp = D3DTOP_SELECTARG2; }
-    else if (c->texEnvMode[unit] == GL_ADD) { cOp = D3DTOP_ADD; aOp = D3DTOP_MODULATE; }
-    c->dev9->SetTextureStageState(unit, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-    c->dev9->SetTextureStageState(unit, D3DTSS_COLORARG2, unit == 0 ? D3DTA_DIFFUSE : D3DTA_CURRENT);
-    c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, cOp);
-    c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAARG2, unit == 0 ? D3DTA_DIFFUSE : D3DTA_CURRENT);
-    c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAOP, aOp);
-    c->dev9->SetTextureStageState(unit, D3DTSS_TEXCOORDINDEX, unit);
+    if (!c->sentTexInit[unit] || c->sentTex9[unit] != t->tex9) {
+        c->dev9->SetTexture(unit, t->tex9);
+        c->dev9->SetSamplerState(unit, D3DSAMP_ADDRESSU, map_gl_wrap(t->wrapS));
+        c->dev9->SetSamplerState(unit, D3DSAMP_ADDRESSV, map_gl_wrap(t->wrapT));
+        c->dev9->SetSamplerState(unit, D3DSAMP_MINFILTER, map_gl_filter(t->minFilter, true));
+        c->dev9->SetSamplerState(unit, D3DSAMP_MAGFILTER, map_gl_filter(t->magFilter, false));
+        c->dev9->SetSamplerState(unit, D3DSAMP_MIPFILTER, map_gl_mipfilter(t->minFilter));
+        c->sentTex9[unit] = t->tex9;
+    }
+    if (!c->sentTexInit[unit] || !c->sentTexEnabled[unit] || c->sentTexEnv[unit] != c->texEnvMode[unit]) {
+        DWORD cOp = D3DTOP_MODULATE, aOp = D3DTOP_MODULATE;
+        if (c->texEnvMode[unit] == GL_REPLACE) { cOp = D3DTOP_SELECTARG1; aOp = D3DTOP_SELECTARG1; }
+        else if (c->texEnvMode[unit] == GL_DECAL) { cOp = D3DTOP_BLENDTEXTUREALPHA; aOp = D3DTOP_SELECTARG2; }
+        else if (c->texEnvMode[unit] == GL_ADD) { cOp = D3DTOP_ADD; aOp = D3DTOP_MODULATE; }
+        c->dev9->SetTextureStageState(unit, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        c->dev9->SetTextureStageState(unit, D3DTSS_COLORARG2, unit == 0 ? D3DTA_DIFFUSE : D3DTA_CURRENT);
+        c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, cOp);
+        c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAARG2, unit == 0 ? D3DTA_DIFFUSE : D3DTA_CURRENT);
+        c->dev9->SetTextureStageState(unit, D3DTSS_ALPHAOP, aOp);
+        c->dev9->SetTextureStageState(unit, D3DTSS_TEXCOORDINDEX, unit);
+        c->sentTexEnv[unit] = c->texEnvMode[unit];
+        c->sentTexEnabled[unit] = true;
+        c->sentTexInit[unit] = true;
+    }
 }
 
 static void sync_states(XpGLContext *c) {
@@ -1364,8 +1407,15 @@ void APIENTRY glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2) {
 
 /* ---- Textures ---- */
 void APIENTRY glPixelStorei(GLenum pname, GLint param) {
-    if (g_curCtx && pname == GL_UNPACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8))
+    if (!g_curCtx) return;
+    if (pname == GL_UNPACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8))
         g_curCtx->unpackAlign = param;
+    else if (pname == GL_UNPACK_ROW_LENGTH && param >= 0)
+        g_curCtx->unpackRowLen = param;
+    else if (pname == GL_UNPACK_SKIP_ROWS && param >= 0)
+        g_curCtx->unpackSkipRows = param;
+    else if (pname == GL_UNPACK_SKIP_PIXELS && param >= 0)
+        g_curCtx->unpackSkipPixels = param;
 }
 void APIENTRY glPixelStoref(GLenum p, GLfloat v) { glPixelStorei(p, (GLint)v); }
 
@@ -1384,10 +1434,14 @@ void APIENTRY glGenTextures(GLsizei n, GLuint *textures) {
 void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
     if (!g_curCtx || !textures) return;
     for (GLsizei i = 0; i < n; ++i) {
+        if (g_curCtx->texHash[textures[i] & 1023u] && g_curCtx->texHash[textures[i] & 1023u]->id == textures[i])
+            g_curCtx->texHash[textures[i] & 1023u] = NULL;
         XpGLTexture **pp = &g_curCtx->texList;
         while (*pp) {
             if ((*pp)->id == textures[i]) {
                 XpGLTexture *d = *pp; *pp = d->next;
+                for (UINT u = 0; u < XPGL_MAX_TEX_UNITS; ++u)
+                    if (g_curCtx->sentTex9[u] == d->tex9) g_curCtx->sentTex9[u] = NULL;
                 if (d->tex9) d->tex9->Release();
                 free(d->pixels); free(d); break;
             }
@@ -1398,20 +1452,23 @@ void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
 void APIENTRY glBindTexture(GLenum target, GLuint texture) {
     if (!g_curCtx || target != GL_TEXTURE_2D) return;
     if (g_curCtx->recordingList) { list_push_cmd(g_curCtx, OP_BIND_TEX, texture, 0, 0, 0, 0); if (g_curCtx->recordingMode == GL_COMPILE) return; }
+    if (texture) (void)get_or_create_tex(g_curCtx, texture);
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
     if (g_curCtx->boundTex[u] != texture) { g_curCtx->boundTex[u] = texture; g_curCtx->texDirty = true; }
 }
 GLboolean APIENTRY glIsTexture(GLuint id) { return (g_curCtx && find_tex(g_curCtx, id)) ? GL_TRUE : GL_FALSE; }
 
-static void unpack_to_bgra(BYTE *dst, UINT w, UINT h, GLenum format, const BYTE *src, UINT align) {
+static void unpack_to_bgra(BYTE *dst, UINT w, UINT h, GLenum format, const BYTE *src, UINT align, UINT rowLen, UINT skipRows, UINT skipPixels) {
     UINT comps = 4;
     if (format == GL_RGB || format == GL_BGR_EXT) comps = 3;
     else if (format == GL_LUMINANCE_ALPHA) comps = 2;
     else if (format == GL_LUMINANCE || format == GL_ALPHA || format == GL_INTENSITY) comps = 1;
-    UINT rawStride = w * comps;
+    UINT pitchPixels = rowLen ? rowLen : w;
+    UINT rawStride = pitchPixels * comps;
     UINT stride = (rawStride + align - 1) & ~(align - 1);
+    const BYTE *base = src + (size_t)skipRows * stride + (size_t)skipPixels * comps;
     for (UINT y = 0; y < h; ++y) {
-        const BYTE *sr = src + y * stride;
+        const BYTE *sr = base + y * stride;
         DWORD *dr = (DWORD *)(dst + y * w * 4);
         for (UINT x = 0; x < w; ++x) {
             BYTE r = 255, g = 255, b = 255, a = 255;
@@ -1436,13 +1493,15 @@ void APIENTRY glTexImage2D(GLenum target, GLint level, GLint intFmt, GLsizei wid
     ++g_cntTex;
     if (!g_curCtx || target != GL_TEXTURE_2D || level != 0 || width <= 0 || height <= 0) return;
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    XpGLTexture *t = find_tex(g_curCtx, g_curCtx->boundTex[u]);
+    XpGLTexture *t = get_or_create_tex(g_curCtx, g_curCtx->boundTex[u]);
     if (!t) return;
     if (t->tex9 && (t->width != (UINT)width || t->height != (UINT)height)) { t->tex9->Release(); t->tex9 = NULL; }
     t->width = (UINT)width; t->height = (UINT)height;
     free(t->pixels);
     t->pixels = (BYTE *)calloc((size_t)width * height * 4, 1);
-    if (t->pixels && pixels) unpack_to_bgra(t->pixels, (UINT)width, (UINT)height, format, (const BYTE *)pixels, (UINT)g_curCtx->unpackAlign);
+    if (t->pixels && pixels) unpack_to_bgra(t->pixels, (UINT)width, (UINT)height, format, (const BYTE *)pixels,
+                                            (UINT)g_curCtx->unpackAlign, (UINT)g_curCtx->unpackRowLen,
+                                            (UINT)g_curCtx->unpackSkipRows, (UINT)g_curCtx->unpackSkipPixels);
     t->dirty = true;
     g_curCtx->texDirty = true;
 }
@@ -1450,28 +1509,32 @@ void APIENTRY glTexImage2D(GLenum target, GLint level, GLint intFmt, GLsizei wid
 void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei width, GLsizei height, GLenum format, GLenum, const GLvoid *pixels) {
     if (!g_curCtx || target != GL_TEXTURE_2D || level != 0 || !pixels || width <= 0 || height <= 0) return;
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    XpGLTexture *t = find_tex(g_curCtx, g_curCtx->boundTex[u]);
+    XpGLTexture *t = get_or_create_tex(g_curCtx, g_curCtx->boundTex[u]);
     if (!t || !t->pixels) return;
     BYTE *tmp = (BYTE *)malloc((size_t)width * height * 4);
     if (!tmp) return;
-    unpack_to_bgra(tmp, (UINT)width, (UINT)height, format, (const BYTE *)pixels, (UINT)g_curCtx->unpackAlign);
+    unpack_to_bgra(tmp, (UINT)width, (UINT)height, format, (const BYTE *)pixels,
+                   (UINT)g_curCtx->unpackAlign, (UINT)g_curCtx->unpackRowLen,
+                   (UINT)g_curCtx->unpackSkipRows, (UINT)g_curCtx->unpackSkipPixels);
     for (GLsizei y = 0; y < height && (UINT)(yoff + y) < t->height; ++y) {
         UINT copyW = ((UINT)(xoff + width) <= t->width) ? (UINT)width : (t->width - (UINT)xoff);
         memcpy(t->pixels + ((UINT)(yoff + y) * t->width + (UINT)xoff) * 4, tmp + y * width * 4, copyW * 4);
     }
     free(tmp);
     t->dirty = true;
+    g_curCtx->texDirty = true;
 }
 
 void APIENTRY glTexParameteri(GLenum target, GLenum pname, GLint param) {
     if (!g_curCtx || target != GL_TEXTURE_2D) return;
     UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    XpGLTexture *t = find_tex(g_curCtx, g_curCtx->boundTex[u]);
+    XpGLTexture *t = get_or_create_tex(g_curCtx, g_curCtx->boundTex[u]);
     if (!t) return;
     if (pname == GL_TEXTURE_MIN_FILTER) t->minFilter = param;
     else if (pname == GL_TEXTURE_MAG_FILTER) t->magFilter = param;
     else if (pname == GL_TEXTURE_WRAP_S) t->wrapS = param;
     else if (pname == GL_TEXTURE_WRAP_T) t->wrapT = param;
+    g_curCtx->sentTexInit[u] = false;
     g_curCtx->texDirty = true;
 }
 void APIENTRY glTexParameterf(GLenum t, GLenum p, GLfloat v) { glTexParameteri(t, p, (GLint)v); }

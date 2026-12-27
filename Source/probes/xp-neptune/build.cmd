@@ -7,6 +7,8 @@ if not exist C:\xpnpt\triton9\compat mkdir C:\xpnpt\triton9\compat
 copy /y "%~dp0xpnpt.*" C:\xpnpt\ >nul
 if exist "%~dp0..\..\drivers\xp-vbe\vagvbe.c" copy /y "%~dp0..\..\drivers\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
 if exist "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" copy /y "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" C:\xpnpt\ >nul
+if exist "%~dp0..\xp-vbe\vagvbe.c" copy /y "%~dp0..\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
+if exist "%~dp0..\xp-vbe\videoprt_min.h" copy /y "%~dp0..\xp-vbe\videoprt_min.h" C:\xpnpt\ >nul
 if exist "%~dp0vagvbe.c" copy /y "%~dp0vagvbe.c" C:\xpnpt\ >nul
 if exist "%~dp0videoprt_min.h" copy /y "%~dp0videoprt_min.h" C:\xpnpt\ >nul
 copy /y "%~dp0xpnpt_ioctl.h" C:\xpnpt\ >nul

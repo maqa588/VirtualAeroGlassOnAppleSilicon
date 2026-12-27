@@ -313,6 +313,23 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         return Status;
     }
 
+    /* On XP PnP, VideoPortGetAccessRanges ignores VendorId/DeviceId and returns
+     * the PDO's BARs on the first call. Detect virtio-vga-gl by counting large
+     * (>= 1 MiB) memory BARs: -vga std has 1 (BAR0 LFB), whereas virtio-vga-gl
+     * has >= 2 (BAR0 LFB + BAR4 VirtIO hostmem). */
+    {
+        ULONG LargeMemBars = 0;
+        for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
+            if (!AccessRanges[i].RangeInIoSpace &&
+                AccessRanges[i].RangeLength >= 0x100000U) {
+                LargeMemBars++;
+            }
+        }
+        if (LargeMemBars >= 2) {
+            IsVirtioVga = TRUE;
+        }
+    }
+
     for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
         if (AccessRanges[i].RangeLength == 0 || AccessRanges[i].RangeInIoSpace) {
             continue;
@@ -380,6 +397,28 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         /* Try enabling ID5 negotiation on older Bochs BIOSes */
         VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
         DispiId = VagVbeReadReg(Ext, VBE_DISPI_INDEX_ID);
+    }
+    if ((DispiId < VBE_DISPI_ID0 || DispiId > VBE_DISPI_ID5) && Ext->UseMmio) {
+        PHYSICAL_ADDRESS ioAddr;
+        /* Defense-in-depth: if BAR2 was not Bochs MMIO, fall back to DISPI I/O ports. */
+        if (Ext->MmioBase != NULL) {
+            VideoPortFreeDeviceBase(Ext, Ext->MmioBase);
+            Ext->MmioBase = NULL;
+        }
+        Ext->UseMmio = FALSE;
+        ioAddr.QuadPart = VBE_DISPI_IOPORT_INDEX;
+        Ext->IoBase = VideoPortGetDeviceBase(
+            Ext,
+            ioAddr,
+            4,
+            VIDEO_MEMORY_SPACE_IO);
+        if (Ext->IoBase != NULL) {
+            DispiId = VagVbeReadReg(Ext, VBE_DISPI_INDEX_ID);
+            if (DispiId < VBE_DISPI_ID0 || DispiId > VBE_DISPI_ID5) {
+                VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
+                DispiId = VagVbeReadReg(Ext, VBE_DISPI_INDEX_ID);
+            }
+        }
     }
     if (DispiId < VBE_DISPI_ID0 || DispiId > VBE_DISPI_ID5) {
         VideoPortDebugPrint(Error, "vagvbe: unexpected Bochs DISPI ID 0x%04x\n", (ULONG)DispiId);

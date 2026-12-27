@@ -1403,6 +1403,31 @@ BOOL npt11_copy_resource(NPT11_CLIENT *c, ULONGLONG dst_id, ULONGLONG src_id)
     return ring_async(c, &w);
 }
 
+BOOL npt11_copy_tex2d_region(NPT11_CLIENT *c, ULONGLONG dst_id, ULONG dst_subres, ULONG x, ULONG y,
+                             ULONGLONG src_id, ULONG src_subres, const RECT *box)
+{
+    unsigned char buf[128];
+    WRITER w;
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 39), 0, c->ctx_obj_id);
+    w_u64(&w, dst_id);
+    w_u32(&w, dst_subres);
+    w_u32(&w, x);
+    w_u32(&w, y);
+    w_u32(&w, 0);
+    w_u64(&w, src_id);
+    w_u32(&w, src_subres);
+    w_ptr(&w, box != NULL);
+    if (box) {
+        w_u32(&w, (ULONG)box->left);
+        w_u32(&w, (ULONG)box->top);
+        w_u32(&w, 0);
+        w_u32(&w, (ULONG)box->right);
+        w_u32(&w, (ULONG)box->bottom);
+        w_u32(&w, 1);
+    }
+    return ring_async(c, &w);
+}
+
 BOOL npt11_flush(NPT11_CLIENT *c)
 {
     unsigned char buf[64];

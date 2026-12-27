@@ -220,6 +220,21 @@ static bool sample_bb(IDirect3DDevice9 *dev, int x, int y, int *r, int *g, int *
     return true;
 }
 
+static bool fill_float_surface(IDirect3DSurface9 *surface, UINT edge) {
+    D3DLOCKED_RECT lock;
+    if (FAILED(surface->LockRect(&lock, NULL, 0))) return false;
+    for (UINT y = 0; y < edge; ++y) {
+        float *row = (float *)((BYTE *)lock.pBits + y * lock.Pitch);
+        for (UINT x = 0; x < edge; ++x) {
+            row[x * 4 + 0] = 0.25f;
+            row[x * 4 + 1] = 0.5f;
+            row[x * 4 + 2] = 0.75f;
+            row[x * 4 + 3] = 1.0f;
+        }
+    }
+    return SUCCEEDED(surface->UnlockRect());
+}
+
 static IDirect3DTexture9 *make_quad_tex(IDirect3DDevice9 *dev) {
     IDirect3DTexture9 *tex = NULL;
     if (FAILED(dev->CreateTexture(64, 64, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, NULL)) || !tex)
@@ -1479,7 +1494,61 @@ int main(int argc, char **argv) {
     passed += (ok18 ? 1 : 0);
     passed += (ok19 ? 1 : 0);
     passed += (ok20 ? 1 : 0);
-    printf("SUMMARY: %d/20 PASS\n", passed);
+
+    /* Test 21: Shader Particles' full float copy plus GPU region and CPU source copies. */
+    bool ok21 = false;
+    const UINT copyEdge = 640;
+    const D3DFORMAT copyFmt = D3DFMT_A32B32G32R32F;
+    IDirect3DTexture9 *copySrc = NULL, *copyDst = NULL;
+    IDirect3DSurface9 *copySrcSurface = NULL, *copyDstSurface = NULL, *copyCpuSurface = NULL;
+    if (vs3 && ps3 &&
+        SUCCEEDED(dev->CreateTexture(copyEdge, copyEdge, 1, 0, copyFmt, D3DPOOL_DEFAULT, &copySrc, NULL)) &&
+        SUCCEEDED(dev->CreateTexture(copyEdge, copyEdge, 1, D3DUSAGE_RENDERTARGET, copyFmt, D3DPOOL_DEFAULT, &copyDst, NULL)) &&
+        SUCCEEDED(copySrc->GetSurfaceLevel(0, &copySrcSurface)) &&
+        SUCCEEDED(copyDst->GetSurfaceLevel(0, &copyDstSurface)) &&
+        SUCCEEDED(dev->CreateOffscreenPlainSurface(copyEdge, copyEdge, copyFmt, D3DPOOL_DEFAULT, &copyCpuSurface, NULL)) &&
+        fill_float_surface(copySrcSurface, copyEdge) && fill_float_surface(copyCpuSurface, copyEdge)) {
+        const RECT crop = { 64, 64, 384, 384 };
+        const RECT area = { 320, 0, 640, 320 };
+        const float white[4] = { 1, 1, 1, 1 };
+        dev->SetVertexShader(vs3);
+        dev->SetPixelShader(ps3);
+        dev->SetPixelShaderConstantF(0, white, 1);
+        dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        ok21 = true;
+        for (UINT pass = 0; pass < 3; ++pass) {
+            const bool region = pass == 1;
+            dev->SetTexture(0, NULL);
+            const HRESULT clear = dev->ColorFill(copyDstSurface, NULL, 0xff000000u);
+            const HRESULT copy = dev->StretchRect(pass == 2 ? copyCpuSurface : copySrcSurface,
+                region ? &crop : NULL, copyDstSurface, region ? &area : NULL, D3DTEXF_NONE);
+            dev->SetTexture(0, copyDst);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+            dev->BeginScene();
+            const HRESULT draw = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+            dev->EndScene();
+            r = g = b = r2 = g2 = b2 = 0;
+            const bool matches = SUCCEEDED(clear) && SUCCEEDED(copy) && SUCCEEDED(draw) &&
+                SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+                sample_bb(dev, 272, 112, &r, &g, &b) && abs(r - 64) <= 4 && abs(g - 128) <= 4 && abs(b - 191) <= 4 &&
+                (!region || (sample_bb(dev, 112, 112, &r2, &g2, &b2) && r2 < 5 && g2 < 5 && b2 < 5));
+            ok21 = ok21 && matches;
+            printf("Test21(StretchRect) pass %u: copy=0x%08lx rgb=(%d,%d,%d) %s\n",
+                   pass + 1, (DWORD)copy, r, g, b, matches ? "PASS" : "FAIL");
+        }
+        dev->SetTexture(0, NULL);
+    } else {
+        printf("Test21(StretchRect): setup FAIL\n");
+    }
+    if (copyCpuSurface) copyCpuSurface->Release();
+    if (copyDstSurface) copyDstSurface->Release();
+    if (copySrcSurface) copySrcSurface->Release();
+    if (copyDst) copyDst->Release();
+    if (copySrc) copySrc->Release();
+    passed += (ok21 ? 1 : 0);
+    printf("SUMMARY: %d/21 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1503,5 +1572,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 20) ? 0 : 5;
+    return (passed == 21) ? 0 : 5;
 }

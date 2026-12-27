@@ -561,7 +561,7 @@ static void fill_device_caps(D3DCAPS9 *c)
     c->CursorCaps = D3DCURSORCAPS_COLOR;
     c->LineCaps = D3DLINECAPS_TEXTURE | D3DLINECAPS_ZTEST | D3DLINECAPS_BLEND |
                   D3DLINECAPS_ALPHACMP | D3DLINECAPS_FOG;
-    c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET;
+    c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES;
     c->MaxVertexBlendMatrices = 4;
     c->MaxVertexBlendMatrixIndex = 8;
     c->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 |
@@ -885,6 +885,7 @@ public:
     virtual ULONGLONG GetDsv() { return 0; }
     virtual UINT GetW() = 0;
     virtual UINT GetH() = 0;
+    virtual UINT GetSubresource() const { return 0; }
     virtual BYTE *GetCpuPixels(UINT *, UINT *, UINT *, XpTexFmtInfo *) { return NULL; }
     virtual void MarkCpuDirty() {}
 
@@ -1086,6 +1087,7 @@ public:
     ULONGLONG GetRtv() { return ownerTex ? ownerTex->EnsureRtv(mipLevel, face) : 0; }
     UINT GetW() { return ownerTex ? ownerTex->mipW[mipLevel] : 0; }
     UINT GetH() { return ownerTex ? ownerTex->mipH[mipLevel] : 0; }
+    UINT GetSubresource() const { return face * ownerTex->levels + mipLevel; }
     BYTE *GetCpuPixels(UINT *outPitch, UINT *outW, UINT *outH, XpTexFmtInfo *outFi) {
         if (!ownerTex) return NULL;
         const UINT sub = face * ownerTex->levels + mipLevel;
@@ -1640,18 +1642,7 @@ public:
         return E_NOTIMPL;
     }
     STDMETHOD(StretchRect)(IDirect3DSurface9 *src, const RECT *srcRect, IDirect3DSurface9 *dst,
-                           const RECT *dstRect, D3DTEXTUREFILTERTYPE filter) {
-        D3DSURFACE_DESC from = { D3DFMT_UNKNOWN };
-        D3DSURFACE_DESC to = { D3DFMT_UNKNOWN };
-        if (src) src->GetDesc(&from);
-        if (dst) dst->GetDesc(&to);
-        trace_limited(&traceNotImplCount, 24,
-                      "StretchRect NOTIMPL src=%ux%u fmt=%u usage=0x%lx dst=%ux%u fmt=%u usage=0x%lx rects=%d/%d filter=%u\n",
-                      from.Width, from.Height, (unsigned)from.Format, from.Usage,
-                      to.Width, to.Height, (unsigned)to.Format, to.Usage,
-                      srcRect != NULL, dstRect != NULL, (unsigned)filter);
-        return E_NOTIMPL;
-    }
+                           const RECT *dstRect, D3DTEXTUREFILTERTYPE filter);
     STDMETHOD(ColorFill)(IDirect3DSurface9 *pSurf, const RECT *, D3DCOLOR color) {
         g_lastApi = "ColorFill";
         if (!pSurf) return D3DERR_INVALIDCALL;
@@ -2281,6 +2272,82 @@ STDMETHODIMP XpBackbufSurface::LockRect(D3DLOCKED_RECT *pLR, const RECT *, DWORD
     pLR->Pitch = (INT)(dev->width * 4);
     pLR->pBits = dev->lastFrame;
     return D3D_OK;
+}
+
+static bool valid_copy_rect(const RECT &rect, UINT width, UINT height)
+{
+    return rect.left >= 0 && rect.top >= 0 && rect.right > rect.left && rect.bottom > rect.top &&
+           (UINT)rect.right <= width && (UINT)rect.bottom <= height;
+}
+
+STDMETHODIMP XpD3D9Device::StretchRect(IDirect3DSurface9 *src, const RECT *srcRect,
+                                      IDirect3DSurface9 *dst, const RECT *dstRect,
+                                      D3DTEXTUREFILTERTYPE filter)
+{
+    g_lastApi = "StretchRect";
+    if (!src || !dst || src == dst || (filter != D3DTEXF_NONE && filter != D3DTEXF_POINT &&
+                                      filter != D3DTEXF_LINEAR)) return D3DERR_INVALIDCALL;
+
+    XpSurfaceBase *source = static_cast<XpSurfaceBase *>(src);
+    XpSurfaceBase *target = static_cast<XpSurfaceBase *>(dst);
+    if (source->dev != this || target->dev != this) return D3DERR_INVALIDCALL;
+    D3DSURFACE_DESC from, to;
+    if (FAILED(src->GetDesc(&from)) || FAILED(dst->GetDesc(&to))) return D3DERR_INVALIDCALL;
+    g_lastApi = "StretchRect";
+
+    RECT crop, area;
+    if (srcRect) crop = *srcRect;
+    else SetRect(&crop, 0, 0, from.Width, from.Height);
+    if (dstRect) area = *dstRect;
+    else SetRect(&area, 0, 0, to.Width, to.Height);
+    if (!valid_copy_rect(crop, from.Width, from.Height) || !valid_copy_rect(area, to.Width, to.Height))
+        return D3DERR_INVALIDCALL;
+
+    XpTexFmtInfo format;
+    if (from.Format != to.Format || !map_tex_format(from.Format, &format) || format.isBC ||
+        from.MultiSampleType != D3DMULTISAMPLE_NONE || to.MultiSampleType != D3DMULTISAMPLE_NONE ||
+        from.Pool != D3DPOOL_DEFAULT || to.Pool != D3DPOOL_DEFAULT ||
+        !(to.Usage & D3DUSAGE_RENDERTARGET) ||
+        crop.right - crop.left != area.right - area.left || crop.bottom - crop.top != area.bottom - area.top) {
+        trace_limited(&traceNotImplCount, 24,
+                      "StretchRect NOTAVAIL src=%ldx%ld fmt=%u pool=%u dst=%ldx%ld fmt=%u pool=%u filter=%u\n",
+                      crop.right - crop.left, crop.bottom - crop.top, (unsigned)from.Format, (unsigned)from.Pool,
+                      area.right - area.left, area.bottom - area.top, (unsigned)to.Format, (unsigned)to.Pool,
+                      (unsigned)filter);
+        return D3DERR_NOTAVAILABLE;
+    }
+
+    XpTexture *srcTex = source->ownerTex;
+    XpTexture *dstTex = target->ownerTex;
+    const ULONGLONG srcId = source->isBackbuffer ? rtTex : (srcTex ? srcTex->texId : 0);
+    const ULONGLONG dstId = target->isBackbuffer ? rtTex : (dstTex ? dstTex->texId : 0);
+    const UINT srcSub = source->GetSubresource();
+    const UINT dstSub = target->GetSubresource();
+    if (!dstId || (srcId == dstId && srcSub == dstSub)) return D3DERR_INVALIDCALL;
+
+    const bool wholeSrc = !crop.left && !crop.top && (UINT)crop.right == from.Width && (UINT)crop.bottom == from.Height;
+    const bool wholeDst = !area.left && !area.top && (UINT)area.right == to.Width && (UINT)area.bottom == to.Height;
+    BOOL copied;
+    if (srcId) {
+        if (srcTex && !srcTex->FlushDirtyMips()) return D3DERR_INVALIDCALL;
+        const bool wholeResource = wholeSrc && wholeDst &&
+            (!srcTex || (srcTex->faces == 1 && srcTex->levels == 1)) &&
+            (!dstTex || (dstTex->faces == 1 && dstTex->levels == 1));
+        copied = wholeResource ? npt11_copy_resource(&npt, dstId, srcId) :
+            npt11_copy_tex2d_region(&npt, dstId, dstSub, area.left, area.top, srcId, srcSub, &crop);
+    } else {
+        if (!wholeSrc || !wholeDst || format.needsConv) return D3DERR_NOTAVAILABLE;
+        UINT pitch = 0;
+        const BYTE *pixels = source->GetCpuPixels(&pitch, NULL, NULL, NULL);
+        if (!pixels) return D3DERR_NOTAVAILABLE;
+        copied = npt11_update_tex2d_subresource(&npt, dstId, dstSub, to.Width, to.Height, pitch, pixels, FALSE);
+    }
+
+    static UINT s_copyTrace = 0;
+    trace_limited(&s_copyTrace, 16, "StretchRect %s %s src=%ux%u dst=%ux%u fmt=%u sub=%u/%u\n",
+                  copied ? "OK" : "FAIL", srcId ? "GPU" : "upload", from.Width, from.Height,
+                  to.Width, to.Height, (unsigned)to.Format, srcSub, dstSub);
+    return copied ? D3D_OK : D3DERR_INVALIDCALL;
 }
 
 XpDepthSurface::XpDepthSurface(XpD3D9Device *d, UINT widthPx, UINT heightPx, D3DFORMAT f)

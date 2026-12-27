@@ -240,6 +240,8 @@ BOOL npt11_draw(NPT11_CLIENT *c, ULONG vertex_count, ULONG start_vertex);
 BOOL npt11_draw_indexed(NPT11_CLIENT *c, ULONG index_count,
                         ULONG start_index, LONG base_vertex);
 BOOL npt11_copy_resource(NPT11_CLIENT *c, ULONGLONG dst_id, ULONGLONG src_id);
+BOOL npt11_copy_tex2d_region(NPT11_CLIENT *c, ULONGLONG dst_id, ULONG dst_subres, ULONG x, ULONG y,
+                             ULONGLONG src_id, ULONG src_subres, const RECT *box);
 BOOL npt11_flush(NPT11_CLIENT *c);
 
 /* Staging texture readback (copies w*h BGRA8 rows into out_bgra) */

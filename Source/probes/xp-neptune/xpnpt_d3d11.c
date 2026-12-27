@@ -1333,36 +1333,42 @@ BOOL npt11_ps_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id)
     return ring_async(c, &w);
 }
 
-BOOL npt11_ps_set_srvs(NPT11_CLIENT *c, ULONG start_slot, ULONG num_views,
-                       const ULONGLONG *srv_ids)
+static BOOL set_texture_slots(NPT11_CLIENT *c, ULONG method, ULONG start_slot,
+                              ULONG count, const ULONGLONG *ids)
 {
     unsigned char buf[256];
     WRITER w;
     ULONG i;
-    if (num_views > 16) return FALSE;
-    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 1), 0, c->ctx_obj_id);
+    if (count > 16) return FALSE;
+    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, method), 0, c->ctx_obj_id);
     w_u32(&w, start_slot);
-    w_u32(&w, num_views);
-    w_count(&w, num_views);
-    for (i = 0; i < num_views; ++i)
-        w_u64(&w, srv_ids ? srv_ids[i] : 0ULL);
+    w_u32(&w, count);
+    w_count(&w, count);
+    for (i = 0; i < count; ++i)
+        w_u64(&w, ids ? ids[i] : (ULONGLONG)0);
     return ring_async(c, &w);
+}
+
+BOOL npt11_ps_set_srvs(NPT11_CLIENT *c, ULONG start_slot, ULONG num_views,
+                        const ULONGLONG *srv_ids)
+{
+    return set_texture_slots(c, 1, start_slot, num_views, srv_ids);
 }
 
 BOOL npt11_ps_set_samplers(NPT11_CLIENT *c, ULONG start_slot, ULONG num_samps,
                            const ULONGLONG *samp_ids)
 {
-    unsigned char buf[256];
-    WRITER w;
-    ULONG i;
-    if (num_samps > 16) return FALSE;
-    w_init_buf(&w, buf, sizeof(buf), NPT_COM(NPT_IFACE_D3D11_CTX, 3), 0, c->ctx_obj_id);
-    w_u32(&w, start_slot);
-    w_u32(&w, num_samps);
-    w_count(&w, num_samps);
-    for (i = 0; i < num_samps; ++i)
-        w_u64(&w, samp_ids ? samp_ids[i] : 0ULL);
-    return ring_async(c, &w);
+    return set_texture_slots(c, 3, start_slot, num_samps, samp_ids);
+}
+
+BOOL npt11_vs_set_srvs(NPT11_CLIENT *c, ULONG count, const ULONGLONG *ids)
+{
+    return set_texture_slots(c, 18, 0, count, ids);
+}
+
+BOOL npt11_vs_set_samplers(NPT11_CLIENT *c, ULONG count, const ULONGLONG *ids)
+{
+    return set_texture_slots(c, 19, 0, count, ids);
 }
 
 BOOL npt11_draw(NPT11_CLIENT *c, ULONG vertex_count, ULONG start_vertex)

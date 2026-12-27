@@ -170,6 +170,9 @@ static LONG WINAPI xp_crash_filter(EXCEPTION_POINTERS *ep)
 #endif
 
 #define XP_MAX_STREAMS      8
+#define XP_PS_SAMPLERS      16u
+#define XP_VS_SAMPLERS      4u
+#define XP_SAMPLERS         (XP_PS_SAMPLERS + XP_VS_SAMPLERS)
 #define XP_MAX_UP_VB_BYTES  262144UL
 #define XP_MAX_UP_IB_BYTES  131072UL
 #define XP_SHADER_CACHE_CAP 32
@@ -451,6 +454,19 @@ static BOOL supports_cube_format(D3DFORMAT format, DWORD usage)
            format == D3DFMT_DXT1 || format == D3DFMT_DXT3;
 }
 
+static UINT texture_slot(DWORD stage)
+{
+    if (stage < XP_PS_SAMPLERS) return stage;
+    if (stage >= D3DVERTEXTEXTURESAMPLER0 && stage <= D3DVERTEXTEXTURESAMPLER3)
+        return XP_PS_SAMPLERS + stage - D3DVERTEXTEXTURESAMPLER0;
+    return XP_SAMPLERS;
+}
+
+static BOOL supports_vertex_texture(D3DFORMAT format)
+{
+    return format == D3DFMT_R32F || format == D3DFMT_A32B32G32R32F;
+}
+
 static UINT calc_mip_count(UINT w, UINT h, UINT levels)
 {
     UINT maxL = 1;
@@ -521,6 +537,8 @@ static void fill_device_caps(D3DCAPS9 *c)
                                D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR |
                                D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR;
     c->VolumeTextureFilterCaps = c->CubeTextureFilterCaps;
+    c->VertexTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT |
+                                 D3DPTFILTERCAPS_MIPFPOINT;
     c->TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
                            D3DPTFILTERCAPS_MINFANISOTROPIC | D3DPTFILTERCAPS_MAGFPOINT |
                            D3DPTFILTERCAPS_MAGFLINEAR | D3DPTFILTERCAPS_MAGFANISOTROPIC |
@@ -1262,12 +1280,12 @@ public:
     UINT vsConstDirtyStart, vsConstDirtyEnd;
     UINT psConstDirtyStart, psConstDirtyEnd;
     DWORD tss[8][36];
-    DWORD sampState[16][16];
+    DWORD sampState[XP_SAMPLERS][16];
     RECT  scissorRect;
 
     XpSurfaceBase *curRT; /* NULL = backbuffer */
     XpSurfaceBase *curDS; /* NULL = no depth/stencil */
-    XpTexture *psTex[16];
+    XpTexture *textures[XP_SAMPLERS];
     XpVDecl *curDecl;
     XpVS *curVS;
     XpPS *curPS;
@@ -1276,7 +1294,10 @@ public:
     XpIB *curIB;
 
     ULONGLONG boundRtv, boundDsv, boundRs, boundDs, boundBs, boundIl, boundVs, boundPs;
-    ULONGLONG boundSrvs[8], boundSamps[8];
+    ULONGLONG boundSrvs[16], boundSamps[16];
+    UINT boundPsSlots;
+    ULONGLONG boundVsSrvs[XP_VS_SAMPLERS], boundVsSamps[XP_VS_SAMPLERS];
+    bool vsTexturesBound;
     ULONGLONG boundVb[XP_MAX_STREAMS];
     UINT boundVbStride[XP_MAX_STREAMS], boundVbOff[XP_MAX_STREAMS];
     ULONGLONG boundIb;
@@ -1290,9 +1311,9 @@ public:
     TR9_FF_VS_KEY lastFvk;
     BOOL validBoundState, validVsMisc, validPsMisc, validFfVsBuf, validLastFvk;
     BOOL rsDirty, dsDirty, bsDirty, ffVsConstDirty, vsMiscDirty, psMiscDirty;
-    UINT16 sampDirtyMask;
+    DWORD sampDirtyMask;
     BOOL lastHasActiveDsv;
-    ULONGLONG cachedRsId, cachedDsId, cachedBsId, cachedSampId[16];
+    ULONGLONG cachedRsId, cachedDsId, cachedBsId, cachedSampId[XP_SAMPLERS];
 
     FfVsCacheEntry ffVsCache[XP_FF_CACHE_CAP];  UINT nFfVs;
     FfPsCacheEntry ffPsCache[XP_FF_CACHE_CAP];  UINT nFfPs;
@@ -1324,6 +1345,7 @@ public:
     ULONGLONG GetSamplerState(UINT slot);
     ULONGLONG GetInputLayout(const void *sigDxbc, SIZE_T cbSig, UINT64 sigHash, const TRITON_SHADER9 *progVS);
     BOOL PrepareDraw();
+    BOOL BindVertexTextures(UINT mask);
     bool SampleDrawTiming();
     BOOL SubmitDraw(UINT vertices, UINT start, bool sample);
     BOOL SubmitIndexedDraw(UINT indices, UINT start, INT base, bool sample);
@@ -1617,8 +1639,17 @@ public:
         trace_limited(&traceNotImplCount, 24, "GetFrontBufferData NOTIMPL\n");
         return E_NOTIMPL;
     }
-    STDMETHOD(StretchRect)(IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE) {
-        trace_limited(&traceNotImplCount, 24, "StretchRect NOTIMPL\n");
+    STDMETHOD(StretchRect)(IDirect3DSurface9 *src, const RECT *srcRect, IDirect3DSurface9 *dst,
+                           const RECT *dstRect, D3DTEXTUREFILTERTYPE filter) {
+        D3DSURFACE_DESC from = { D3DFMT_UNKNOWN };
+        D3DSURFACE_DESC to = { D3DFMT_UNKNOWN };
+        if (src) src->GetDesc(&from);
+        if (dst) dst->GetDesc(&to);
+        trace_limited(&traceNotImplCount, 24,
+                      "StretchRect NOTIMPL src=%ux%u fmt=%u usage=0x%lx dst=%ux%u fmt=%u usage=0x%lx rects=%d/%d filter=%u\n",
+                      from.Width, from.Height, (unsigned)from.Format, from.Usage,
+                      to.Width, to.Height, (unsigned)to.Format, to.Usage,
+                      srcRect != NULL, dstRect != NULL, (unsigned)filter);
         return E_NOTIMPL;
     }
     STDMETHOD(ColorFill)(IDirect3DSurface9 *pSurf, const RECT *, D3DCOLOR color) {
@@ -1836,13 +1867,15 @@ public:
     STDMETHOD(SetClipStatus)(const D3DCLIPSTATUS9 *) { return D3D_OK; }
     STDMETHOD(GetClipStatus)(D3DCLIPSTATUS9 *) { return D3D_OK; }
     STDMETHOD(GetTexture)(DWORD stage, IDirect3DBaseTexture9 **ppTex) {
-        if (!ppTex || stage >= 16) return D3DERR_INVALIDCALL;
-        *ppTex = psTex[stage] ? psTex[stage]->BaseInterface() : NULL;
-        if (psTex[stage]) psTex[stage]->AddRef();
+        const UINT slot = texture_slot(stage);
+        if (!ppTex || slot >= XP_SAMPLERS) return D3DERR_INVALIDCALL;
+        *ppTex = textures[slot] ? textures[slot]->BaseInterface() : NULL;
+        if (textures[slot]) textures[slot]->AddRef();
         return D3D_OK;
     }
     STDMETHOD(SetTexture)(DWORD stage, IDirect3DBaseTexture9 *pTex) {
-        if (stage >= 16) return D3D_OK;
+        const UINT slot = texture_slot(stage);
+        if (slot >= XP_SAMPLERS) return D3D_OK;
         XpTexture *next = NULL;
         if (pTex) {
             const D3DRESOURCETYPE type = pTex->GetType();
@@ -1853,10 +1886,12 @@ public:
             else if (type == D3DRTYPE_VOLUMETEXTURE)
                 next = static_cast<XpTexture *>(static_cast<IDirect3DVolumeTexture9 *>(pTex));
             else return D3DERR_INVALIDCALL;
+            if (slot >= XP_PS_SAMPLERS && (type != D3DRTYPE_TEXTURE || !supports_vertex_texture(next->fmt)))
+                return D3DERR_INVALIDCALL;
             next->AddRef();
         }
-        if (psTex[stage]) psTex[stage]->Release();
-        psTex[stage] = next;
+        if (textures[slot]) textures[slot]->Release();
+        textures[slot] = next;
         return D3D_OK;
     }
     STDMETHOD(GetTextureStageState)(DWORD s, D3DTEXTURESTAGESTATETYPE t, DWORD *pv) {
@@ -1875,15 +1910,17 @@ public:
         return D3D_OK;
     }
     STDMETHOD(GetSamplerState)(DWORD s, D3DSAMPLERSTATETYPE t, DWORD *pv) {
-        if (!pv || s >= 16 || (UINT)t >= 16) return D3DERR_INVALIDCALL;
+        s = texture_slot(s);
+        if (!pv || s >= XP_SAMPLERS || (UINT)t >= 16) return D3DERR_INVALIDCALL;
         *pv = sampState[s][(UINT)t];
         return D3D_OK;
     }
     STDMETHOD(SetSamplerState)(DWORD s, D3DSAMPLERSTATETYPE t, DWORD v) {
-        if (s < 16 && (UINT)t < 16) {
+        s = texture_slot(s);
+        if (s < XP_SAMPLERS && (UINT)t < 16) {
             if (sampState[s][(UINT)t] != v) {
                 sampState[s][(UINT)t] = v;
-                sampDirtyMask |= (UINT16)(1u << s);
+                sampDirtyMask |= 1u << s;
             }
         }
         return D3D_OK;
@@ -2624,7 +2661,7 @@ STDMETHODIMP XpStateBlock::Apply() {
     }
     dev->rsDirty = dev->dsDirty = dev->bsDirty = TRUE;
     dev->ffVsConstDirty = dev->vsMiscDirty = dev->psMiscDirty = TRUE;
-    dev->sampDirtyMask = 0xFFFFu;
+    dev->sampDirtyMask |= 0xFFFFu;
     dev->validLastFvk = FALSE;
     return D3D_OK;
 }
@@ -2636,7 +2673,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
       rtTex(0), stgTex(0), rtv(0), dsTex(0), dsv(0), upVB(0), upIB(0),
       cbFFVS(0), cbVSFloat(0), cbVSMisc(0), cbPSFloat(0), cbPSMisc(0), cbVSIntBool(0), cbPSIntBool(0),
       lastFrame(NULL), curRT(NULL), curDS(NULL), curDecl(NULL), curVS(NULL), curPS(NULL),
-      curIB(NULL),
+      curIB(NULL), vsTexturesBound(false),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
       traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0), traceDrawFailCount(0), traceIntBoolCount(0), traceVdeclCount(0),
       drawCount(0), presentCount(0), perfPresentTick(0), perfDrawCalls(0),
@@ -2668,7 +2705,7 @@ XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETE
     memset(psConstB, 0, sizeof(psConstB));
     memset(tss, 0, sizeof(tss));
     memset(sampState, 0, sizeof(sampState));
-    memset(psTex, 0, sizeof(psTex));
+    memset(textures, 0, sizeof(textures));
     memset(curVB, 0, sizeof(curVB));
     memset(curVBOffset, 0, sizeof(curVBOffset));
     memset(curVBStride, 0, sizeof(curVBStride));
@@ -2735,7 +2772,7 @@ XpD3D9Device::~XpD3D9Device() {
     ReleaseDirectScanout();
     if (curRT) curRT->Release();
     if (curDS) curDS->Release();
-    for (UINT i = 0; i < 16; ++i) if (psTex[i]) psTex[i]->Release();
+    for (UINT i = 0; i < XP_SAMPLERS; ++i) if (textures[i]) textures[i]->Release();
     if (curDecl) curDecl->Release();
     if (curVS) curVS->Release();
     if (curPS) curPS->Release();
@@ -2774,8 +2811,11 @@ XpD3D9Device::~XpD3D9Device() {
 
 void XpD3D9Device::ResetBoundState() {
     boundRtv = boundDsv = boundRs = boundDs = boundBs = boundIl = boundVs = boundPs = 0;
+    boundPsSlots = 16;
     memset(boundSrvs, 0, sizeof(boundSrvs));
     memset(boundSamps, 0, sizeof(boundSamps));
+    memset(boundVsSrvs, 0, sizeof(boundVsSrvs));
+    memset(boundVsSamps, 0, sizeof(boundVsSamps));
     memset(boundVb, 0, sizeof(boundVb));
     memset(boundVbStride, 0, sizeof(boundVbStride));
     memset(boundVbOff, 0, sizeof(boundVbOff));
@@ -2794,7 +2834,7 @@ void XpD3D9Device::ResetBoundState() {
     validFfVsBuf = FALSE;
     validLastFvk = FALSE;
     rsDirty = dsDirty = bsDirty = ffVsConstDirty = vsMiscDirty = psMiscDirty = TRUE;
-    sampDirtyMask = 0xFFFFu;
+    sampDirtyMask = (1u << XP_SAMPLERS) - 1u;
     lastHasActiveDsv = FALSE;
     cachedRsId = cachedDsId = cachedBsId = 0;
     memset(cachedSampId, 0, sizeof(cachedSampId));
@@ -2923,7 +2963,7 @@ void XpD3D9Device::InitDefaults() {
         tss[s][D3DTSS_TEXCOORDINDEX] = s;
         tss[s][D3DTSS_RESULTARG] = D3DTA_CURRENT;
     }
-    for (UINT s = 0; s < 16; ++s) {
+    for (UINT s = 0; s < XP_SAMPLERS; ++s) {
         sampState[s][D3DSAMP_ADDRESSU] = D3DTADDRESS_WRAP;
         sampState[s][D3DSAMP_ADDRESSV] = D3DTADDRESS_WRAP;
         sampState[s][D3DSAMP_ADDRESSW] = D3DTADDRESS_WRAP;
@@ -3191,6 +3231,39 @@ ULONGLONG XpD3D9Device::GetInputLayout(const void *sigDxbc, SIZE_T cbSig, UINT64
     return okIl ? id : 0;
 }
 
+BOOL XpD3D9Device::BindVertexTextures(UINT mask)
+{
+    if (!mask && !vsTexturesBound) return TRUE;
+    ULONGLONG views[XP_VS_SAMPLERS] = { 0 };
+    ULONGLONG samplers[XP_VS_SAMPLERS] = { 0 };
+    for (UINT s = 0; s < XP_VS_SAMPLERS; ++s) {
+        if (!(mask & (1u << s))) continue;
+        const UINT slot = XP_PS_SAMPLERS + s;
+        XpTexture *texture = textures[slot];
+        if (texture && (!curRT || texture != curRT->ownerTex)) {
+            if (texture->anyDirty && !texture->FlushDirtyMips()) return FALSE;
+            views[s] = texture->srvId;
+        }
+        if ((sampDirtyMask & (1u << slot)) || !cachedSampId[slot]) {
+            cachedSampId[slot] = GetSamplerState(slot);
+            if (!cachedSampId[slot]) return FALSE;
+            sampDirtyMask &= ~(1u << slot);
+        }
+        samplers[s] = cachedSampId[slot];
+    }
+    if (!validBoundState || memcmp(views, boundVsSrvs, sizeof(views)) != 0) {
+        if (!npt11_vs_set_srvs(&npt, XP_VS_SAMPLERS, views)) return FALSE;
+        memcpy(boundVsSrvs, views, sizeof(views));
+    }
+    if (mask) vsTexturesBound = true;
+    if (!validBoundState || memcmp(samplers, boundVsSamps, sizeof(samplers)) != 0) {
+        if (!npt11_vs_set_samplers(&npt, XP_VS_SAMPLERS, samplers)) return FALSE;
+        memcpy(boundVsSamps, samplers, sizeof(samplers));
+    }
+    vsTexturesBound = mask != 0;
+    return TRUE;
+}
+
 static UINT16 compute_active_ps_in_mask(const XpPS *curPS, const TR9_FF_PS_KEY *fpk)
 {
     UINT16 mask = 0;
@@ -3216,7 +3289,7 @@ BOOL XpD3D9Device::PrepareDraw() {
 
     /* Flush any dirty textures before binding */
     for (UINT s = 0; s < 16; ++s) {
-        if (psTex[s] && psTex[s]->anyDirty && !psTex[s]->FlushDirtyMips()) {
+        if (textures[s] && textures[s]->anyDirty && !textures[s]->FlushDirtyMips()) {
             trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: FlushDirtyMips slot=%u\n", s);
             return FALSE;
         }
@@ -3232,15 +3305,25 @@ BOOL XpD3D9Device::PrepareDraw() {
     if (!activeRtv) return FALSE;
 
     if (!validBoundState || activeRtv != boundRtv || activeDsv != boundDsv) {
-        ULONGLONG nullSrvs[8] = { 0 };
-        npt11_ps_set_srvs(&npt, 0, 8, nullSrvs);
+        ULONGLONG nullSrvs[16] = { 0 };
+        npt11_ps_set_srvs(&npt, 0, boundPsSlots, nullSrvs);
         memset(boundSrvs, 0, sizeof(boundSrvs));
+        if (vsTexturesBound) {
+            if (!npt11_vs_set_srvs(&npt, XP_VS_SAMPLERS, NULL)) return FALSE;
+            memset(boundVsSrvs, 0, sizeof(boundVsSrvs));
+        }
         npt11_om_set_rt(&npt, activeRtv, activeDsv);
         boundRtv = activeRtv;
         boundDsv = activeDsv;
     }
 
     BOOL useProgVS = (curVS != NULL) && !curDecl->hasPosT;
+    const UINT vertexTextureMask = useProgVS ? (curVS->sh.usesTexMask & 0xFu) : 0;
+    if (!BindVertexTextures(vertexTextureMask)) {
+        trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: vertex texture bindings mask=0x%x\n",
+                      vertexTextureMask);
+        return FALSE;
+    }
 
     /* Build FF keys only when needed (skip decl/tss scans for full programmable VS+PS) */
     TR9_FF_PS_KEY fpk;
@@ -3280,7 +3363,7 @@ BOOL XpD3D9Device::PrepareDraw() {
             BOOL usesTex = arg_uses_texture(tss[s][D3DTSS_COLORARG1]) ||
                            (op_uses_arg2(cop) && arg_uses_texture(tss[s][D3DTSS_COLORARG2])) ||
                            (op_uses_arg0(cop) && arg_uses_texture(tss[s][D3DTSS_COLORARG0]));
-            if (usesTex && !psTex[s]) break;
+            if (usesTex && !textures[s]) break;
             fpk.numStages = (UCHAR)(s + 1);
             fpk.colorOp[s]   = (UCHAR)cop;
             fpk.colorArg0[s] = (UCHAR)tss[s][D3DTSS_COLORARG0];
@@ -3291,11 +3374,11 @@ BOOL XpD3D9Device::PrepareDraw() {
             fpk.alphaArg1[s] = (UCHAR)tss[s][D3DTSS_ALPHAARG1];
             fpk.alphaArg2[s] = (UCHAR)tss[s][D3DTSS_ALPHAARG2];
             fpk.resultArg[s] = (tss[s][D3DTSS_RESULTARG] == D3DTA_TEMP) ? 1u : 0u;
-            if (psTex[s]) {
-                if (psTex[s]->isVolume) fpk.texDim[s] = 2;
-                else if (psTex[s]->faces == 6) fpk.texDim[s] = 1;
+            if (textures[s]) {
+                if (textures[s]->isVolume) fpk.texDim[s] = 2;
+                else if (textures[s]->faces == 6) fpk.texDim[s] = 1;
             }
-            if (psTex[s] && psTex[s]->fi.isOpaque)
+            if (textures[s] && textures[s]->fi.isOpaque)
                 fpk.opaqueTexMask |= (UCHAR)(1u << s);
         }
     }
@@ -3541,12 +3624,12 @@ BOOL XpD3D9Device::PrepareDraw() {
         pk.rtMask = 1;
         for (UINT s = 0; s < 16; ++s) {
             if (!(curPS->sh.usesTexMask & (1u << s))) continue;
-            if (psTex[s]) {
-                if (psTex[s]->fi.isOpaque) pk.opaqueTexMask |= (UINT16)(1u << s);
+            if (textures[s]) {
+                if (textures[s]->fi.isOpaque) pk.opaqueTexMask |= (UINT16)(1u << s);
                 if (curPS->sh.verMajor < 2) {
                     pk.boundTexMask |= (1u << s);
-                    if (psTex[s]->isVolume) pk.texDimMask |= (2u << (s * 2));
-                    else if (psTex[s]->faces == 6) pk.texDimMask |= (1u << (s * 2));
+                    if (textures[s]->isVolume) pk.texDimMask |= (2u << (s * 2));
+                    else if (textures[s]->faces == 6) pk.texDimMask |= (1u << (s * 2));
                 }
             }
         }
@@ -3630,30 +3713,36 @@ BOOL XpD3D9Device::PrepareDraw() {
 
     /* 4. Bind SRVs & Samplers for active slots (only send when changed) */
     UINT16 activeMask = curPS
-        ? (UINT16)(curPS->sh.usesTexMask & 0xFFu)
+        ? (UINT16)curPS->sh.usesTexMask
         : (UINT16)((fpk.numStages >= 8u) ? 0xFFu : ((1u << fpk.numStages) - 1u));
-    ULONGLONG srvs[8] = { 0 };
-    ULONGLONG samps[8] = { 0 };
-    for (UINT s = 0; s < 8; ++s) {
+    const UINT activePsSlots = (activeMask & 0xFF00u) ? 16u : 8u;
+    // Clear upper SRVs when returning to fixed function or a shader with fewer slots.
+    const UINT slots = (activePsSlots > boundPsSlots) ? activePsSlots : boundPsSlots;
+    const SIZE_T slotBytes = slots * sizeof(ULONGLONG);
+    ULONGLONG srvs[16];
+    ULONGLONG samps[16];
+    for (UINT s = 0; s < slots; ++s) {
         if (activeMask & (1u << s)) {
-            srvs[s] = psTex[s] ? psTex[s]->srvId : 0ULL;
+            srvs[s] = textures[s] ? textures[s]->srvId : 0ULL;
             if ((sampDirtyMask & (1u << s)) || !cachedSampId[s]) {
                 cachedSampId[s] = GetSamplerState(s);
-                sampDirtyMask &= (UINT16)~(1u << s);
+                sampDirtyMask &= ~(1u << s);
             }
             samps[s] = cachedSampId[s];
         } else {
+            srvs[s] = 0;
             samps[s] = boundSamps[s];
         }
     }
-    if (!validBoundState || memcmp(srvs, boundSrvs, sizeof(srvs)) != 0) {
-        npt11_ps_set_srvs(&npt, 0, 8, srvs);
-        memcpy(boundSrvs, srvs, sizeof(srvs));
+    if (!validBoundState || memcmp(srvs, boundSrvs, slotBytes) != 0) {
+        npt11_ps_set_srvs(&npt, 0, slots, srvs);
+        memcpy(boundSrvs, srvs, slotBytes);
     }
-    if (activeMask && (!validBoundState || memcmp(samps, boundSamps, sizeof(samps)) != 0)) {
-        npt11_ps_set_samplers(&npt, 0, 8, samps);
-        memcpy(boundSamps, samps, sizeof(samps));
+    if (activeMask && (!validBoundState || memcmp(samps, boundSamps, slotBytes) != 0)) {
+        npt11_ps_set_samplers(&npt, 0, slots, samps);
+        memcpy(boundSamps, samps, slotBytes);
     }
+    boundPsSlots = activePsSlots;
 
     NPT11_VIEWPORT vp;
     vp.top_left_x = (float)ffState.viewport.X;
@@ -4194,7 +4283,11 @@ public:
     }
     STDMETHOD(CheckDeviceFormat)(UINT, D3DDEVTYPE, D3DFORMAT adapter, DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT fmt) {
         HRESULT result = D3D_OK;
-        if (resource == D3DRTYPE_CUBETEXTURE) {
+        if ((usage & D3DUSAGE_QUERY_VERTEXTEXTURE) &&
+            (resource != D3DRTYPE_TEXTURE || !supports_vertex_texture(fmt) ||
+             (usage & D3DUSAGE_QUERY_FILTER))) {
+            result = D3DERR_NOTAVAILABLE;
+        } else if (resource == D3DRTYPE_CUBETEXTURE) {
             const DWORD queryFlags = D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP;
             if (!supports_cube_format(fmt, usage & ~queryFlags) ||
                 (fmt == D3DFMT_R32F && (usage & D3DUSAGE_QUERY_FILTER)))

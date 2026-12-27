@@ -172,6 +172,37 @@ static const DWORD kPS30_TexTint[] = {
     D3DPS_END()
 };
 
+/* SM3.0 PS: sample the highest D3D9 pixel sampler slot. */
+static const DWORD kPS30_Tex15[] = {
+    D3DPS_VERSION(3, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_TEX(D3DSTT_2D), D9_DST(D3DSPR_SAMPLER, 15, 0xF),
+    D9_OP(D3DSIO_TEX, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0), D9_SRC(D3DSPR_SAMPLER, 15),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+    D3DPS_END()
+};
+
+/* SM3.0 vertex texture fetch into COLOR0. */
+static const DWORD kVS30_Fetch[] = {
+    D3DVS_VERSION(3, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT, 1, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_OUTPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_COLOR, 0), D9_DST(D3DSPR_OUTPUT, 1, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_TEX(D3DSTT_2D), D9_DST(D3DSPR_SAMPLER, 3, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_OUTPUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_TEXLDL, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_INPUT, 1), D9_SRC(D3DSPR_SAMPLER, 3),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_OUTPUT, 1, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+    D3DVS_END()
+};
+
+static const DWORD kPS30_VertexColor[] = {
+    D3DPS_VERSION(3, 0),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_COLOR, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D3DPS_END()
+};
+
 static void set_identity(D3DMATRIX *m) {
     memset(m, 0, sizeof(*m));
     m->m[0][0] = m->m[1][1] = m->m[2][2] = m->m[3][3] = 1.0f;
@@ -762,6 +793,64 @@ int main(int argc, char **argv) {
                (r4 > 95 && r4 < 160 && g4 > 200 && b4 < 30);
     printf("Test8(SM3.0-texld): tl=(%d,%d,%d) tr=(%d,%d,%d) bl=(%d,%d,%d) br=(%d,%d,%d) %s\n",
            r, g, b, r2, g2, b2, r3, g3, b3, r4, g4, b4, ok8 ? "PASS" : "FAIL");
+
+    IDirect3DPixelShader9 *ps15 = NULL;
+    bool ok19 = false;
+    if (vs3 && quadTex && SUCCEEDED(dev->CreatePixelShader(kPS30_Tex15, &ps15))) {
+        dev->SetTexture(0, NULL);
+        dev->SetTexture(15, quadTex);
+        dev->SetSamplerState(15, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(15, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->SetPixelShader(ps15);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
+        dev->BeginScene();
+        const HRESULT draw = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+        dev->EndScene();
+        ok19 = SUCCEEDED(draw) && SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+            sample_bb(dev, 112, 112, &r, &g, &b) && r > 220 && g < 20 && b < 20 &&
+            sample_bb(dev, 272, 112, &r2, &g2, &b2) && r2 < 20 && g2 > 220 && b2 < 20;
+        dev->SetTexture(15, NULL);
+        dev->SetPixelShader(NULL);
+        ps15->Release();
+    }
+    printf("Test19(SM3.0-texld-s15): %s\n", ok19 ? "PASS" : "FAIL");
+
+    IDirect3DVertexShader9 *fetchVS = NULL;
+    IDirect3DPixelShader9 *fetchPS = NULL;
+    IDirect3DTexture9 *fetchTex = NULL;
+    IDirect3DSurface9 *fetchSurface = NULL;
+    D3DCAPS9 fetchCaps;
+    const D3DFORMAT fetchFmt = D3DFMT_A32B32G32R32F;
+    bool ok20 = false;
+    if (SUCCEEDED(dev->GetDeviceCaps(&fetchCaps)) && (fetchCaps.VertexTextureFilterCaps & D3DPTFILTERCAPS_MINFPOINT) &&
+        SUCCEEDED(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+            D3DUSAGE_QUERY_VERTEXTEXTURE | D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, fetchFmt)) &&
+        SUCCEEDED(dev->CreateVertexShader(kVS30_Fetch, &fetchVS)) &&
+        SUCCEEDED(dev->CreatePixelShader(kPS30_VertexColor, &fetchPS)) &&
+        SUCCEEDED(dev->CreateTexture(4, 4, 1, D3DUSAGE_RENDERTARGET, fetchFmt, D3DPOOL_DEFAULT, &fetchTex, NULL)) &&
+        SUCCEEDED(fetchTex->GetSurfaceLevel(0, &fetchSurface)) &&
+        SUCCEEDED(dev->ColorFill(fetchSurface, NULL, 0xff4090e0u)) &&
+        SUCCEEDED(dev->SetTexture(D3DVERTEXTEXTURESAMPLER3, fetchTex))) {
+        dev->SetVertexShader(fetchVS);
+        dev->SetPixelShader(fetchPS);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000u, 1.0f, 0);
+        dev->BeginScene();
+        const HRESULT draw = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+        dev->EndScene();
+        r = g = b = 0;
+        ok20 = SUCCEEDED(draw) && SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+            sample_bb(dev, 192, 192, &r, &g, &b) && abs(r - 64) <= 4 && abs(g - 144) <= 4 && abs(b - 224) <= 4;
+        printf("Test20(VS3.0-texldl-s3): rgb=(%d,%d,%d) %s\n", r, g, b, ok20 ? "PASS" : "FAIL");
+    } else {
+        printf("Test20(VS3.0-texldl-s3): setup FAIL\n");
+    }
+    dev->SetTexture(D3DVERTEXTEXTURESAMPLER3, NULL);
+    dev->SetVertexShader(NULL);
+    dev->SetPixelShader(NULL);
+    if (fetchSurface) fetchSurface->Release();
+    if (fetchTex) fetchTex->Release();
+    if (fetchVS) fetchVS->Release();
+    if (fetchPS) fetchPS->Release();
 
     const bool cubeRGBA = test_cube(dev, D3DFMT_A8R8G8B8);
     const bool cubeDXT1 = test_cube(dev, D3DFMT_DXT1);
@@ -1388,7 +1477,9 @@ int main(int argc, char **argv) {
     const bool ok18 = cubeRtCaps == D3D_OK && test_cube(dev, D3DFMT_R32F);
     printf("Test18(R32F-CubeRT): query=0x%08lx %s\n", (DWORD)cubeRtCaps, ok18 ? "PASS" : "FAIL");
     passed += (ok18 ? 1 : 0);
-    printf("SUMMARY: %d/18 PASS\n", passed);
+    passed += (ok19 ? 1 : 0);
+    passed += (ok20 ? 1 : 0);
+    printf("SUMMARY: %d/20 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1412,5 +1503,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 18) ? 0 : 5;
+    return (passed == 20) ? 0 : 5;
 }

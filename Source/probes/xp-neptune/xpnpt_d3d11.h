@@ -227,6 +227,8 @@ BOOL npt11_ia_set_vb(NPT11_CLIENT *c, ULONG slot, ULONGLONG vb_id,
 BOOL npt11_ia_set_ib(NPT11_CLIENT *c, ULONGLONG ib_id, ULONG dxgi_fmt, ULONG offset);
 BOOL npt11_ia_set_topology(NPT11_CLIENT *c, ULONG topology);
 BOOL npt11_vs_set_shader(NPT11_CLIENT *c, ULONGLONG vs_id);
+BOOL npt11_vs_set_srvs(NPT11_CLIENT *c, ULONG count, const ULONGLONG *ids);
+BOOL npt11_vs_set_samplers(NPT11_CLIENT *c, ULONG count, const ULONGLONG *ids);
 BOOL npt11_ps_set_shader(NPT11_CLIENT *c, ULONGLONG ps_id);
 BOOL npt11_vs_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id);
 BOOL npt11_ps_set_cb(NPT11_CLIENT *c, ULONG slot, ULONGLONG cb_id);

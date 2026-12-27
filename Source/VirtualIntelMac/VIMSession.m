@@ -2601,8 +2601,6 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,addr=0x2,hostmem=64M,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
                 (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
             self.lastRequestedSize=initialPixels;
-            if(self.dynamicResolutionEnabled)
-                [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
         }
         [baseArguments addObjectsFromArray:VIMWindowsUSBTopologyArgumentsForConfiguration(self.machine.guest,config)];
         NSUInteger winSystemBootIndex=VIMWindowsSystemDiskBootIndex(winFirmware);
@@ -6153,6 +6151,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMScreenRefreshPeriodNs(self.window.screen?:NSScreen.mainScreen,&detectedMHz);
     return (detectedMHz+500)/1000;
 }
+- (BOOL)usesLegacyNeptuneDisplay {
+    return [self.launchedWindowsGPU isEqual:@"neptune"] &&
+        !VIMWindowsCapabilitiesForConfiguration(self.machine.guest,self.machine.configuration).hasWDDM;
+}
 - (void)syncWindowsRefreshRate {
     [self updateInputCoalescerInterval];
     if(!self.machine.windowsGuest||!self.task.running)return;
@@ -6163,7 +6165,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if(mhz==self.lastRequestedRefreshMHz)return;
     self.lastRequestedRefreshMHz=mhz;
     self.preservingPersistedAutoFitTarget=YES;
-    [self.displayConnection requestRefreshRateMHz:mhz];
+    // The QEMU refresh message also reannounces display info to virtio-vga.
+    // XP's polling Neptune filter cannot acknowledge that configuration IRQ.
+    // Keep host presentation adjustable and use the boot cadence for VGA scans.
+    if(![self usesLegacyNeptuneDisplay])
+        [self.displayConnection requestRefreshRateMHz:mhz];
 }
 - (NSString *)displayScalingFilter {return VIMDisplayScalingFilterPreference(self.machine.editableConfiguration);}
 - (NSString *)effectiveDisplayScalingFilter {return VIMEffectiveDisplayScalingFilter(self.machine.editableConfiguration,[VIMMetalView supportsMetalFXScaling]);}
@@ -7028,10 +7034,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 [s.windowsAgent sendSetMouseAccel:!s.machine.relativeMouseRawInputEnabled];
                 [s syncWindowsRefreshRate];
                 if([s.launchedWindowsGPU isEqual:@"neptune"] && s.dynamicResolutionEnabled) {
-                    // The guest driver initially commits its 1024x768
-                    // fallback. Reassert the real window target once the
-                    // agent is up so QEMU can deliver a fresh display event
-                    // even though the dimensions match lastRequestedSize.
+                    // Apply the current window target when the agent is ready.
+                    // Legacy Neptune uses the agent's display-mode command.
                     s.lastRequestedSize=NSZeroSize;
                     [s scheduleResize];
                 }
@@ -9910,10 +9914,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         }
         if(NSEqualSizes(pixels,session.lastRequestedSize))return;
         session.lastRequestedSize=pixels;
-        [session.displayConnection requestWidth:pixels.width height:pixels.height
-            density:session.machine.preMetalGuest?(retina?2:1):0];
-        BOOL usesAgentDisplayResize=![session.launchedWindowsGPU isEqual:@"neptune"]||
-            !VIMWindowsCapabilitiesForConfiguration(session.machine.guest,session.machine.editableConfiguration).hasWDDM;
+        BOOL legacyNeptune=[session usesLegacyNeptuneDisplay];
+        // Legacy Neptune presents the XP desktop through Bochs VBE. Deliver
+        // dimensions through the agent to avoid an unhandled VirtIO INTx.
+        if(!legacyNeptune)
+            [session.displayConnection requestWidth:pixels.width height:pixels.height
+                density:session.machine.preMetalGuest?(retina?2:1):0];
+        BOOL usesAgentDisplayResize=![session.launchedWindowsGPU isEqual:@"neptune"]||legacyNeptune;
         if(session.machine.windowsGuest&&usesAgentDisplayResize&&session.windowsAgent.isConnected) {
             [session.windowsAgent sendSetDisplayModeWidth:(NSInteger)pixels.width height:(NSInteger)pixels.height bpp:32];
         }

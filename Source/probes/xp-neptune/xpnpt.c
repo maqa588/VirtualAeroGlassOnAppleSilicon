@@ -80,7 +80,10 @@ typedef struct _BLOB_ENTRY {
 } BLOB_ENTRY;
 
 typedef struct _DEVICE {
+    BOOLEAN isControl;
     PDEVICE_OBJECT self, lower, pdo;
+    PDEVICE_OBJECT ctrlDevice;
+    PDRIVER_OBJECT driverObject;
     KMUTEX lock;
     BOOLEAN symLinkCreated;
     BOOLEAN ready;
@@ -105,6 +108,12 @@ typedef struct _DEVICE {
     ULONG nextResId;
     BLOB_ENTRY blobs[XPNPT_MAX_BLOBS];
 } DEVICE;
+
+typedef struct _CTRL_DEVICE {
+    BOOLEAN isControl;
+    PDEVICE_OBJECT self;
+    DEVICE *owner;
+} CTRL_DEVICE;
 
 #define READ16(p, offset) READ_REGISTER_USHORT((PUSHORT)((p) + (offset)))
 #define READ32(p, offset) READ_REGISTER_ULONG((PULONG)((p) + (offset)))
@@ -467,6 +476,10 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
         IoDeleteSymbolicLink(&symLink);
         dev->symLinkCreated = FALSE;
     }
+    if (dev->ctrlDevice) {
+        IoDeleteDevice(dev->ctrlDevice);
+        dev->ctrlDevice = NULL;
+    }
 
     if (dev->common) {
         if (!ResetDevice(dev->common)) {
@@ -564,6 +577,18 @@ static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
 
     RtlInitUnicodeString(&devName, XPNPT_DEVICE_NAME_W);
     RtlInitUnicodeString(&symLink, XPNPT_SYMLINK_NAME_W);
+    status = IoCreateDevice(dev->driverObject, sizeof(CTRL_DEVICE), &devName,
+        FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &dev->ctrlDevice);
+    if (!NT_SUCCESS(status)) goto fail;
+    {
+        CTRL_DEVICE *ctrl = dev->ctrlDevice->DeviceExtension;
+        RtlZeroMemory(ctrl, sizeof(*ctrl));
+        ctrl->isControl = TRUE;
+        ctrl->self = dev->ctrlDevice;
+        ctrl->owner = dev;
+        dev->ctrlDevice->Flags |= DO_BUFFERED_IO;
+        dev->ctrlDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+    }
     status = IoCreateSymbolicLink(&symLink, &devName);
     if (!NT_SUCCESS(status)) goto fail;
     dev->symLinkCreated = TRUE;
@@ -583,11 +608,34 @@ fail:
     return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
 }
 
-static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
+static NTSTATUS Forward(PDEVICE_OBJECT device, PIRP irp)
 {
     DEVICE *dev = device->DeviceExtension;
+    IoSkipCurrentIrpStackLocation(irp);
+    return IoCallDriver(dev->lower, irp);
+}
+
+static NTSTATUS DispatchPassThrough(PDEVICE_OBJECT device, PIRP irp)
+{
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    if (*isCtrl) {
+        irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    return Forward(device, irp);
+}
+
+static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
+{
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    DEVICE *dev;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     NTSTATUS status;
+
+    if (!*isCtrl) return Forward(device, irp);
+    dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
     KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
     if (!dev->ready || dev->queueDead) {
@@ -608,8 +656,12 @@ static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
 
 static NTSTATUS HandleCleanup(PDEVICE_OBJECT device, PIRP irp)
 {
-    DEVICE *dev = device->DeviceExtension;
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    DEVICE *dev;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+
+    if (!*isCtrl) return Forward(device, irp);
+    dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
     KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
     if (stack->FileObject == dev->ownerFile) {
@@ -626,7 +678,8 @@ static NTSTATUS HandleCleanup(PDEVICE_OBJECT device, PIRP irp)
 
 static NTSTATUS HandleClose(PDEVICE_OBJECT device, PIRP irp)
 {
-    UNREFERENCED_PARAMETER(device);
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    if (!*isCtrl) return Forward(device, irp);
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -737,7 +790,8 @@ fail:
 
 static NTSTATUS HandleDeviceControl(PDEVICE_OBJECT device, PIRP irp)
 {
-    DEVICE *dev = device->DeviceExtension;
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    DEVICE *dev;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
     ULONG inLen = stack->Parameters.DeviceIoControl.InputBufferLength;
@@ -745,6 +799,9 @@ static NTSTATUS HandleDeviceControl(PDEVICE_OBJECT device, PIRP irp)
     PVOID buf = irp->AssociatedIrp.SystemBuffer;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
+
+    if (!*isCtrl) return Forward(device, irp);
+    dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
     KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
 
@@ -886,16 +943,18 @@ done:
     return status;
 }
 
-static NTSTATUS Forward(PDEVICE_OBJECT device, PIRP irp)
-{
-    DEVICE *dev = device->DeviceExtension;
-    IoSkipCurrentIrpStackLocation(irp);
-    return IoCallDriver(dev->lower, irp);
-}
-
 static NTSTATUS Power(PDEVICE_OBJECT device, PIRP irp)
 {
-    DEVICE *dev = device->DeviceExtension;
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    DEVICE *dev;
+    if (*isCtrl) {
+        PoStartNextPowerIrp(irp);
+        irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    dev = device->DeviceExtension;
     PoStartNextPowerIrp(irp);
     IoSkipCurrentIrpStackLocation(irp);
     return PoCallDriver(dev->lower, irp);
@@ -903,15 +962,27 @@ static NTSTATUS Power(PDEVICE_OBJECT device, PIRP irp)
 
 static NTSTATUS Pnp(PDEVICE_OBJECT device, PIRP irp)
 {
-    DEVICE *dev = device->DeviceExtension;
+    BOOLEAN *isCtrl = (BOOLEAN *)device->DeviceExtension;
+    DEVICE *dev;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     NTSTATUS status;
+
+    if (*isCtrl) {
+        irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    dev = device->DeviceExtension;
 
     switch (stack->MinorFunction) {
     case IRP_MN_START_DEVICE:
         IoCopyCurrentIrpStackLocationToNext(irp);
         status = WaitLower(dev, irp);
-        if (NT_SUCCESS(status)) status = StartHardware(dev, stack);
+        if (NT_SUCCESS(status)) {
+            /* Never block vagvbe.sys 2D display startup if Neptune transport init fails. */
+            (VOID)StartHardware(dev, stack);
+        }
         irp->IoStatus.Status = status;
         irp->IoStatus.Information = 0;
         IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -950,27 +1021,28 @@ static NTSTATUS Pnp(PDEVICE_OBJECT device, PIRP irp)
 
 static NTSTATUS AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
 {
-    UNICODE_STRING devName;
     PDEVICE_OBJECT device;
     DEVICE *dev;
     NTSTATUS status;
 
-    RtlInitUnicodeString(&devName, XPNPT_DEVICE_NAME_W);
-    status = IoCreateDevice(driver, sizeof(DEVICE), &devName,
+    /* Unnamed WDM lower filter DO sitting between pci.sys PDO and vagvbe.sys FDO. */
+    status = IoCreateDevice(driver, sizeof(DEVICE), NULL,
         FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &device);
     if (!NT_SUCCESS(status)) return status;
 
     dev = device->DeviceExtension;
     RtlZeroMemory(dev, sizeof(*dev));
     KeInitializeMutex(&dev->lock, 0);
+    dev->isControl = FALSE;
     dev->self = device;
     dev->pdo = pdo;
+    dev->driverObject = driver;
     dev->lower = IoAttachDeviceToDeviceStack(device, pdo);
     if (!dev->lower) {
         IoDeleteDevice(device);
         return STATUS_NO_SUCH_DEVICE;
     }
-    device->Flags |= DO_BUFFERED_IO | DO_POWER_PAGABLE;
+    device->Flags |= (dev->lower->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE));
     device->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }
@@ -985,7 +1057,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     ULONG i;
     UNREFERENCED_PARAMETER(path);
     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
-        driver->MajorFunction[i] = Forward;
+        driver->MajorFunction[i] = DispatchPassThrough;
     driver->MajorFunction[IRP_MJ_CREATE] = HandleCreate;
     driver->MajorFunction[IRP_MJ_CLEANUP] = HandleCleanup;
     driver->MajorFunction[IRP_MJ_CLOSE] = HandleClose;

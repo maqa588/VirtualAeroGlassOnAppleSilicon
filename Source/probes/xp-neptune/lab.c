@@ -30,10 +30,19 @@ static int Inspect(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL remove)
     HKEY key;
     LONG rc;
     char service[128] = {0};
+    char filters[512] = {0};
+    BOOL hasFilter = FALSE;
+    char *f;
     SetupDiGetDeviceRegistryPropertyA(list, device, SPDRP_SERVICE, NULL,
         (BYTE *)service, sizeof(service)-1, NULL);
-    printf("Non-VGA VirtIO GPU service: %s\n", service);
-    if (_stricmp(service, "xpnpt")) return 2;
+    if (SetupDiGetDeviceRegistryPropertyA(list, device, SPDRP_LOWERFILTERS, &type,
+        (BYTE *)filters, sizeof(filters)-2, NULL) && type == REG_MULTI_SZ) {
+        for (f = filters; *f; f += strlen(f) + 1)
+            if (!_stricmp(f, "xpnpt")) { hasFilter = TRUE; break; }
+    }
+    printf("VirtIO GPU service: %s (lowerFilter xpnpt: %s)\n",
+           service, hasFilter ? "yes" : "no");
+    if (_stricmp(service, "xpnpt") && !hasFilter) return 2;
     if (remove) {
         if (SetupDiCallClassInstaller(DIF_REMOVE, list, device)) return 0;
         printf("Remove failed %lu\n", GetLastError());

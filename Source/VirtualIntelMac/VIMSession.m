@@ -2568,6 +2568,21 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             ]];
             self.tpmDeviceAttached=YES;
         }
+        if(windowsPreWDDMNeptune) {
+            uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+            self.lastRequestedRefreshMHz=initialRefreshMHz;
+            self.displayView.asynchronousDrawableAcquisition=YES;
+            self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
+            self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
+            // Pin virtio-vga-gl to PCI slot 00:02.0 (matching -vga std) so
+            // piix3-usb-uhci (usb-kbd/usb-tablet), rtl8139, and AC97 keep
+            // their exact original PCI slot numbers on pre-WDDM XP guests.
+            [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,addr=0x2,hostmem=64M,blob=true,neptune=true,xres=%lu,yres=%lu,refresh_rate=%u",
+                (unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+            self.lastRequestedSize=initialPixels;
+            if(self.dynamicResolutionEnabled)
+                [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
+        }
         [baseArguments addObjectsFromArray:VIMWindowsUSBTopologyArgumentsForConfiguration(self.machine.guest,config)];
         NSUInteger winSystemBootIndex=VIMWindowsSystemDiskBootIndex(winFirmware);
         NSUInteger winCDROMBootIndex=VIMWindowsCDROMBootIndex(winFirmware);
@@ -2608,16 +2623,14 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_DPI=%u",desiredDPI]]];
         }
         [baseArguments addObjectsFromArray:@[@"-smbios",[NSString stringWithFormat:@"type=11,value=VAG_MOUSE_ACCEL=%d",self.machine.relativeMouseRawInputEnabled?0:1]]];
-        if(windowsNeptuneGPU) {
+        if(windowsNeptuneGPU&&!windowsPreWDDMNeptune) {
             uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
             self.lastRequestedRefreshMHz=initialRefreshMHz;
             self.displayView.asynchronousDrawableAcquisition=YES;
             self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
             self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
-            NSString *hostMemArg=windowsPreWDDMNeptune?@"64M":VIMWindowsHostMemArgument(winVRAMMiB);
-            BOOL enableVenus=windowsVenusGPU&&!windowsPreWDDMNeptune;
             [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=%@,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
-                hostMemArg,enableVenus?@",venus=true":@"",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+                VIMWindowsHostMemArgument(winVRAMMiB),windowsVenusGPU?@",venus=true":@"",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
             self.lastRequestedSize=initialPixels;
             if(self.dynamicResolutionEnabled)
                 [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];
@@ -9877,7 +9890,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         session.lastRequestedSize=pixels;
         [session.displayConnection requestWidth:pixels.width height:pixels.height
             density:session.machine.preMetalGuest?(retina?2:1):0];
-        if(session.machine.windowsGuest&&![session.launchedWindowsGPU isEqual:@"neptune"]&&session.windowsAgent.isConnected) {
+        BOOL usesAgentDisplayResize=![session.launchedWindowsGPU isEqual:@"neptune"]||
+            !VIMWindowsCapabilitiesForConfiguration(session.machine.guest,session.machine.editableConfiguration).hasWDDM;
+        if(session.machine.windowsGuest&&usesAgentDisplayResize&&session.windowsAgent.isConnected) {
             [session.windowsAgent sendSetDisplayModeWidth:(NSInteger)pixels.width height:(NSInteger)pixels.height bpp:32];
         }
     }];

@@ -12,9 +12,11 @@
 
 #include "videoprt_min.h"
 
-/* QEMU standard VGA PCI IDs (-vga std) */
+/* QEMU standard VGA PCI IDs (-vga std) and VirtIO-VGA-GL single-GPU IDs */
 #define VAGVBE_PCI_VENDOR_ID            0x1234
 #define VAGVBE_PCI_DEVICE_ID            0x1111
+#define VAGVBE_VIRTIO_VENDOR_ID         0x1AF4
+#define VAGVBE_VIRTIO_DEVICE_ID         0x1050
 
 /* Bochs VBE DISPI registers */
 #define VBE_DISPI_IOPORT_INDEX          0x01CE
@@ -262,6 +264,7 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
     ULONG i;
     BOOLEAN FoundFb = FALSE;
     BOOLEAN FoundMmio = FALSE;
+    BOOLEAN IsVirtioVga = FALSE;
     PHYSICAL_ADDRESS MmioPhys;
     ULONG MmioLen = 0;
     USHORT DispiId;
@@ -288,6 +291,24 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         &DeviceId,
         &Slot);
     if (Status != NO_ERROR) {
+        VideoPortZeroMemory(AccessRanges, sizeof(AccessRanges));
+        VendorId = VAGVBE_VIRTIO_VENDOR_ID;
+        DeviceId = VAGVBE_VIRTIO_DEVICE_ID;
+        Slot = 0;
+        Status = VideoPortGetAccessRanges(
+            Ext,
+            0,
+            NULL,
+            VAGVBE_MAX_ACCESS_RANGES,
+            AccessRanges,
+            &VendorId,
+            &DeviceId,
+            &Slot);
+        if (Status == NO_ERROR) {
+            IsVirtioVga = TRUE;
+        }
+    }
+    if (Status != NO_ERROR) {
         VideoPortDebugPrint(Error, "vagvbe: VideoPortGetAccessRanges failed (%u)\n", Status);
         return Status;
     }
@@ -296,8 +317,19 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         if (AccessRanges[i].RangeLength == 0 || AccessRanges[i].RangeInIoSpace) {
             continue;
         }
-        /* BAR0: Linear framebuffer (>= 1 MiB); pick the largest memory BAR. */
-        if (AccessRanges[i].RangeLength >= 0x100000U) {
+        if (IsVirtioVga) {
+            /* Single-GPU virtio-vga-gl: pick the FIRST 1 MiB..32 MiB memory BAR
+             * (BAR0 = VGA LFB), never BAR4 (64 MiB+ VirtIO hostmem), and never
+             * map BAR2 as VGA MMIO (use Bochs DISPI I/O ports 0x01CE/0x01CF). */
+            if (!FoundFb &&
+                AccessRanges[i].RangeLength >= 0x100000U &&
+                AccessRanges[i].RangeLength <= 0x2000000U) {
+                Ext->FbPhysAddr = AccessRanges[i].RangeStart;
+                Ext->FbBarLength = AccessRanges[i].RangeLength;
+                FoundFb = TRUE;
+            }
+        } else if (AccessRanges[i].RangeLength >= 0x100000U) {
+            /* BAR0: Linear framebuffer (>= 1 MiB); pick the largest memory BAR. */
             if (!FoundFb || AccessRanges[i].RangeLength > Ext->FbBarLength) {
                 Ext->FbPhysAddr = AccessRanges[i].RangeStart;
                 Ext->FbBarLength = AccessRanges[i].RangeLength;

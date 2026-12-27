@@ -5,6 +5,10 @@ if not exist C:\xpnpt mkdir C:\xpnpt
 if not exist C:\xpnpt\triton9 mkdir C:\xpnpt\triton9
 if not exist C:\xpnpt\triton9\compat mkdir C:\xpnpt\triton9\compat
 copy /y "%~dp0xpnpt.*" C:\xpnpt\ >nul
+if exist "%~dp0..\..\drivers\xp-vbe\vagvbe.c" copy /y "%~dp0..\..\drivers\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
+if exist "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" copy /y "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" C:\xpnpt\ >nul
+if exist "%~dp0vagvbe.c" copy /y "%~dp0vagvbe.c" C:\xpnpt\ >nul
+if exist "%~dp0videoprt_min.h" copy /y "%~dp0videoprt_min.h" C:\xpnpt\ >nul
 copy /y "%~dp0xpnpt_ioctl.h" C:\xpnpt\ >nul
 copy /y "%~dp0xpnpt_d3d11.*" C:\xpnpt\ >nul
 copy /y "%~dp0xpd3d9.*" C:\xpnpt\ >nul
@@ -20,6 +24,12 @@ cl /nologo /c /W4 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 /DWINVER=0x0501 /D_WIN32_W
 if errorlevel 1 exit /b 1
 link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:xpnpt.sys xpnpt.obj /libpath:"%KIT%\lib\wxp\i386" ntoskrnl.lib hal.lib
 if errorlevel 1 exit /b 1
+if exist vagvbe.c (
+    cl /nologo /c /W3 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 vagvbe.c
+    if errorlevel 1 exit /b 1
+    link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:vagvbe.sys vagvbe.obj /libpath:"%KIT%\lib\wxp\i386" videoprt.lib
+    if errorlevel 1 exit /b 1
+)
 cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 lab.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" setupapi.lib newdev.lib advapi32.lib
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 xptri.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib
@@ -35,4 +45,4 @@ link /nologo /dll /def:xpd3d9.def /subsystem:windows,5.01 /machine:x86 /out:d3d9
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I"%KIT%\inc\api" /I"%KIT%\inc\crt" d3d9test.cpp /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib
 if errorlevel 1 exit /b 1
-echo XP Neptune v0.5 (xpnpt.sys, xptri.exe, d3d9.dll, d3d9test.exe) built in C:\xpnpt
+echo XP Neptune v0.5.1 (vagvbe.sys, xpnpt.sys, xptri.exe, d3d9.dll, d3d9test.exe) built in C:\xpnpt

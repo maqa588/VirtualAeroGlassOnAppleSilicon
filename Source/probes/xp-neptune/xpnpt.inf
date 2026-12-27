@@ -1,38 +1,70 @@
 ; SPDX-License-Identifier: MIT
+; Unified single-GPU XP x86 Display driver stack for VirtIO-VGA-GL (1AF4:1050):
+;   Function driver: vagvbe.sys (Bochs VBE DISPI I/O) + inbox framebuf.dll
+;   Lower filter:    xpnpt.sys  (VirtIO-GPU Neptune v2 transport on \\.\XpNeptune0)
 [Version]
 Signature="$Windows NT$"
-Class=System
-ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Class=Display
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Vendor%
-DriverVer=12/27/2026,0.5.0.0
-
-[Manufacturer]
-%Vendor%=Lab,NTx86.5.1
-
-[Lab.NTx86.5.1]
-%Title%=Probe,PCI\VEN_1AF4&DEV_1050&CC_0380
-%Title%=Probe,PCI\VEN_1AF4&DEV_1050
-
-[Probe.NT]
-CopyFiles=DriverFiles
-
-[DriverFiles]
-xpnpt.sys
+DriverVer=12/27/2026,0.5.1.0
 
 [DestinationDirs]
-DriverFiles=12
+DefaultDestDir = 11
+DriverFiles = 12
 
 [SourceDisksNames]
 1=%Title%,,,
 
 [SourceDisksFiles]
+vagvbe.sys=1
 xpnpt.sys=1
 
-[Probe.NT.Services]
-AddService=xpnpt,0x2,Service
+[Manufacturer]
+%Vendor%=Lab,NTx86.5.1
 
-[Service]
-DisplayName=%Title%
+[Lab.NTx86.5.1]
+%Title%=Probe,PCI\VEN_1AF4&DEV_1050
+%TitleNonVga%=Probe,PCI\VEN_1AF4&DEV_1050&CC_0380
+
+[Probe.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+vagvbe.sys,,,2
+xpnpt.sys,,,2
+
+[Probe.NT.SoftwareSettings]
+AddReg=VagVbe_SoftwareDeviceSettings
+
+[VagVbe_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers, 0x00010000, framebuf
+HKR,, VgaCompatible,           0x00010001, 0
+HKR,, DefaultSettings.XResolution, 0x00010001, 1280
+HKR,, DefaultSettings.YResolution, 0x00010001, 800
+HKR,, DefaultSettings.BitsPerPel,  0x00010001, 32
+HKR,, DefaultSettings.VRefresh,    0x00010001, 60
+
+[Probe.NT.HW]
+AddReg=Probe_HW_AddReg
+
+[Probe_HW_AddReg]
+HKR,, LowerFilters, 0x00010000, xpnpt
+
+[Probe.NT.Services]
+AddService=vagvbe,0x00000002,VagVbe_Service
+AddService=xpnpt,0x00000000,XpNpt_Service
+
+[VagVbe_Service]
+DisplayName=%VagVbeDesc%
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\vagvbe.sys
+
+[XpNpt_Service]
+DisplayName=%XpNptDesc%
 ServiceType=1
 StartType=3
 ErrorControl=1
@@ -40,4 +72,7 @@ ServiceBinary=%12%\xpnpt.sys
 
 [Strings]
 Vendor="Virtual Aero Glass Lab"
-Title="XP Neptune transport driver"
+Title="Virtual Aero Glass XP Neptune Display (Single GPU)"
+TitleNonVga="Virtual Aero Glass XP Neptune Display (Non-VGA)"
+VagVbeDesc="Virtual Aero Glass Bochs VBE Display"
+XpNptDesc="XP Neptune transport lower filter"

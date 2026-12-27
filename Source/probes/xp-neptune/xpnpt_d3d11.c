@@ -160,12 +160,12 @@ typedef struct _NPT_CMD_UNMAP {
     ULONG shmem_offset;
 } NPT_CMD_UNMAP;
 
-typedef struct _NPT_CMD_SHARED_EXPORT_BLOB {
+typedef struct _NPT_CMD_EXPORT_BLOB {
     NPT_HDR header;
     ULONGLONG blob_id;
     ULONG shmem_res_id;
     ULONG shmem_offset;
-} NPT_CMD_SHARED_EXPORT_BLOB;
+} NPT_CMD_EXPORT_BLOB;
 
 typedef char chk_hdr[(sizeof(NPT_HDR) == 24) ? 1 : -1];
 typedef char chk_set_reply[(sizeof(NPT_CMD_SET_REPLY) == 40) ? 1 : -1];
@@ -174,7 +174,7 @@ typedef char chk_res_update[(sizeof(NPT_CMD_RES_UPDATE) == 80) ? 1 : -1];
 typedef char chk_map[(sizeof(NPT_CMD_MAP) == 96) ? 1 : -1];
 typedef char chk_map_reply[(sizeof(NPT_MAP_REPLY) == 24) ? 1 : -1];
 typedef char chk_unmap[(sizeof(NPT_CMD_UNMAP) == 80) ? 1 : -1];
-typedef char chk_export_blob[(sizeof(NPT_CMD_SHARED_EXPORT_BLOB) == 40) ? 1 : -1];
+typedef char chk_export_blob[(sizeof(NPT_CMD_EXPORT_BLOB) == 40) ? 1 : -1];
 
 typedef struct _WRITER {
     unsigned char *buf;
@@ -1336,7 +1336,7 @@ BOOL npt11_export_scanout_blob(NPT11_CLIENT *c, ULONGLONG tex_id,
                                ULONG *out_res_id, ULONG *out_stride,
                                ULONG *out_offset, ULONG *out_size)
 {
-    NPT_CMD_SHARED_EXPORT_BLOB cmd;
+    NPT_CMD_EXPORT_BLOB cmd;
     NPT_REPLY_HDR rep;
     XPNPT_SCANOUT_BLOB_CREATE_IN cin;
     XPNPT_SCANOUT_BLOB_CREATE_OUT cout;

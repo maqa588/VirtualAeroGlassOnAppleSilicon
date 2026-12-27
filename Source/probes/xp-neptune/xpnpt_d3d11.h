@@ -107,6 +107,7 @@ typedef struct _NPT11_CLIENT {
     ULONG ctx_id;
     ULONG ring_res_id;
     ULONG read_res_id;
+    ULONG read_size;
     unsigned char *ring_va;
     unsigned char *read_va;
     volatile ULONG *head;
@@ -125,7 +126,7 @@ typedef struct _NPT11_CLIENT {
     ULONG hostmem_size;
 } NPT11_CLIENT;
 
-BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name);
+BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name, ULONG width, ULONG height);
 void npt11_close(NPT11_CLIENT *c);
 BOOL npt11_create_device(NPT11_CLIENT *c, ULONG *out_fl);
 BOOL npt11_flush_wait(NPT11_CLIENT *c, ULONG timeout_ms);

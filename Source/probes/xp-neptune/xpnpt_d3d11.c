@@ -23,7 +23,6 @@ void npt_set_host_workaround_flags(uint32_t flags)
 }
 
 #define RING_BLOB_SIZE   131072UL
-#define READ_BLOB_SIZE   (2UL * 1024UL * 1024UL)
 
 #define RING_HEAD_OFF    0UL
 #define RING_TAIL_OFF    64UL
@@ -373,7 +372,7 @@ static BOOL ring_async(NPT11_CLIENT *c, WRITER *w)
     return ring_write(c, w->buf, w->pos);
 }
 
-BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name)
+BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name, ULONG width, ULONG height)
 {
     XPNPT_INFO info;
     XPNPT_CTX_CREATE_IN cin;
@@ -381,9 +380,17 @@ BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name)
     XPNPT_BLOB_CREATE_IN bin;
     XPNPT_BLOB_CREATE_OUT bout;
     NPT_CMD_CREATE_RING cr;
+    ULONGLONG row_bytes, read_bytes;
     DWORD bytes = 0;
 
     memset(c, 0, sizeof(*c));
+    if (!width || !height || width > 4096 || height > 4096) return FALSE;
+    // D3D11 staging rows may be padded. Budget 256-byte row alignment.
+    row_bytes = ((ULONGLONG)width * 4 + 255) & ~255ULL;
+    read_bytes = (row_bytes * height + XPNPT_PAGE_SIZE - 1) &
+                                 ~(ULONGLONG)(XPNPT_PAGE_SIZE - 1);
+    if (read_bytes > XPNPT_MAX_BLOB_BYTES) return FALSE;
+    c->read_size = (ULONG)read_bytes;
     c->dev = CreateFileA(XPNPT_WIN32_PATH_A, GENERIC_READ | GENERIC_WRITE,
                          0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (c->dev == INVALID_HANDLE_VALUE) return FALSE;
@@ -424,7 +431,7 @@ BOOL npt11_open(NPT11_CLIENT *c, const char *ctx_name)
     c->ring_buf = c->ring_va + RING_BUF_OFF;
     c->reply_buf = c->ring_va + RING_REPLY_OFF;
 
-    bin.size = READ_BLOB_SIZE;
+    bin.size = c->read_size;
     if (!DeviceIoControl(c->dev, IOCTL_XPNPT_BLOB_CREATE,
                          &bin, sizeof(bin), &bout, sizeof(bout), &bytes, NULL)) {
         npt11_close(c);
@@ -911,7 +918,6 @@ BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
 {
     const unsigned char *src = (const unsigned char *)data;
     ULONG y = 0;
-    ULONG box_r = is_bc ? ((w_px + 3UL) & ~3UL) : w_px;
     ULONG max_units;
     static const unsigned char zeros[8] = { 0 };
 
@@ -950,13 +956,15 @@ BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,
         upd.row_pitch = row_pitch;
         upd.depth_pitch = strip_bytes;
         upd.byte_size = strip_bytes;
-        upd.has_box = 1;
-        upd.box_left = 0;
-        upd.box_top = y;
-        upd.box_front = 0;
-        upd.box_right = box_r;
-        upd.box_bottom = box_b;
-        upd.box_back = 1;
+        // A whole-mip upload needs no box. BC payloads still use whole blocks
+        // even when the logical mip is smaller than one block (2x2 or 1x1).
+        if (y || box_b < h_px) {
+            upd.has_box = 1;
+            upd.box_top = y;
+            upd.box_right = w_px;
+            upd.box_bottom = box_b < h_px ? box_b : h_px;
+            upd.box_back = 1;
+        }
         upd.context_id = c->ctx_obj_id;
         if (!ring_write(c, &upd, sizeof(upd))) return FALSE;
         if (!ring_write(c, src + src_off, strip_bytes)) return FALSE;
@@ -1229,7 +1237,7 @@ BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
     map_cmd.resource_id = stg_tex_id;
     map_cmd.access_flags = NPT_MAP_ACCESS_READ;
     map_cmd.shmem_res_id = c->read_res_id;
-    map_cmd.byte_size = READ_BLOB_SIZE;
+    map_cmd.byte_size = c->read_size;
     map_cmd.mip_rows = h_px;
     map_cmd.mip_depth = 1;
     if (!ring_sync(c, &map_cmd, sizeof(map_cmd), &map_rep, sizeof(map_rep)))
@@ -1237,7 +1245,7 @@ BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
 
     if (out_pitch) *out_pitch = map_rep.row_pitch;
     if (map_rep.row_pitch < w_px * 4 ||
-        (ULONGLONG)map_rep.row_pitch * h_px > READ_BLOB_SIZE ||
+        (ULONGLONG)map_rep.row_pitch * h_px > c->read_size ||
         map_rep.mapped_size < (ULONG)(map_rep.row_pitch * h_px)) {
         memset(&unmap_cmd, 0, sizeof(unmap_cmd));
         unmap_cmd.header.cmd_type = NPT_CMD_RESOURCE_UNMAP;

@@ -46,6 +46,8 @@ DirectX 9.0c 是 runtime 版本。同一个 runtime 可以服务不同能力等�
 
 再试 3DMark03 时，从同一个命令提示符将 `VAG_XPD3D9_TRACE` 设置为可写的本地日志绝对路径。重新编译的应用局部 DLL 会记录模块路径、适配器和设备创建查询，便于定位后续退出位置。
 
+四项游戏测试变为可选后，3DMark03 能创建设备并开始上传纹理。实际运行暴露了两个首帧问题。压缩纹理最小 mip 的数据需要完整压缩块，上传区域仍受逻辑尺寸限制。整 mip 上传现在省略区域结构。1280×800 的 BGRA8 帧需要至少 4,096,000 字节，超过旧回读缓冲的 2 MiB。现在按 backbuffer 尺寸和行对齐分配。XP / DXMT 副本实测 1×1 cube mip 回归及 `d3d9test --present-1280x800` 的 Present 和末端像素均通过。3DMark03 场景仍需复测。
+
 ## 开源复用范围
 
 - **D3D8/8.1** 可先评估 BSD-2-Clause 的 d3d8to9，复用 COM 接口和 shader/声明映射。其入口调用 `Direct3DCreate9`，还涉及 D3DX。固定版本后核对 x86 XP 构建与导入表，确认调用实际落在 Neptune 的应用局部路径。参见 [d3d8to9](https://github.com/crosire/d3d8to9)。

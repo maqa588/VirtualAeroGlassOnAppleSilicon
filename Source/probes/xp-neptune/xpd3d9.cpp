@@ -785,6 +785,7 @@ public:
     STDMETHOD(GetSwapChain)(UINT, IDirect3DSwapChain9 **) { return E_NOTIMPL; }
     STDMETHOD_(UINT, GetNumberOfSwapChains)() { return 1; }
     STDMETHOD(Reset)(D3DPRESENT_PARAMETERS *) { InitDefaults(); return D3D_OK; }
+    bool presentLogged, presentFailureLogged;
     STDMETHOD(Present)(const RECT *, const RECT *, HWND hDest, const RGNDATA *);
     STDMETHOD(GetBackBuffer)(UINT, UINT, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **ppBB) {
         if (!ppBB) return D3DERR_INVALIDCALL;
@@ -1446,6 +1447,7 @@ XpD3D9Device::XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp)
       curVB(NULL), curVBOffset(0), curVBStride(0), curIB(NULL),
       nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0)
 {
+    presentLogged = presentFailureLogged = false;
     memset(&npt, 0, sizeof(npt));
     memset(&ffState, 0, sizeof(ffState));
     memset(vsConstF, 0, sizeof(vsConstF));
@@ -1473,10 +1475,9 @@ XpD3D9Device::XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp)
             width = (UINT)rc.right; height = (UINT)rc.bottom;
         }
     }
-    lastFrame = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, width * height * 4);
+    if (!npt11_open(&npt, "xpd3d9", width, height)) return;
+    lastFrame = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)width * height * 4);
     if (!lastFrame) return;
-
-    if (!npt11_open(&npt, "xpd3d9")) return;
     ULONG fl = 0;
     if (!npt11_create_device(&npt, &fl)) return;
 
@@ -2207,7 +2208,18 @@ BOOL XpD3D9Device::ReadbackBackbuffer() {
 }
 
 STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const RGNDATA *) {
-    if (!ReadbackBackbuffer()) return D3DERR_DEVICELOST;
+    if (!presentLogged) {
+        trace_adapter("First Present backbuffer=%ux%u readback=%lu bytes\n", width, height,
+                      npt.read_size);
+        presentLogged = true;
+    }
+    if (!ReadbackBackbuffer()) {
+        if (!presentFailureLogged) {
+            trace_adapter("Present readback failed -> D3DERR_DEVICELOST\n");
+            presentFailureLogged = true;
+        }
+        return D3DERR_DEVICELOST;
+    }
     HWND target = hDest ? hDest : hwnd;
     if (target && IsWindow(target)) {
         HDC hdc = GetDC(target);

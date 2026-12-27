@@ -129,7 +129,7 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     static const WORD colors565[6] = { 0xf800, 0x07e0, 0x001f, 0xffe0, 0xf81f, 0x07ff };
     const bool compressed = format != D3DFMT_A8R8G8B8;
     IDirect3DCubeTexture9 *cube = NULL;
-    HRESULT hr = dev->CreateCubeTexture(8, 2, 0, format, D3DPOOL_MANAGED, &cube, NULL);
+    HRESULT hr = dev->CreateCubeTexture(8, 4, 0, format, D3DPOOL_MANAGED, &cube, NULL);
     if (FAILED(hr) || !cube) {
         printf("Cube format %08lx CreateCubeTexture = %08lx\n", (DWORD)format, (DWORD)hr);
         return false;
@@ -138,7 +138,7 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     for (UINT face = 0; face < 6 && ok; ++face) {
         IDirect3DSurface9 *surface = NULL;
         D3DLOCKED_RECT lock;
-        hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 1, &surface);
+        hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)face, 3, &surface);
         if (SUCCEEDED(hr)) hr = surface->LockRect(&lock, NULL, 0);
         if (SUCCEEDED(hr)) {
             BYTE *data = (BYTE *)lock.pBits;
@@ -148,10 +148,7 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
                 memset(data + alpha, 0, 8);
                 memcpy(data + alpha, &colors565[face], sizeof(WORD));
             } else {
-                for (UINT y = 0; y < 4; ++y) {
-                    DWORD *row = (DWORD *)(data + y * lock.Pitch);
-                    for (UINT x = 0; x < 4; ++x) row[x] = colors[face];
-                }
+                memcpy(data, &colors[face], sizeof(DWORD));
             }
             hr = surface->UnlockRect();
         }
@@ -172,7 +169,7 @@ static bool test_cube(IDirect3DDevice9 *dev, D3DFORMAT format) {
     dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
     dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 1);
+    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 3);
     dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0));
     ok = SUCCEEDED(dev->SetTexture(0, cube)) && ok;
     dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
@@ -217,10 +214,12 @@ int main(int argc, char **argv) {
     int hold_sec = 0;
     bool caps_only = false;
     bool system_runtime = false;
+    bool large_present = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold_sec = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--caps-only")) caps_only = true;
         else if (!strcmp(argv[i], "--system-runtime")) system_runtime = true;
+        else if (!strcmp(argv[i], "--present-1280x800")) large_present = true;
     }
 
     const char *dll = "d3d9.dll";
@@ -284,8 +283,8 @@ int main(int argc, char **argv) {
     memset(&pp, 0, sizeof(pp));
     pp.Windowed = TRUE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-    pp.BackBufferWidth = WIN_W;
-    pp.BackBufferHeight = WIN_H;
+    pp.BackBufferWidth = large_present ? 1280 : WIN_W;
+    pp.BackBufferHeight = large_present ? 800 : WIN_H;
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.EnableAutoDepthStencil = TRUE;
     pp.AutoDepthStencilFormat = D3DFMT_D24S8;
@@ -298,6 +297,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "CreateDevice failed hr=0x%08lx\n", (unsigned long)hr);
         d3d->Release();
         return 4;
+    }
+    if (large_present) {
+        int r = 0, g = 0, b = 0;
+        const bool passed = SUCCEEDED(dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff336699, 1.0f, 0)) &&
+                            SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+                            sample_bb(dev, 1279, 799, &r, &g, &b) &&
+                            r == 0x33 && g == 0x66 && b == 0x99;
+        printf("1280x800 Present + last pixel (%d,%d,%d): %s\n", r, g, b,
+               passed ? "PASS" : "FAIL");
+        dev->Release();
+        d3d->Release();
+        DestroyWindow(hwnd);
+        FreeLibrary(hMod);
+        return passed ? 0 : 5;
     }
     dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     dev->SetRenderState(D3DRS_LIGHTING, FALSE);

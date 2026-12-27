@@ -1398,7 +1398,8 @@ public:
     ULONG scanoutResId[2];
     ULONG scanoutStride[2];
     ULONG scanoutOffset[2];
-    UINT scanoutCur;
+    BOOL scanoutPending;
+    UINT scanoutCur, scanoutPendingIdx;
     ULONGLONG rtTex, stgTex, rtv, dsTex, dsv;
     ULONGLONG upVB, upIB;
     ULONGLONG cbFFVS, cbVSMisc, cbPSMisc, cbVSIntBool, cbPSIntBool;
@@ -2864,7 +2865,7 @@ STDMETHODIMP XpStateBlock::Apply() {
 /* ---- XpD3D9Device ---- */
 XpD3D9Device::XpD3D9Device(IDirect3D9 *parent, HWND h, const D3DPRESENT_PARAMETERS *pp)
     : refs(1), parentD3D(parent), ok(FALSE), hwnd(h), width(384), height(384), hasDepth(FALSE),
-      windowed(TRUE), directScanout(FALSE), scanoutCur(0),
+      windowed(TRUE), directScanout(FALSE), scanoutPending(FALSE), scanoutCur(0), scanoutPendingIdx(0),
       rtTex(0), stgTex(0), rtv(0), dsTex(0), dsv(0), upVB(0), upIB(0),
       cbFFVS(0), cbVSMisc(0), cbPSMisc(0), cbVSIntBool(0), cbPSIntBool(0),
       lastFrame(NULL), curRT(NULL), curDS(NULL), curDecl(NULL), curVS(NULL), curPS(NULL),
@@ -3077,6 +3078,8 @@ BOOL XpD3D9Device::InitDirectScanout() {
         }
     }
     scanoutCur = 0;
+    scanoutPending = FALSE;
+    scanoutPendingIdx = 0;
     directScanout = TRUE;
     g_scanoutDevHandle = npt.dev;
     trace_adapter("DirectScanout enabled %ux%u res=(%lu,%lu) stride=%lu off=%lu\n",
@@ -3088,6 +3091,7 @@ BOOL XpD3D9Device::InitDirectScanout() {
 void XpD3D9Device::ReleaseDirectScanout() {
     BOOL hadAny = directScanout || scanoutTex[0] || scanoutTex[1] || scanoutResId[0] || scanoutResId[1];
     directScanout = FALSE;
+    scanoutPending = FALSE;
     if (g_scanoutDevHandle == npt.dev) g_scanoutDevHandle = INVALID_HANDLE_VALUE;
     if (!hadAny) return;
     for (UINT i = 0; i < 2; ++i) {
@@ -4565,20 +4569,52 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
         } else if ((presentCount % 60u) == 0u) {
             trace_adapter("Present #%u (DirectScanout) draws=%u\n", presentCount, drawCount);
         }
+        /* True double-buffered async DirectScanout:
+         * 1. Wait for previous frame (N-1) and flip it live.
+         * 2. Submit current frame (N) copy+flush WITHOUT waiting, so XP runs
+         *    game logic & input polling in parallel with Apple Silicon GPU. */
+        char asyncEnv[16] = { 0 };
+        BOOL useAsync = !(GetEnvironmentVariableA("VAG_XPD3D9_ASYNC_SCANOUT", asyncEnv, sizeof(asyncEnv)) == 1 && asyncEnv[0] == '0');
         UINT idx = scanoutCur;
-        if (!npt11_copy_resource(&npt, scanoutTex[idx], rtTex) ||
-            !npt11_flush(&npt) ||
-            !WaitForScanout() ||
-            !npt11_set_scanout_blob(&npt, scanoutResId[idx], width, height,
-                                    NPT11_VIRTIO_FMT_B8G8R8A8_UNORM,
-                                    scanoutStride[idx], scanoutOffset[idx])) {
+        BOOL okFlip = TRUE;
+        if (useAsync) {
+            if (scanoutPending) {
+                if (!WaitForScanout() ||
+                    !npt11_set_scanout_blob(&npt, scanoutResId[scanoutPendingIdx], width, height,
+                                            NPT11_VIRTIO_FMT_B8G8R8A8_UNORM,
+                                            scanoutStride[scanoutPendingIdx], scanoutOffset[scanoutPendingIdx])) {
+                    okFlip = FALSE;
+                }
+            }
+            if (okFlip) {
+                if (!npt11_copy_resource(&npt, scanoutTex[idx], rtTex) ||
+                    !npt11_flush(&npt)) {
+                    okFlip = FALSE;
+                } else {
+                    scanoutPending = TRUE;
+                    scanoutPendingIdx = idx;
+                    scanoutCur = idx ^ 1u;
+                }
+            }
+        } else {
+            if (!npt11_copy_resource(&npt, scanoutTex[idx], rtTex) ||
+                !npt11_flush(&npt) ||
+                !WaitForScanout() ||
+                !npt11_set_scanout_blob(&npt, scanoutResId[idx], width, height,
+                                        NPT11_VIRTIO_FMT_B8G8R8A8_UNORM,
+                                        scanoutStride[idx], scanoutOffset[idx])) {
+                okFlip = FALSE;
+            } else {
+                scanoutCur = idx ^ 1u;
+            }
+        }
+        if (!okFlip) {
             if (!presentFailureLogged) {
                 trace_adapter("DirectScanout Present failed -> falling back to readback\n");
                 presentFailureLogged = true;
             }
             ReleaseDirectScanout();
         } else {
-            scanoutCur = idx ^ 1u;
             timer.Stop();
             FinishDrawTail();
             TracePresentedFrame();

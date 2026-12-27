@@ -1211,28 +1211,31 @@ void APIENTRY glDepthRange(GLclampd n, GLclampd f) {
 
 static void set_cap(XpGLContext *c, GLenum cap, bool on) {
     if (c->recordingList) { list_push_cmd(c, on ? OP_ENABLE : OP_DISABLE, cap, 0, 0, 0, 0); if (c->recordingMode == GL_COMPILE) return; }
-    flush_tri_batch(c);
+    bool changed = false;
     switch (cap) {
-    case GL_DEPTH_TEST:    c->depthTest = on; break;
-    case GL_BLEND:         c->blend = on; break;
-    case GL_ALPHA_TEST:    c->alphaTest = on; break;
-    case GL_CULL_FACE:     c->cullFace = on; break;
-    case GL_SCISSOR_TEST:  c->scissorTest = on; break;
-    case GL_STENCIL_TEST:  c->stencilTest = on; break;
-    case GL_LIGHTING:      c->lighting = on; break;
-    case GL_NORMALIZE:     c->normalize = on; break;
-    case GL_FOG:           c->fog = on; break;
-    case GL_COLOR_MATERIAL:c->colorMaterial = on; break;
+    case GL_DEPTH_TEST:    if (c->depthTest != on) { flush_tri_batch(c); c->depthTest = on; changed = true; } break;
+    case GL_BLEND:         if (c->blend != on) { flush_tri_batch(c); c->blend = on; changed = true; } break;
+    case GL_ALPHA_TEST:    if (c->alphaTest != on) { flush_tri_batch(c); c->alphaTest = on; changed = true; } break;
+    case GL_CULL_FACE:     if (c->cullFace != on) { flush_tri_batch(c); c->cullFace = on; changed = true; } break;
+    case GL_SCISSOR_TEST:  if (c->scissorTest != on) { flush_tri_batch(c); c->scissorTest = on; changed = true; } break;
+    case GL_STENCIL_TEST:  if (c->stencilTest != on) { flush_tri_batch(c); c->stencilTest = on; changed = true; } break;
+    case GL_LIGHTING:      if (c->lighting != on) { flush_tri_batch(c); c->lighting = on; changed = true; } break;
+    case GL_NORMALIZE:     if (c->normalize != on) { flush_tri_batch(c); c->normalize = on; changed = true; } break;
+    case GL_FOG:           if (c->fog != on) { flush_tri_batch(c); c->fog = on; changed = true; } break;
+    case GL_COLOR_MATERIAL:if (c->colorMaterial != on) { flush_tri_batch(c); c->colorMaterial = on; changed = true; } break;
     case GL_TEXTURE_2D: {
         UINT u = (c->activeTexUnit >= GL_TEXTURE0_ARB && c->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (c->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-        if (c->tex2D[u] != on) { c->tex2D[u] = on; c->texDirty = true; }
+        if (c->tex2D[u] != on) { flush_tri_batch(c); c->tex2D[u] = on; c->texDirty = true; }
         return;
     }
     default:
-        if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + XPGL_MAX_LIGHTS) c->lightEnabled[cap - GL_LIGHT0] = on;
+        if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + XPGL_MAX_LIGHTS) {
+            UINT li = cap - GL_LIGHT0;
+            if (c->lightEnabled[li] != on) { flush_tri_batch(c); c->lightEnabled[li] = on; changed = true; }
+        }
         break;
     }
-    c->statesDirty = true;
+    if (changed) c->statesDirty = true;
 }
 void APIENTRY glEnable(GLenum cap) { if (g_curCtx) set_cap(g_curCtx, cap, true); }
 void APIENTRY glDisable(GLenum cap) { if (g_curCtx) set_cap(g_curCtx, cap, false); }
@@ -1720,11 +1723,10 @@ static void fetch_va_vertex(XpGLContext *c, UINT idx, XpGLVertex &v) {
 void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     ++g_cntDA;
     if (!g_curCtx || !g_curCtx->vaVertex || count <= 0) return;
-    XpGLVertex *tmp = (XpGLVertex *)malloc((size_t)count * sizeof(XpGLVertex));
+    XpGLVertex *tmp = get_scratch(g_curCtx, (UINT)count);
     if (!tmp) return;
     for (GLsizei i = 0; i < count; ++i) fetch_va_vertex(g_curCtx, (UINT)(first + i), tmp[i]);
     draw_gl_verts(g_curCtx, mode, tmp, (UINT)count);
-    free(tmp);
 }
 void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
     ++g_cntDE;
@@ -1741,7 +1743,7 @@ void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvo
         if (b && b->data) ip = b->data + (size_t)indices;
     }
     if (!ip) return;
-    XpGLVertex *tmp = (XpGLVertex *)malloc((size_t)count * sizeof(XpGLVertex));
+    XpGLVertex *tmp = get_scratch(g_curCtx, (UINT)count);
     if (!tmp) return;
     for (GLsizei i = 0; i < count; ++i) {
         UINT idx = 0;
@@ -1751,7 +1753,6 @@ void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvo
         fetch_va_vertex(g_curCtx, idx, tmp[i]);
     }
     draw_gl_verts(g_curCtx, mode, tmp, (UINT)count);
-    free(tmp);
 }
 
 /* ---- Display Lists ---- */

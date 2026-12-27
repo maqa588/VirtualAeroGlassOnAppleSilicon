@@ -1806,10 +1806,23 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             pred_begin(c, hasPred, &pred, &dT, &dR, dM, &ps);
             UINT s0T, s0R, s0S, s0Mod;
             emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
-            UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_DIV, dFl);
+            UINT rz = c->nextScratch++;
+            UINT rt = c->nextScratch++;
+            UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_EQ, 0);
+            sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rz, 0xFu);
+            sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+            sm4_op_imm4f(b, 0.0f, 0.0f, 0.0f, 0.0f);
+            sm4_end_ins(b, p);
+            p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOVC, 0);
+            sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, 0xFu);
+            sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rz, SM4_SWIZ_XYZW);
+            sm4_op_imm4f(b, 1e-30f, 1e-30f, 1e-30f, 1e-30f);
+            sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+            sm4_end_ins(b, p);
+            p = sm4_begin_ins(b, D3D10_SB_OPCODE_DIV, dFl);
             emit_dst_operand(b, dT, dR, dM);
             sm4_op_imm4f(b, 1.0f, 1.0f, 1.0f, 1.0f);
-            sm4_op_src_mod(b, s0T, s0R, s0S, s0Mod);
+            sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, SM4_SWIZ_XYZW);
             sm4_end_ins(b, p);
             pred_end(c, &ps);
             break;
@@ -1824,11 +1837,17 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             pred_begin(c, hasPred, &pred, &dT, &dR, dM, &ps);
             UINT s0T, s0R, s0S, s0Mod;
             emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
-            /* D3D9 RSQ always takes |s0| */
+            /* D3D9 RSQ always takes |s0|; clamp away from 0 to avoid +Inf/NaN */
+            UINT rt = c->nextScratch++;
             UINT absMod = D3D10_SB_OPERAND_MODIFIER_ABS;
-            UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_RSQ, dFl);
-            emit_dst_operand(b, dT, dR, dM);
+            UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAX, 0);
+            sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, 0xFu);
             sm4_op_src_mod(b, s0T, s0R, s0S, absMod);
+            sm4_op_imm4f(b, 1e-30f, 1e-30f, 1e-30f, 1e-30f);
+            sm4_end_ins(b, p);
+            p = sm4_begin_ins(b, D3D10_SB_OPCODE_RSQ, dFl);
+            emit_dst_operand(b, dT, dR, dM);
+            sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, SM4_SWIZ_XYZW);
             sm4_end_ins(b, p);
             pred_end(c, &ps);
             break;
@@ -1902,10 +1921,16 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             pred_begin(c, hasPred, &pred, &dT, &dR, dM, &ps);
             UINT s0T, s0R, s0S, s0Mod;
             emit_src_with_mod(c, &s0, &s0T, &s0R, &s0S, &s0Mod);
+            UINT rt = c->nextScratch++;
             UINT absMod = D3D10_SB_OPERAND_MODIFIER_ABS;
-            UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_LOG, dFl);
-            emit_dst_operand(b, dT, dR, dM);
+            UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAX, 0);
+            sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, 0xFu);
             sm4_op_src_mod(b, s0T, s0R, s0S, absMod);
+            sm4_op_imm4f(b, 1e-30f, 1e-30f, 1e-30f, 1e-30f);
+            sm4_end_ins(b, p);
+            p = sm4_begin_ins(b, D3D10_SB_OPCODE_LOG, dFl);
+            emit_dst_operand(b, dT, dR, dM);
+            sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, SM4_SWIZ_XYZW);
             sm4_end_ins(b, p);
             pred_end(c, &ps);
             break;
@@ -2032,6 +2057,11 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, 0x1u);
             sm4_op_src_mod(b, s0T, s0R, s0S, s0M);
             sm4_op_src_mod(b, s0T, s0R, s0S, s0M);
+            sm4_end_ins(b, p);
+            p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAX, 0);
+            sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, 0x1u);
+            sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, SM4_SWIZ_XXXX);
+            sm4_op_imm4f(b, 1e-30f, 1e-30f, 1e-30f, 1e-30f);
             sm4_end_ins(b, p);
             p = sm4_begin_ins(b, D3D10_SB_OPCODE_RSQ, 0);
             sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rt, 0x1u);
@@ -2823,12 +2853,39 @@ static void tr9_emit_body(TR9_SH_CTX *c)
                 sm4_end_ins(b, p);
             }
         }
-        /* Write bound color outputs */
-        for (UINT rt = 0; rt < 4; ++rt) {
-            if (c->colorOutMask & (1u << rt)) {
-                emit_2op(b, D3D10_SB_OPCODE_MOV, 0,
-                         D3D10_SB_OPERAND_TYPE_OUTPUT, rt, 0xFu,
-                         D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+        /* Write bound color outputs (sanitize NaN and clamp FP16 RTs to avoid +/-Inf) */
+        c->nextScratch = TR9_SCRATCH_BASE;
+        {
+            UINT rNan = c->nextScratch++;
+            for (UINT rt = 0; rt < 4; ++rt) {
+                if (c->colorOutMask & (1u << rt)) {
+                    UINT p = sm4_begin_ins(b, D3D10_SB_OPCODE_EQ, 0);
+                    sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, rNan, 0xFu);
+                    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+                    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+                    sm4_end_ins(b, p);
+                    p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOVC, 0);
+                    sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], 0xFu);
+                    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, rNan, SM4_SWIZ_XYZW);
+                    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+                    sm4_op_imm4f(b, 0.0f, 0.0f, 0.0f, 0.0f);
+                    sm4_end_ins(b, p);
+                    if (c->psKey && (c->psKey->fp16RtMask & (1u << rt))) {
+                        p = sm4_begin_ins(b, D3D10_SB_OPCODE_MIN, 0);
+                        sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], 0xFu);
+                        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+                        sm4_op_imm4f(b, 65504.0f, 65504.0f, 65504.0f, 65504.0f);
+                        sm4_end_ins(b, p);
+                        p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAX, 0);
+                        sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], 0xFu);
+                        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+                        sm4_op_imm4f(b, -65504.0f, -65504.0f, -65504.0f, -65504.0f);
+                        sm4_end_ins(b, p);
+                    }
+                    emit_2op(b, D3D10_SB_OPCODE_MOV, 0,
+                             D3D10_SB_OPERAND_TYPE_OUTPUT, rt, 0xFu,
+                             D3D10_SB_OPERAND_TYPE_TEMP, c->rColorOut[rt], SM4_SWIZ_XYZW);
+                }
             }
         }
     }

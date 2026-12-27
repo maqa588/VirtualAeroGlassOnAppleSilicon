@@ -3630,6 +3630,7 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
     if (useProgVS) {
         TR9_VS_KEY vk;
         memset(&vk, 0, sizeof(vk));
+        vk.halfPixelOffset = TRUE;
         vk.hasPosT = curDecl->hasPosT;
         vk.psInMask = activePsInMask;
         vk.clipPlaneMask = (UCHAR)(ffState.rs[D3DRS_CLIPPLANEENABLE] & 0x3Fu);
@@ -3863,6 +3864,15 @@ BOOL XpD3D9Device::PrepareDraw(bool sample) {
         pk.fogMode = fpk.fogMode;
         pk.shadeMode = D3DSHADE_GOURAUD;
         pk.rtMask = 1;
+        if (curRT) {
+            D3DSURFACE_DESC rtDesc;
+            if (SUCCEEDED(curRT->GetDesc(&rtDesc)) &&
+                (rtDesc.Format == D3DFMT_R16F ||
+                 rtDesc.Format == D3DFMT_G16R16F ||
+                 rtDesc.Format == D3DFMT_A16B16G16R16F)) {
+                pk.fp16RtMask = 1u;
+            }
+        }
         for (UINT s = 0; s < 16; ++s) {
             if (!(curPS->sh.usesTexMask & (1u << s))) continue;
             if (textures[s]) {

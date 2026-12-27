@@ -79,7 +79,7 @@ typedef struct TR9_PS_KEY {
     UINT16 rtMask;
     UINT16 boundTexMask;
     UINT16 opaqueTexMask;
-    UINT16 pad1;
+    UINT16 fp16RtMask;
 } TR9_PS_KEY;
 
 typedef struct TRITON_SHADER9 {

@@ -1738,7 +1738,98 @@ int main(int argc, char **argv) {
     if (highTint) highTint->Release();
     printf("Test25(FP16-Linear, shorter and full CB): %s\n", ok25 ? "PASS" : "FAIL");
     passed += (ok25 ? 1 : 0);
-    printf("SUMMARY: %d/25 PASS\n", passed);
+
+    /* Test 26: SM3.0 NaN guard (nrm/rsq/rcp at 0) + FP16 RT overflow clamp */
+    bool ok26 = false;
+    {
+        static const DWORD kPS30_NanAndFp16Write[] = {
+            D3DPS_VERSION(3, 0),
+            D9_OP(D3DSIO_DEF, 5), D9_DST(D3DSPR_CONST, 0, 0xF), 0u, 0u, 0u, 0u,
+            D9_OP(D3DSIO_DEF, 5), D9_DST(D3DSPR_CONST, 1, 0xF), 0x47C35000u, 0u, 0u, 0x3F800000u, /* 100000.0, 0, 0, 1 */
+            D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_NRM, 2), D9_DST(D3DSPR_TEMP, 0, 0x7), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_RSQ, 2), D9_DST(D3DSPR_TEMP, 1, 0xF), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_RCP, 2), D9_DST(D3DSPR_TEMP, 2, 0xF), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_TEMP, 1, 0xF), D9_SRC(D3DSPR_TEMP, 1), D9_SRC(D3DSPR_TEMP, 2),
+            D9_OP(D3DSIO_MUL, 3), D9_DST(D3DSPR_TEMP, 1, 0xF), D9_SRC(D3DSPR_TEMP, 1), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_TEMP, 1),
+            D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_CONST, 1),
+            D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+            D3DPS_END()
+        };
+        static const DWORD kPS30_Reinhard[] = {
+            D3DPS_VERSION(3, 0),
+            D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+            D9_OP(D3DSIO_DCL, 2), D9_DCL_TEX(D3DSTT_2D), D9_DST(D3DSPR_SAMPLER, 0, 0xF),
+            D9_OP(D3DSIO_DEF, 5), D9_DST(D3DSPR_CONST, 0, 0xF), 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u,
+            D9_OP(D3DSIO_TEX, 3), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0), D9_SRC(D3DSPR_SAMPLER, 0),
+            D9_OP(D3DSIO_ADD, 3), D9_DST(D3DSPR_TEMP, 1, 0xF), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_RCP, 2), D9_DST(D3DSPR_TEMP, 1, 0x7), D9_SRC(D3DSPR_TEMP, 1),
+            D9_OP(D3DSIO_MUL, 3), D9_DST(D3DSPR_TEMP, 0, 0x7), D9_SRC(D3DSPR_TEMP, 0), D9_SRC(D3DSPR_TEMP, 1),
+            D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEMP, 0, 0x8), D9_SRC(D3DSPR_CONST, 0),
+            D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_COLOROUT, 0, 0xF), D9_SRC(D3DSPR_TEMP, 0),
+            D3DPS_END()
+        };
+        static const Vtx3DTex q26[4] = {
+            { -1, 1, 0.5f, 0.0f, 0.0f }, { 1, 1, 0.5f, 1.0f, 0.0f },
+            { 1, -1, 0.5f, 1.0f, 1.0f }, { -1, -1, 0.5f, 0.0f, 1.0f }
+        };
+        IDirect3DTexture9 *fp16Rt = NULL;
+        IDirect3DSurface9 *fp16Surf = NULL;
+        IDirect3DSurface9 *origRt = NULL;
+        IDirect3DPixelShader9 *psWrite = NULL;
+        IDirect3DPixelShader9 *psTone = NULL;
+        if (vs3 &&
+            SUCCEEDED(dev->GetRenderTarget(0, &origRt)) &&
+            SUCCEEDED(dev->CreateTexture(32, 32, 1, D3DUSAGE_RENDERTARGET, hdrFmt, D3DPOOL_DEFAULT, &fp16Rt, NULL)) &&
+            SUCCEEDED(fp16Rt->GetSurfaceLevel(0, &fp16Surf)) &&
+            SUCCEEDED(dev->CreatePixelShader(kPS30_NanAndFp16Write, &psWrite)) &&
+            SUCCEEDED(dev->CreatePixelShader(kPS30_Reinhard, &psTone))) {
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+            dev->SetVertexShader(vs3);
+
+            dev->SetRenderTarget(0, fp16Surf);
+            dev->SetPixelShader(psWrite);
+            dev->SetTexture(0, NULL);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+            dev->BeginScene();
+            HRESULT d1 = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, q26, sizeof(q26[0]));
+            dev->EndScene();
+
+            dev->SetRenderTarget(0, origRt);
+            dev->SetPixelShader(psTone);
+            dev->SetTexture(0, fp16Rt);
+            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+            dev->BeginScene();
+            HRESULT d2 = dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, q26, sizeof(q26[0]));
+            dev->EndScene();
+            dev->SetTexture(0, NULL);
+            dev->SetPixelShader(NULL);
+
+            r = g = b = 0;
+            if (SUCCEEDED(d1) && SUCCEEDED(d2) && SUCCEEDED(dev->Present(NULL, NULL, NULL, NULL)) &&
+                sample_bb(dev, 192, 192, &r, &g, &b)) {
+                ok26 = (r > 240 && g < 10 && b < 10);
+            }
+            printf("Test26(SM3.0-NaN-FP16-Guard): rgb=(%d,%d,%d) %s\n", r, g, b, ok26 ? "PASS" : "FAIL");
+        } else {
+            printf("Test26(SM3.0-NaN-FP16-Guard): setup FAIL\n");
+        }
+        if (psTone) psTone->Release();
+        if (psWrite) psWrite->Release();
+        if (fp16Surf) fp16Surf->Release();
+        if (fp16Rt) fp16Rt->Release();
+        if (origRt) origRt->Release();
+    }
+    passed += (ok26 ? 1 : 0);
+    printf("SUMMARY: %d/26 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -1762,5 +1853,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 25) ? 0 : 5;
+    return (passed == 26) ? 0 : 5;
 }

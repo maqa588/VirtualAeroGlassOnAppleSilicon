@@ -1,0 +1,42 @@
+; SPDX-License-Identifier: MIT
+[Version]
+Signature="$Windows NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Vendor%
+DriverVer=12/27/2026,0.2.0.0
+
+[Manufacturer]
+%Vendor%=Lab,NTx86.5.1
+
+[Lab.NTx86.5.1]
+%Title%=Probe,PCI\VEN_1AF4&DEV_1050&CC_0380
+
+[Probe.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+xpnpt.sys
+
+[DestinationDirs]
+DriverFiles=12
+
+[SourceDisksNames]
+1=%Title%,,,
+
+[SourceDisksFiles]
+xpnpt.sys=1
+
+[Probe.NT.Services]
+AddService=xpnpt,0x2,Service
+
+[Service]
+DisplayName=%Title%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\xpnpt.sys
+
+[Strings]
+Vendor="Virtual Aero Glass Lab"
+Title="XP Neptune control queue probe"

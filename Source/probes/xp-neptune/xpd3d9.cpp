@@ -15,6 +15,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdarg.h>
+
+// Optional startup diagnostics. The launcher sets an absolute log path.
+static void trace_adapter(const char *format, ...)
+{
+    char path[MAX_PATH];
+    DWORD length = GetEnvironmentVariableA("VAG_XPD3D9_TRACE", path, MAX_PATH);
+    if (!length || length >= MAX_PATH) return;
+    FILE *file = fopen(path, "a");
+    if (!file) return;
+    va_list args;
+    va_start(args, format);
+    vfprintf(file, format, args);
+    va_end(args);
+    fclose(file);
+}
 
 #include "triton9/tritonDDI9.h"
 #include "triton9/tritonDxbc.h"
@@ -2122,8 +2138,12 @@ public:
         pId->VendorId = 0x1AF4; pId->DeviceId = 0x1050;
         return D3D_OK;
     }
-    STDMETHOD_(UINT, GetAdapterModeCount)(UINT, D3DFORMAT) { return 1; }
+    STDMETHOD_(UINT, GetAdapterModeCount)(UINT adapter, D3DFORMAT fmt) {
+        trace_adapter("GetAdapterModeCount adapter=%u format=%u -> 1\n", adapter, (unsigned)fmt);
+        return 1;
+    }
     STDMETHOD(EnumAdapterModes)(UINT, D3DFORMAT fmt, UINT idx, D3DDISPLAYMODE *pMode) {
+        trace_adapter("EnumAdapterModes format=%u index=%u\n", (unsigned)fmt, idx);
         if (idx > 0 || !pMode) return D3DERR_INVALIDCALL;
         pMode->Width = (UINT)GetSystemMetrics(SM_CXSCREEN);
         pMode->Height = (UINT)GetSystemMetrics(SM_CYSCREEN);
@@ -2139,30 +2159,53 @@ public:
         pMode->Format = D3DFMT_X8R8G8B8;
         return D3D_OK;
     }
-    STDMETHOD(CheckDeviceType)(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT, BOOL) { return D3D_OK; }
-    STDMETHOD(CheckDeviceFormat)(UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT) { return D3D_OK; }
+    STDMETHOD(CheckDeviceType)(UINT, D3DDEVTYPE type, D3DFORMAT display, D3DFORMAT backbuffer, BOOL windowed) {
+        trace_adapter("CheckDeviceType type=%u display=%u backbuffer=%u windowed=%d -> S_OK\n",
+                      (unsigned)type, (unsigned)display, (unsigned)backbuffer, windowed);
+        return D3D_OK;
+    }
+    STDMETHOD(CheckDeviceFormat)(UINT, D3DDEVTYPE, D3DFORMAT adapter, DWORD usage, D3DRESOURCETYPE resource, D3DFORMAT fmt) {
+        trace_adapter("CheckDeviceFormat adapter=%u usage=0x%lx resource=%u format=%u -> S_OK\n",
+                      (unsigned)adapter, usage, (unsigned)resource, (unsigned)fmt);
+        return D3D_OK;
+    }
     STDMETHOD(CheckDeviceMultiSampleType)(UINT, D3DDEVTYPE, D3DFORMAT, BOOL, D3DMULTISAMPLE_TYPE ms, DWORD *pQ) {
+        trace_adapter("CheckDeviceMultiSampleType samples=%u -> %s\n", (unsigned)ms,
+                      ms == D3DMULTISAMPLE_NONE ? "S_OK" : "D3DERR_NOTAVAILABLE");
         if (pQ) *pQ = 1;
         return (ms == D3DMULTISAMPLE_NONE) ? D3D_OK : D3DERR_NOTAVAILABLE;
     }
     STDMETHOD(CheckDepthStencilMatch)(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT, D3DFORMAT) { return D3D_OK; }
     STDMETHOD(CheckDeviceFormatConversion)(UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT) { return D3D_OK; }
-    STDMETHOD(GetDeviceCaps)(UINT, D3DDEVTYPE, D3DCAPS9 *c) {
+    STDMETHOD(GetDeviceCaps)(UINT adapter, D3DDEVTYPE type, D3DCAPS9 *c) {
+        trace_adapter("GetDeviceCaps adapter=%u type=%u output=%s\n", adapter, (unsigned)type,
+                      c ? "present" : "null");
         if (!c) return D3DERR_INVALIDCALL;
         fill_device_caps(c);
         return D3D_OK;
     }
     STDMETHOD_(HMONITOR, GetAdapterMonitor)(UINT) { return MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY); }
-    STDMETHOD(CreateDevice)(UINT, D3DDEVTYPE, HWND hFocus, DWORD, D3DPRESENT_PARAMETERS *pp, IDirect3DDevice9 **ppDev) {
+    STDMETHOD(CreateDevice)(UINT adapter, D3DDEVTYPE type, HWND hFocus, DWORD flags, D3DPRESENT_PARAMETERS *pp, IDirect3DDevice9 **ppDev) {
+        trace_adapter("CreateDevice adapter=%u type=%u flags=0x%lx\n", adapter, (unsigned)type, flags);
         if (!ppDev) return D3DERR_INVALIDCALL;
+        if (pp) trace_adapter("  backbuffer=%ux%u format=%u depth=%u windowed=%d\n",
+                              pp->BackBufferWidth, pp->BackBufferHeight, (unsigned)pp->BackBufferFormat,
+                              (unsigned)pp->AutoDepthStencilFormat, pp->Windowed);
         XpD3D9Device *dev = new XpD3D9Device(hFocus, pp);
+        trace_adapter("  result=%s\n", dev->ok ? "S_OK" : "D3DERR_NOTAVAILABLE");
         if (!dev->ok) { delete dev; return D3DERR_NOTAVAILABLE; }
         *ppDev = dev;
         return D3D_OK;
     }
 };
 
-extern "C" IDirect3D9 * WINAPI Direct3DCreate9(UINT)
+extern "C" IDirect3D9 * WINAPI Direct3DCreate9(UINT sdk)
 {
+    char executable[MAX_PATH] = {0};
+    char module[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, executable, MAX_PATH - 1);
+    HMODULE self = GetModuleHandleA("d3d9.dll");
+    if (self) GetModuleFileNameA(self, module, MAX_PATH - 1);
+    trace_adapter("Direct3DCreate9 sdk=%u exe=%s dll=%s\n", sdk, executable, module);
     return new XpD3D9();
 }

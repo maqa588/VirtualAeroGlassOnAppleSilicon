@@ -40,6 +40,8 @@ XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpn
 
 DirectX 9.0c 是 runtime 版本。同一个 runtime 可以服务不同能力等级的设备，shader 版本、格式和操作由设备逐项报告。03 和 06 的场景、API 调用及资源需求各异，应分别记录设备探测、首帧、完整子测试与得分。XP SP3 已有 9.0c 核心，单独安装旧版 D3DX 等可选组件可以补齐 DLL 依赖。参见 [Microsoft DirectX 安装说明](https://learn.microsoft.com/en-us/windows/desktop/DxTechArts/directx-setup-for-game-developers)、[UL 历史基准](https://benchmarks.ul.com/legacy-benchmarks)、[03 白皮书](https://benchmarks.ul.com/downloads/3DMark03_Whitepaper.pdf)及 [06 白皮书](https://benchmarks.ul.com/downloads/3DMark06_Whitepaper.pdf)。
 
+3DMark03 在应用目录放入 Neptune DLL 后仍把四项图形测试标为不支持。调查时从同一个命令提示符设置 `VAG_XPD3D9_TRACE`，值为可写的本地日志绝对路径，再启动 3DMark03。重新编译的应用局部 DLL 会记录 `Direct3DCreate9` 的调用进程和模块路径、适配器模式、能力与格式查询以及设备创建结果。用实际调用记录确定下一项缺失能力。
+
 ## 开源复用范围
 
 - **D3D8/8.1** 可先评估 BSD-2-Clause 的 d3d8to9，复用 COM 接口和 shader/声明映射。其入口调用 `Direct3DCreate9`，还涉及 D3DX。固定版本后核对 x86 XP 构建与导入表，确认调用实际落在 Neptune 的应用局部路径。参见 [d3d8to9](https://github.com/crosire/d3d8to9)。

@@ -13,7 +13,17 @@ extern "C" {
 
 #define NPT11_DXGI_R32G32B32A32_FLOAT 2UL
 #define NPT11_DXGI_R32G32B32_FLOAT    6UL
+#define NPT11_DXGI_R16G16B16A16_FLOAT 10UL
+#define NPT11_DXGI_R16G16B16A16_UNORM 11UL
+#define NPT11_DXGI_R16G16B16A16_SNORM 13UL
+#define NPT11_DXGI_R16G16B16A16_SINT  14UL
 #define NPT11_DXGI_R32G32_FLOAT       16UL
+#define NPT11_DXGI_R8G8B8A8_UNORM     28UL
+#define NPT11_DXGI_R8G8B8A8_UINT      30UL
+#define NPT11_DXGI_R16G16_FLOAT       34UL
+#define NPT11_DXGI_R16G16_UNORM       35UL
+#define NPT11_DXGI_R16G16_SNORM       37UL
+#define NPT11_DXGI_R16G16_SINT        38UL
 #define NPT11_DXGI_R32_FLOAT          41UL
 #define NPT11_DXGI_R32_UINT           42UL
 #define NPT11_DXGI_D24_UNORM_S8_UINT  45UL
@@ -164,6 +174,9 @@ BOOL npt11_create_blend_state(NPT11_CLIENT *c, const NPT11_BLEND_DESC *desc,
                               ULONGLONG *out_id);
 
 /* Context commands (async) */
+BOOL npt11_update_buffer_range(NPT11_CLIENT *c, ULONGLONG res_id,
+                               ULONG dst_off, const void *data,
+                               ULONG byte_size);
 BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
                               const void *data, ULONG byte_size);
 BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,

@@ -8,6 +8,8 @@
 //   Test 6: Render-To-Texture (RTT) + IndexBuffer + DrawIndexedPrimitive
 //   Test 7: Fixed-Function Directional Lighting + Material + Normals
 //   Test 8: Programmable SM3.0 vs_3_0 / ps_3_0 texld + constant tint
+//   Test 9: Sampled cube textures (A8R8G8B8, DXT1, DXT3) with mip 3
+//   Test 10: SM1.1 VS+FFPS linkage, ps_1_1 tex t0 linkage, partial VB Lock
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -72,6 +74,34 @@ static const DWORD kVS30_Tex[] = {
     D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_OUTPUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 0),
     D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_OUTPUT, 1, 0xF), D9_SRC(D3DSPR_INPUT, 1),
     D3DVS_END()
+};
+
+/* SM1.1 VS (no oT0): dcl_position v0; dcl_color0 v1; mov oPos, v0; mov oD0, v1 */
+static const DWORD kVS11_NoTex[] = {
+    D3DVS_VERSION(1, 1),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_COLOR, 0),    D9_DST(D3DSPR_INPUT, 1, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_RASTOUT, D3DSRO_POSITION, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_ATTROUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 1),
+    D3DVS_END()
+};
+
+/* SM1.1 VS (with oT0): dcl_position v0; dcl_texcoord0 v1; mov oPos, v0; mov oT0, v1 */
+static const DWORD kVS11_Tex[] = {
+    D3DVS_VERSION(1, 1),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_POSITION, 0), D9_DST(D3DSPR_INPUT, 0, 0xF),
+    D9_OP(D3DSIO_DCL, 2), D9_DCL_USAGE(D3DDECLUSAGE_TEXCOORD, 0), D9_DST(D3DSPR_INPUT, 1, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_RASTOUT, D3DSRO_POSITION, 0xF), D9_SRC(D3DSPR_INPUT, 0),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEXCRDOUT, 0, 0xF), D9_SRC(D3DSPR_INPUT, 1),
+    D3DVS_END()
+};
+
+/* SM1.1 PS: tex t0; mov r0, t0 */
+static const DWORD kPS11_Tex[] = {
+    D3DPS_VERSION(1, 1),
+    D9_OP(D3DSIO_TEX, 1), D9_DST(D3DSPR_TEXTURE, 0, 0xF),
+    D9_OP(D3DSIO_MOV, 2), D9_DST(D3DSPR_TEMP, 0, 0xF), D9_SRC(D3DSPR_TEXTURE, 0),
+    D3DPS_END()
 };
 
 /* SM3.0 PS: dcl_texcoord0 v0; dcl_2d s0; texld r0, v0, s0; mul r0, r0, c0; mov oC0, r0 */
@@ -659,8 +689,125 @@ int main(int argc, char **argv) {
     const bool cubeDXT3 = test_cube(dev, D3DFMT_DXT3);
     const bool ok9 = cubeRGBA && cubeDXT1 && cubeDXT3;
 
-    int passed = (ok1?1:0)+(ok2?1:0)+(ok3?1:0)+(ok4?1:0)+(ok5?1:0)+(ok6?1:0)+(ok7?1:0)+(ok8?1:0)+(ok9?1:0);
-    printf("SUMMARY: %d/9 PASS\n", passed);
+    /* ---- Test 10: SM1.1 VS+FFPS linkage, ps_1_1 tex t0 linkage, partial VB Lock ---- */
+    IDirect3DVertexShader9 *vs1NoTex = NULL, *vs1Tex = NULL;
+    IDirect3DPixelShader9 *ps1Tex = NULL;
+    IDirect3DVertexBuffer9 *vb10 = NULL;
+    bool ok10a = false, ok10b = false, ok10c = false;
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+
+    /* 10a: vs_1_1 without oT0 paired with FF PS reading TEXCOORD0 (user(reg3_0)) */
+    if (SUCCEEDED(dev->CreateVertexShader(kVS11_NoTex, &vs1NoTex)) && vs1NoTex && quadTex) {
+        static const Vtx3D v10a[4] = {
+            { -0.7f,  0.7f, 0.5f, 0xFFFFFFFFu },
+            {  0.7f,  0.7f, 0.5f, 0xFFFFFFFFu },
+            {  0.7f, -0.7f, 0.5f, 0xFFFFFFFFu },
+            { -0.7f, -0.7f, 0.5f, 0xFFFFFFFFu },
+        };
+        dev->SetTexture(0, quadTex);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000040u, 1.0f, 0);
+        dev->BeginScene();
+        dev->SetFVF(D3DFVF_XYZ | D3DFVF_DIFFUSE);
+        dev->SetVertexShader(vs1NoTex);
+        dev->SetPixelShader(NULL);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v10a, sizeof(Vtx3D));
+        dev->EndScene();
+        dev->Present(NULL, NULL, NULL, NULL);
+        sample_bb(dev, 192, 192, &r, &g, &b);
+        ok10a = (r > 200 && g < 30 && b < 30);
+    }
+
+    /* 10b: vs_1_1 + ps_1_1 (tex t0; mov r0, t0) */
+    if (SUCCEEDED(dev->CreateVertexShader(kVS11_Tex, &vs1Tex)) && vs1Tex &&
+        SUCCEEDED(dev->CreatePixelShader(kPS11_Tex, &ps1Tex)) && ps1Tex && quadTex) {
+        dev->SetTexture(0, quadTex);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF101828u, 1.0f, 0);
+        dev->BeginScene();
+        dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+        dev->SetVertexShader(vs1Tex);
+        dev->SetPixelShader(ps1Tex);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, v8, sizeof(Vtx3DTex));
+        dev->EndScene();
+        dev->Present(NULL, NULL, NULL, NULL);
+        sample_bb(dev, 112, 112, &r, &g, &b);
+        sample_bb(dev, 272, 112, &r2, &g2, &b2);
+        sample_bb(dev, 112, 272, &r3, &g3, &b3);
+        sample_bb(dev, 272, 272, &r4, &g4, &b4);
+        ok10b = (r > 200 && g < 30 && b < 30) &&
+                (g2 > 200 && r2 < 30 && b2 < 30) &&
+                (b3 > 200 && r3 < 30 && g3 < 30) &&
+                (r4 > 200 && g4 > 200 && b4 < 30);
+    }
+
+    /* 10c: Partial VB dirty-range Lock + D3DLOCK_READONLY */
+    if (SUCCEEDED(dev->CreateVertexBuffer(6 * sizeof(VtxRhw), 0,
+                                          D3DFVF_XYZRHW | D3DFVF_DIFFUSE,
+                                          D3DPOOL_DEFAULT, &vb10, NULL)) && vb10) {
+        static const VtxRhw triA[3] = {
+            {  48.0f,  48.0f, 0.5f, 1.0f, 0xFF00FF00u },
+            { 160.0f,  48.0f, 0.5f, 1.0f, 0xFF00FF00u },
+            { 104.0f, 320.0f, 0.5f, 1.0f, 0xFF00FF00u },
+        };
+        static const VtxRhw triB[3] = {
+            { 224.0f,  48.0f, 0.5f, 1.0f, 0xFFFF00FFu },
+            { 336.0f,  48.0f, 0.5f, 1.0f, 0xFFFF00FFu },
+            { 280.0f, 320.0f, 0.5f, 1.0f, 0xFFFF00FFu },
+        };
+        void *p = NULL;
+        if (SUCCEEDED(vb10->Lock(0, sizeof(triA), &p, 0))) {
+            memcpy(p, triA, sizeof(triA));
+            vb10->Unlock();
+        }
+        dev->SetVertexShader(NULL);
+        dev->SetPixelShader(NULL);
+        dev->SetTexture(0, NULL);
+        dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        dev->SetStreamSource(0, vb10, 0, sizeof(VtxRhw));
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+        dev->BeginScene();
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1);
+        dev->EndScene();
+        /* Now update only the second triangle via offset lock + readonly check */
+        if (SUCCEEDED(vb10->Lock(3 * sizeof(VtxRhw), sizeof(triB), &p, 0))) {
+            memcpy(p, triB, sizeof(triB));
+            vb10->Unlock();
+        }
+        if (SUCCEEDED(vb10->Lock(0, sizeof(triA), &p, D3DLOCK_READONLY))) {
+            vb10->Unlock();
+        }
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+        dev->BeginScene();
+        dev->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
+        dev->EndScene();
+        dev->Present(NULL, NULL, NULL, NULL);
+        sample_bb(dev, 104, 140, &r, &g, &b);
+        sample_bb(dev, 280, 140, &r2, &g2, &b2);
+        ok10c = (g > 200 && r < 30 && b < 30) &&
+                (r2 > 200 && g2 < 30 && b2 > 200);
+    }
+    const bool ok10 = ok10a && ok10b && ok10c;
+    printf("Test10(SM1.1+PartialVB): vs1+ff=%d ps1_1=%d partialVB=%d %s\n",
+           ok10a ? 1 : 0, ok10b ? 1 : 0, ok10c ? 1 : 0, ok10 ? "PASS" : "FAIL");
+    if (vb10) vb10->Release();
+    if (ps1Tex) ps1Tex->Release();
+    if (vs1Tex) vs1Tex->Release();
+    if (vs1NoTex) vs1NoTex->Release();
+
+    int passed = (ok1?1:0)+(ok2?1:0)+(ok3?1:0)+(ok4?1:0)+(ok5?1:0)+(ok6?1:0)+(ok7?1:0)+(ok8?1:0)+(ok9?1:0)+(ok10?1:0);
+    printf("SUMMARY: %d/10 PASS\n", passed);
 
     if (hold_sec > 0) {
         DWORD end = GetTickCount() + (DWORD)hold_sec * 1000u;
@@ -684,5 +831,5 @@ int main(int argc, char **argv) {
     d3d->Release();
     DestroyWindow(hwnd);
     FreeLibrary(hMod);
-    return (passed == 9) ? 0 : 5;
+    return (passed == 10) ? 0 : 5;
 }

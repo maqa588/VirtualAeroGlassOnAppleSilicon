@@ -286,6 +286,27 @@ static UINT d9_inst_len(UINT opTok, UINT verMajor, UINT verMinor, UINT opcode)
     }
 }
 
+static BOOL d9_ps1x_dst_reads_texcoord(UINT op)
+{
+    switch (op) {
+    case D3DSIO_TEX:
+    case D3DSIO_TEXCOORD:
+    case D3DSIO_TEXBEM:
+    case D3DSIO_TEXBEML:
+    case D3DSIO_TEXM3x2PAD:
+    case D3DSIO_TEXM3x2TEX:
+    case D3DSIO_TEXM3x3PAD:
+    case D3DSIO_TEXM3x3TEX:
+    case D3DSIO_TEXM3x3SPEC:
+    case D3DSIO_TEXM3x3VSPEC:
+    case D3DSIO_TEXDP3:
+    case D3DSIO_TEXDP3TEX:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 BOOL tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode, UINT codeBytes)
 {
     if (!sh || !pCode) return FALSE;
@@ -401,6 +422,14 @@ BOOL tr9_shader_parse(TRITON_SHADER9 *sh, const UINT *pCode, UINT codeBytes)
             UINT dTok = pCode[idx + 1];
             UINT rn = d9_reg_num(dTok);
             if (rn < 16) sh->usesTexMask |= (1u << rn);
+        }
+        if (sh->isPS && sh->verMajor < 2 && sh->verMinor < 4 &&
+            d9_ps1x_dst_reads_texcoord(opcode) && len >= 2) {
+            UINT dTok = pCode[idx + 1];
+            if (d9_reg_type(dTok) == D3DSPR_TEXTURE) {
+                UINT rn = d9_reg_num(dTok);
+                if (rn < 8) sh->psInLinkMask |= (UINT16)(1u << (TR9_LINK_TEX0 + rn));
+            }
         }
         if (sh->isPS && (opcode == D3DSIO_TEXLDL || opcode == D3DSIO_TEXLDD) && len >= 4) {
             UINT sTok = pCode[idx + 3];
@@ -985,6 +1014,17 @@ static void tr9_prescan_shader(TR9_SH_CTX *c)
                 if (p < end) {
                     UINT rn = d9_reg_num(tok[p]);
                     if (rn < 16) c->samplerMask |= (1u << rn);
+                }
+            }
+            if (c->isPS && verMajor < 2 && c->sh->verMinor < 4 &&
+                d9_ps1x_dst_reads_texcoord(op) && p < end) {
+                if (d9_reg_type(tok[p]) == D3DSPR_TEXTURE) {
+                    UINT rn = d9_reg_num(tok[p]);
+                    if (rn < 8) {
+                        UINT slot = TR9_LINK_TEX0 + rn;
+                        c->inNeedLink[slot] = TRUE;
+                        c->inUsedMask[slot] |= 0xFu;
+                    }
                 }
             }
             while (p < end) {

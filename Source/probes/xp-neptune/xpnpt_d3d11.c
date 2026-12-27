@@ -280,14 +280,20 @@ static BOOL ring_write(NPT11_CLIENT *c, const void *data, ULONG len)
     const unsigned char *src = (const unsigned char *)data;
     ULONG off, first, head, spins = 0;
     if (len > RING_BUF_SIZE) return FALSE;
-    while (spins < 5000) {
+    while (spins < 50000) {
         head = *c->head;
         if (c->cur_tail + len - head <= RING_BUF_SIZE) break;
         if (*c->status & NPT_RING_STATUS_FATAL_BIT) return FALSE;
-        Sleep(1);
+        if (spins < 2000) {
+            YieldProcessor();
+        } else if (spins < 2064) {
+            Sleep(0);
+        } else {
+            Sleep(1);
+        }
         ++spins;
     }
-    if (spins >= 5000) return FALSE;
+    if (spins >= 50000) return FALSE;
     off = c->cur_tail & RING_BUF_MASK;
     if (off + len <= RING_BUF_SIZE) {
         memcpy(c->ring_buf + off, src, len);
@@ -304,6 +310,7 @@ BOOL npt11_flush_wait(NPT11_CLIENT *c, ULONG timeout_ms)
 {
     ULONG target = c->cur_tail;
     ULONG start = GetTickCount();
+    ULONG spins = 0;
     full_barrier();
     *c->tail = target;
     full_barrier();
@@ -316,8 +323,15 @@ BOOL npt11_flush_wait(NPT11_CLIENT *c, ULONG timeout_ms)
             return TRUE;
         }
         if (st & NPT_RING_STATUS_FATAL_BIT) return FALSE;
-        if (GetTickCount() - start > timeout_ms) return FALSE;
-        Sleep(1);
+        if (spins < 2000) {
+            YieldProcessor();
+        } else if (spins < 2064) {
+            Sleep(0);
+        } else {
+            if (GetTickCount() - start > timeout_ms) return FALSE;
+            Sleep(1);
+        }
+        ++spins;
     }
 }
 
@@ -871,8 +885,9 @@ BOOL npt11_create_blend_state(NPT11_CLIENT *c, const NPT11_BLEND_DESC *d,
     return TRUE;
 }
 
-BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
-                              const void *data, ULONG byte_size)
+BOOL npt11_update_buffer_range(NPT11_CLIENT *c, ULONGLONG res_id,
+                               ULONG dst_off, const void *data,
+                               ULONG byte_size)
 {
     const unsigned char *src = (const unsigned char *)data;
     ULONG off = 0;
@@ -894,10 +909,10 @@ BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
         upd.row_pitch = chunk;
         upd.byte_size = chunk;
         upd.has_box = 1;
-        upd.box_left = off;
+        upd.box_left = dst_off + off;
         upd.box_top = 0;
         upd.box_front = 0;
-        upd.box_right = off + chunk;
+        upd.box_right = dst_off + off + chunk;
         upd.box_bottom = 1;
         upd.box_back = 1;
         upd.context_id = c->ctx_obj_id;
@@ -909,6 +924,12 @@ BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
         off += chunk;
     }
     return TRUE;
+}
+
+BOOL npt11_update_subresource(NPT11_CLIENT *c, ULONGLONG res_id,
+                              const void *data, ULONG byte_size)
+{
+    return npt11_update_buffer_range(c, res_id, 0UL, data, byte_size);
 }
 
 BOOL npt11_update_tex2d_subresource(NPT11_CLIENT *c, ULONGLONG tex_id,

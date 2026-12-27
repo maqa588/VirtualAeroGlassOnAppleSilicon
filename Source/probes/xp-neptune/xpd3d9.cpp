@@ -20,21 +20,57 @@
 // Optional startup diagnostics. The launcher sets an absolute log path.
 static void trace_adapter(const char *format, ...)
 {
-    char path[MAX_PATH];
-    DWORD length = GetEnvironmentVariableA("VAG_XPD3D9_TRACE", path, MAX_PATH);
-    if (!length || length >= MAX_PATH) return;
-    FILE *file = fopen(path, "a");
+    static int s_checked = 0;
+    static char s_path[MAX_PATH];
+    if (!s_checked) {
+        DWORD length = GetEnvironmentVariableA("VAG_XPD3D9_TRACE", s_path, MAX_PATH);
+        if (!length || length >= MAX_PATH) s_path[0] = '\0';
+        s_checked = 1;
+    }
+    if (!s_path[0]) return;
+    FILE *file = fopen(s_path, "a");
     if (!file) return;
     va_list args;
     va_start(args, format);
     vfprintf(file, format, args);
     va_end(args);
+    fflush(file);
     fclose(file);
+}
+
+static void trace_limited(UINT *counter, UINT limit, const char *format, ...)
+{
+    if (*counter >= limit) return;
+    (*counter)++;
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    _vsnprintf(buf, sizeof(buf) - 1, format, args);
+    va_end(args);
+    buf[sizeof(buf) - 1] = '\0';
+    trace_adapter("%s", buf);
 }
 
 #include "triton9/tritonDDI9.h"
 #include "triton9/tritonDxbc.h"
 #include "xpnpt_d3d11.h"
+
+/* Canonical linkage slot bits matching triton9/tritonDDI9_sm4.h */
+#ifndef TR9_LINK_COLOR0
+#define TR9_LINK_COLOR0    1u
+#define TR9_LINK_COLOR1    2u
+#define TR9_LINK_TEX0      3u
+#define TR9_LINK_FOG_PSIZE 11u
+#endif
+
+#define XP_MAX_STREAMS      4
+#define XP_SHADER_CACHE_CAP 32
+#define XP_FF_CACHE_CAP     128
+#define XP_IL_CACHE_CAP     128
+#define XP_RS_CACHE_CAP     64
+#define XP_DS_CACHE_CAP     64
+#define XP_BS_CACHE_CAP     64
+#define XP_SAMP_CACHE_CAP   128
 
 #ifndef D3D11_FILTER_MIN_MAG_MIP_POINT
 #define D3D11_FILTER_MIN_MAG_MIP_POINT 0UL
@@ -60,7 +96,27 @@ static ULONG decl_type_to_dxgi(BYTE t)
     case D3DDECLTYPE_FLOAT3:    return NPT11_DXGI_R32G32B32_FLOAT;
     case D3DDECLTYPE_FLOAT4:    return NPT11_DXGI_R32G32B32A32_FLOAT;
     case D3DDECLTYPE_D3DCOLOR:  return NPT11_DXGI_B8G8R8A8_UNORM;
+    case D3DDECLTYPE_UBYTE4:    return NPT11_DXGI_R8G8B8A8_UINT;
+    case D3DDECLTYPE_UBYTE4N:   return NPT11_DXGI_R8G8B8A8_UNORM;
+    case D3DDECLTYPE_SHORT2:    return NPT11_DXGI_R16G16_SINT;
+    case D3DDECLTYPE_SHORT4:    return NPT11_DXGI_R16G16B16A16_SINT;
+    case D3DDECLTYPE_SHORT2N:   return NPT11_DXGI_R16G16_SNORM;
+    case D3DDECLTYPE_SHORT4N:   return NPT11_DXGI_R16G16B16A16_SNORM;
+    case D3DDECLTYPE_USHORT2N:  return NPT11_DXGI_R16G16_UNORM;
+    case D3DDECLTYPE_USHORT4N:  return NPT11_DXGI_R16G16B16A16_UNORM;
+    case D3DDECLTYPE_FLOAT16_2: return NPT11_DXGI_R16G16_FLOAT;
+    case D3DDECLTYPE_FLOAT16_4: return NPT11_DXGI_R16G16B16A16_FLOAT;
     default:                    return NPT11_DXGI_R32G32B32A32_FLOAT;
+    }
+}
+
+static UCHAR decl_type_comp_type(BYTE t)
+{
+    switch (t) {
+    case D3DDECLTYPE_UBYTE4: return 1; /* uint -> utof */
+    case D3DDECLTYPE_SHORT2:
+    case D3DDECLTYPE_SHORT4: return 2; /* sint -> itof */
+    default:                 return 0;
     }
 }
 
@@ -260,7 +316,7 @@ static void fill_device_caps(D3DCAPS9 *c)
     c->MaxAnisotropy = 16;
     c->MaxPrimitiveCount = 0xFFFFFu;
     c->MaxVertexIndex = 0xFFFFFu;
-    c->MaxStreams = 1;
+    c->MaxStreams = XP_MAX_STREAMS;
     c->MaxStreamStride = 256;
     c->MaxActiveLights = 8;
     c->MaxUserClipPlanes = 6;
@@ -319,7 +375,7 @@ public:
     LONG refs;
     XpD3D9Device *dev;
     TRITON_SHADER9 sh;
-    VsCacheEntry cache[8];
+    VsCacheEntry cache[XP_SHADER_CACHE_CAP];
     UINT nCache;
 
     XpVS(XpD3D9Device *d, const DWORD *pFn);
@@ -357,7 +413,7 @@ public:
     LONG refs;
     XpD3D9Device *dev;
     TRITON_SHADER9 sh;
-    PsCacheEntry cache[8];
+    PsCacheEntry cache[XP_SHADER_CACHE_CAP];
     UINT nCache;
 
     XpPS(XpD3D9Device *d, const DWORD *pFn);
@@ -395,9 +451,13 @@ public:
     BYTE *shadow;
     ULONGLONG id;
     BOOL dirty;
+    UINT dirtyStart, dirtyEnd;
+    UINT lockOff, lockLen;
+    BOOL lockReadOnly;
 
     XpVB(XpD3D9Device *d, UINT len, DWORD u, DWORD f, D3DPOOL p);
     ~XpVB();
+    BOOL FlushDirty();
     STDMETHOD(QueryInterface)(REFIID riid, void **ppv) {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IDirect3DResource9 || riid == IID_IDirect3DVertexBuffer9) {
@@ -419,14 +479,31 @@ public:
     STDMETHOD_(DWORD, GetPriority)() { return 0; }
     STDMETHOD_(void, PreLoad)() {}
     STDMETHOD_(D3DRESOURCETYPE, GetType)() { return D3DRTYPE_VERTEXBUFFER; }
-    STDMETHOD(Lock)(UINT offset, UINT size, void **ppbData, DWORD) {
+    STDMETHOD(Lock)(UINT offset, UINT size, void **ppbData, DWORD flags) {
         if (!ppbData || !shadow) return D3DERR_INVALIDCALL;
         if (offset >= length) return D3DERR_INVALIDCALL;
+        UINT len = (size == 0 || size > length - offset) ? (length - offset) : size;
+        lockOff = offset;
+        lockLen = len;
+        lockReadOnly = (flags & D3DLOCK_READONLY) != 0;
         *ppbData = shadow + offset;
-        (void)size;
         return D3D_OK;
     }
-    STDMETHOD(Unlock)() { dirty = TRUE; return D3D_OK; }
+    STDMETHOD(Unlock)() {
+        if (!lockReadOnly && lockLen > 0) {
+            UINT end = lockOff + lockLen;
+            if (!dirty) {
+                dirtyStart = lockOff;
+                dirtyEnd = end;
+                dirty = TRUE;
+            } else {
+                if (lockOff < dirtyStart) dirtyStart = lockOff;
+                if (end > dirtyEnd) dirtyEnd = end;
+            }
+        }
+        lockOff = 0; lockLen = 0; lockReadOnly = FALSE;
+        return D3D_OK;
+    }
     STDMETHOD(GetDesc)(D3DVERTEXBUFFER_DESC *pDesc) {
         if (!pDesc) return D3DERR_INVALIDCALL;
         pDesc->Format = D3DFMT_VERTEXDATA;
@@ -451,9 +528,13 @@ public:
     BYTE *shadow;
     ULONGLONG id;
     BOOL dirty;
+    UINT dirtyStart, dirtyEnd;
+    UINT lockOff, lockLen;
+    BOOL lockReadOnly;
 
     XpIB(XpD3D9Device *d, UINT len, DWORD u, D3DFORMAT f, D3DPOOL p);
     ~XpIB();
+    BOOL FlushDirty();
     STDMETHOD(QueryInterface)(REFIID riid, void **ppv) {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IDirect3DResource9 || riid == IID_IDirect3DIndexBuffer9) {
@@ -475,13 +556,30 @@ public:
     STDMETHOD_(DWORD, GetPriority)() { return 0; }
     STDMETHOD_(void, PreLoad)() {}
     STDMETHOD_(D3DRESOURCETYPE, GetType)() { return D3DRTYPE_INDEXBUFFER; }
-    STDMETHOD(Lock)(UINT offset, UINT size, void **ppbData, DWORD) {
+    STDMETHOD(Lock)(UINT offset, UINT size, void **ppbData, DWORD flags) {
         if (!ppbData || !shadow || offset >= length) return D3DERR_INVALIDCALL;
+        UINT len = (size == 0 || size > length - offset) ? (length - offset) : size;
+        lockOff = offset;
+        lockLen = len;
+        lockReadOnly = (flags & D3DLOCK_READONLY) != 0;
         *ppbData = shadow + offset;
-        (void)size;
         return D3D_OK;
     }
-    STDMETHOD(Unlock)() { dirty = TRUE; return D3D_OK; }
+    STDMETHOD(Unlock)() {
+        if (!lockReadOnly && lockLen > 0) {
+            UINT end = lockOff + lockLen;
+            if (!dirty) {
+                dirtyStart = lockOff;
+                dirtyEnd = end;
+                dirty = TRUE;
+            } else {
+                if (lockOff < dirtyStart) dirtyStart = lockOff;
+                if (end > dirtyEnd) dirtyEnd = end;
+            }
+        }
+        lockOff = 0; lockLen = 0; lockReadOnly = FALSE;
+        return D3D_OK;
+    }
     STDMETHOD(GetDesc)(D3DINDEXBUFFER_DESC *pDesc) {
         if (!pDesc) return D3DERR_INVALIDCALL;
         pDesc->Format = fmt;
@@ -720,17 +818,19 @@ public:
     XpVDecl *curDecl;
     XpVS *curVS;
     XpPS *curPS;
-    XpVB *curVB;
-    UINT curVBOffset, curVBStride;
+    XpVB *curVB[XP_MAX_STREAMS];
+    UINT curVBOffset[XP_MAX_STREAMS], curVBStride[XP_MAX_STREAMS];
     XpIB *curIB;
 
-    FfVsCacheEntry ffVsCache[16]; UINT nFfVs;
-    FfPsCacheEntry ffPsCache[16]; UINT nFfPs;
-    IlCacheEntry   ilCache[32];   UINT nIl;
-    StateCacheEntry rsCache[24];  UINT nRs;
-    StateCacheEntry dsCache[16];  UINT nDs;
-    StateCacheEntry bsCache[24];  UINT nBs;
-    StateCacheEntry sampCache[32];UINT nSamp;
+    FfVsCacheEntry ffVsCache[XP_FF_CACHE_CAP];  UINT nFfVs;
+    FfPsCacheEntry ffPsCache[XP_FF_CACHE_CAP];  UINT nFfPs;
+    IlCacheEntry   ilCache[XP_IL_CACHE_CAP];    UINT nIl;
+    StateCacheEntry rsCache[XP_RS_CACHE_CAP];   UINT nRs;
+    StateCacheEntry dsCache[XP_DS_CACHE_CAP];   UINT nDs;
+    StateCacheEntry bsCache[XP_BS_CACHE_CAP];   UINT nBs;
+    StateCacheEntry sampCache[XP_SAMP_CACHE_CAP]; UINT nSamp;
+    UINT traceVsCount, tracePsCount, tracePrepFailCount, traceNotImplCount;
+    UINT drawCount, presentCount;
 
     XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp);
     ~XpD3D9Device();
@@ -760,7 +860,9 @@ public:
     }
 
     STDMETHOD(TestCooperativeLevel)() { return D3D_OK; }
-    STDMETHOD_(UINT, GetAvailableTextureMem)() { return 64u * 1024u * 1024u; }
+    STDMETHOD_(UINT, GetAvailableTextureMem)() {
+        return npt.hostmem_size ? (UINT)npt.hostmem_size : (64u * 1024u * 1024u);
+    }
     STDMETHOD(EvictManagedResources)() { return D3D_OK; }
     STDMETHOD(GetDirect3D)(IDirect3D9 **) { return E_NOTIMPL; }
     STDMETHOD(GetDeviceCaps)(D3DCAPS9 *pCaps) {
@@ -784,7 +886,12 @@ public:
     STDMETHOD(CreateAdditionalSwapChain)(D3DPRESENT_PARAMETERS *, IDirect3DSwapChain9 **) { return E_NOTIMPL; }
     STDMETHOD(GetSwapChain)(UINT, IDirect3DSwapChain9 **) { return E_NOTIMPL; }
     STDMETHOD_(UINT, GetNumberOfSwapChains)() { return 1; }
-    STDMETHOD(Reset)(D3DPRESENT_PARAMETERS *) { InitDefaults(); return D3D_OK; }
+    STDMETHOD(Reset)(D3DPRESENT_PARAMETERS *pp) {
+        trace_limited(&traceNotImplCount, 12, "Reset called (%ux%u)\n",
+                      pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0);
+        InitDefaults();
+        return D3D_OK;
+    }
     bool presentLogged, presentFailureLogged;
     STDMETHOD(Present)(const RECT *, const RECT *, HWND hDest, const RGNDATA *);
     STDMETHOD(GetBackBuffer)(UINT, UINT, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **ppBB) {
@@ -802,11 +909,18 @@ public:
                              D3DPOOL pool, IDirect3DTexture9 **ppTex, HANDLE *) {
         if (!ppTex || !w || !h) return D3DERR_INVALIDCALL;
         XpTexture *t = new XpTexture(this, w, h, levels, usage, fmt, pool);
-        if (!t->texId || !t->srvId) { delete t; return D3DERR_NOTAVAILABLE; }
+        if (!t->texId || !t->srvId) {
+            trace_limited(&traceNotImplCount, 12, "CreateTexture FAIL %ux%u lvls=%u usage=0x%lx fmt=%u\n",
+                          w, h, levels, usage, (unsigned)fmt);
+            delete t; return D3DERR_NOTAVAILABLE;
+        }
         *ppTex = t;
         return D3D_OK;
     }
-    STDMETHOD(CreateVolumeTexture)(UINT, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DVolumeTexture9 **, HANDLE *) { return E_NOTIMPL; }
+    STDMETHOD(CreateVolumeTexture)(UINT w, UINT h, UINT d, UINT, DWORD, D3DFORMAT fmt, D3DPOOL, IDirect3DVolumeTexture9 **, HANDLE *) {
+        trace_limited(&traceNotImplCount, 12, "CreateVolumeTexture NOTIMPL %ux%ux%u fmt=%u\n", w, h, d, (unsigned)fmt);
+        return E_NOTIMPL;
+    }
     STDMETHOD(CreateCubeTexture)(UINT edge, UINT levels, DWORD usage, D3DFORMAT format,
                                   D3DPOOL pool, IDirect3DCubeTexture9 **out, HANDLE *shared) {
         if (!out) return D3DERR_INVALIDCALL;
@@ -814,9 +928,16 @@ public:
         if (!edge || edge > 4096 || (edge & (edge - 1)) || levels > calc_mip_count(edge, edge, 0))
             return D3DERR_INVALIDCALL;
         if (usage || shared || (pool != D3DPOOL_MANAGED && pool != D3DPOOL_DEFAULT) ||
-            !supports_cube_format(format)) return D3DERR_NOTAVAILABLE;
+            !supports_cube_format(format)) {
+            trace_limited(&traceNotImplCount, 12, "CreateCubeTexture NOTAVAIL edge=%u usage=0x%lx fmt=%u\n",
+                          edge, usage, (unsigned)format);
+            return D3DERR_NOTAVAILABLE;
+        }
         XpTexture *tex = new XpTexture(this, edge, edge, levels, usage, format, pool, 6);
-        if (!tex->srvId) { delete tex; return D3DERR_NOTAVAILABLE; }
+        if (!tex->srvId) {
+            trace_limited(&traceNotImplCount, 12, "CreateCubeTexture FAIL edge=%u fmt=%u\n", edge, (unsigned)format);
+            delete tex; return D3DERR_NOTAVAILABLE;
+        }
         *out = static_cast<IDirect3DCubeTexture9 *>(tex);
         return D3D_OK;
     }
@@ -832,13 +953,25 @@ public:
         if (!ib->id || !ib->shadow) { delete ib; return E_OUTOFMEMORY; }
         *ppIB = ib; return D3D_OK;
     }
-    STDMETHOD(CreateRenderTarget)(UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL, IDirect3DSurface9 **, HANDLE *) { return E_NOTIMPL; }
-    STDMETHOD(CreateDepthStencilSurface)(UINT, UINT, D3DFORMAT, D3DMULTISAMPLE_TYPE, DWORD, BOOL, IDirect3DSurface9 **, HANDLE *) { return E_NOTIMPL; }
+    STDMETHOD(CreateRenderTarget)(UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE, DWORD, BOOL, IDirect3DSurface9 **, HANDLE *) {
+        trace_limited(&traceNotImplCount, 12, "CreateRenderTarget NOTIMPL %ux%u fmt=%u\n", w, h, (unsigned)fmt);
+        return E_NOTIMPL;
+    }
+    STDMETHOD(CreateDepthStencilSurface)(UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE, DWORD, BOOL, IDirect3DSurface9 **, HANDLE *) {
+        trace_limited(&traceNotImplCount, 12, "CreateDepthStencilSurface NOTIMPL %ux%u fmt=%u\n", w, h, (unsigned)fmt);
+        return E_NOTIMPL;
+    }
     STDMETHOD(UpdateSurface)(IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const POINT *) { return E_NOTIMPL; }
-    STDMETHOD(UpdateTexture)(IDirect3DBaseTexture9 *, IDirect3DBaseTexture9 *) { return E_NOTIMPL; }
+    STDMETHOD(UpdateTexture)(IDirect3DBaseTexture9 *, IDirect3DBaseTexture9 *) {
+        trace_limited(&traceNotImplCount, 12, "UpdateTexture NOTIMPL\n");
+        return E_NOTIMPL;
+    }
     STDMETHOD(GetRenderTargetData)(IDirect3DSurface9 *, IDirect3DSurface9 *) { return E_NOTIMPL; }
     STDMETHOD(GetFrontBufferData)(UINT, IDirect3DSurface9 *) { return E_NOTIMPL; }
-    STDMETHOD(StretchRect)(IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE) { return E_NOTIMPL; }
+    STDMETHOD(StretchRect)(IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE) {
+        trace_limited(&traceNotImplCount, 12, "StretchRect NOTIMPL\n");
+        return E_NOTIMPL;
+    }
     STDMETHOD(ColorFill)(IDirect3DSurface9 *, const RECT *, D3DCOLOR) { return E_NOTIMPL; }
     STDMETHOD(CreateOffscreenPlainSurface)(UINT, UINT, D3DFORMAT, D3DPOOL, IDirect3DSurface9 **, HANDLE *) { return E_NOTIMPL; }
     STDMETHOD(SetRenderTarget)(DWORD idx, IDirect3DSurface9 *pSurf) {
@@ -933,7 +1066,10 @@ public:
         *ppSB = new XpStateBlock(this, t);
         return D3D_OK;
     }
-    STDMETHOD(BeginStateBlock)() { return E_NOTIMPL; }
+    STDMETHOD(BeginStateBlock)() {
+        trace_limited(&traceNotImplCount, 12, "BeginStateBlock NOTIMPL\n");
+        return E_NOTIMPL;
+    }
     STDMETHOD(EndStateBlock)(IDirect3DStateBlock9 **) { return E_NOTIMPL; }
     STDMETHOD(SetClipStatus)(const D3DCLIPSTATUS9 *) { return D3D_OK; }
     STDMETHOD(GetClipStatus)(D3DCLIPSTATUS9 *) { return D3D_OK; }
@@ -1022,6 +1158,8 @@ public:
         if (!ppVS || !pFn) return D3DERR_INVALIDCALL;
         XpVS *vs = new XpVS(this, pFn);
         if (!vs->sh.pTokens) { delete vs; return D3DERR_INVALIDCALL; }
+        trace_limited(&traceVsCount, 12, "CreateVS v%u.%u inMask=0x%x tokens=%u\n",
+                      vs->sh.verMajor, vs->sh.verMinor, vs->sh.inMask, vs->sh.cTokens);
         *ppVS = vs; return D3D_OK;
     }
     STDMETHOD(SetVertexShader)(IDirect3DVertexShader9 *pVS) {
@@ -1049,18 +1187,18 @@ public:
     STDMETHOD(SetVertexShaderConstantB)(UINT, const BOOL *, UINT) { return D3D_OK; }
     STDMETHOD(GetVertexShaderConstantB)(UINT, BOOL *, UINT) { return D3D_OK; }
     STDMETHOD(SetStreamSource)(UINT slot, IDirect3DVertexBuffer9 *pVB, UINT off, UINT stride) {
-        if (slot != 0) return D3D_OK;
-        if (curVB) curVB->Release();
-        curVB = (XpVB *)pVB;
-        if (curVB) curVB->AddRef();
-        curVBOffset = off; curVBStride = stride;
+        if (slot >= XP_MAX_STREAMS) return D3DERR_INVALIDCALL;
+        if (curVB[slot]) curVB[slot]->Release();
+        curVB[slot] = (XpVB *)pVB;
+        if (curVB[slot]) curVB[slot]->AddRef();
+        curVBOffset[slot] = off; curVBStride[slot] = stride;
         return D3D_OK;
     }
     STDMETHOD(GetStreamSource)(UINT slot, IDirect3DVertexBuffer9 **ppVB, UINT *pOff, UINT *pStride) {
-        if (slot != 0 || !ppVB) return D3DERR_INVALIDCALL;
-        *ppVB = curVB; if (curVB) curVB->AddRef();
-        if (pOff) *pOff = curVBOffset;
-        if (pStride) *pStride = curVBStride;
+        if (slot >= XP_MAX_STREAMS || !ppVB) return D3DERR_INVALIDCALL;
+        *ppVB = curVB[slot]; if (curVB[slot]) curVB[slot]->AddRef();
+        if (pOff) *pOff = curVBOffset[slot];
+        if (pStride) *pStride = curVBStride[slot];
         return D3D_OK;
     }
     STDMETHOD(SetStreamSourceFreq)(UINT, UINT) { return D3D_OK; }
@@ -1079,6 +1217,9 @@ public:
         if (!ppPS || !pFn) return D3DERR_INVALIDCALL;
         XpPS *ps = new XpPS(this, pFn);
         if (!ps->sh.pTokens) { delete ps; return D3DERR_INVALIDCALL; }
+        trace_limited(&tracePsCount, 12, "CreatePS v%u.%u psInMask=0x%x texMask=0x%x tokens=%u\n",
+                      ps->sh.verMajor, ps->sh.verMinor, ps->sh.psInLinkMask,
+                      ps->sh.usesTexMask, ps->sh.cTokens);
         *ppPS = ps; return D3D_OK;
     }
     STDMETHOD(SetPixelShader)(IDirect3DPixelShader9 *pPS) {
@@ -1108,7 +1249,10 @@ public:
     STDMETHOD(DrawRectPatch)(UINT, const float *, const D3DRECTPATCH_INFO *) { return E_NOTIMPL; }
     STDMETHOD(DrawTriPatch)(UINT, const float *, const D3DTRIPATCH_INFO *) { return E_NOTIMPL; }
     STDMETHOD(DeletePatch)(UINT) { return D3D_OK; }
-    STDMETHOD(CreateQuery)(D3DQUERYTYPE, IDirect3DQuery9 **) { return E_NOTIMPL; }
+    STDMETHOD(CreateQuery)(D3DQUERYTYPE type, IDirect3DQuery9 **) {
+        trace_limited(&traceNotImplCount, 12, "CreateQuery NOTIMPL type=%u\n", (unsigned)type);
+        return E_NOTIMPL;
+    }
 };
 
 /* ---- Out-of-line method implementations ---- */
@@ -1150,7 +1294,8 @@ XpPS::~XpPS() {
 STDMETHODIMP XpPS::GetDevice(IDirect3DDevice9 **ppDev) { *ppDev = dev; dev->AddRef(); return D3D_OK; }
 
 XpVB::XpVB(XpD3D9Device *d, UINT len, DWORD u, DWORD f, D3DPOOL p)
-    : refs(1), dev(d), length(len), usage(u), fvf(f), pool(p), shadow(NULL), id(0), dirty(FALSE) {
+    : refs(1), dev(d), length(len), usage(u), fvf(f), pool(p), shadow(NULL), id(0),
+      dirty(FALSE), dirtyStart(0), dirtyEnd(0), lockOff(0), lockLen(0), lockReadOnly(FALSE) {
     shadow = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len ? len : 16);
     if (!shadow) return;
     npt11_create_buffer(&dev->npt, (len + 15u) & ~15u, NPT11_USAGE_DEFAULT, NPT11_BIND_VERTEX_BUFFER, 0, &id);
@@ -1159,10 +1304,21 @@ XpVB::~XpVB() {
     if (id) npt11_release(&dev->npt, id);
     if (shadow) HeapFree(GetProcessHeap(), 0, shadow);
 }
+BOOL XpVB::FlushDirty() {
+    if (!dirty) return TRUE;
+    if (dirtyEnd <= dirtyStart || dirtyEnd > length) {
+        dirty = FALSE; dirtyStart = dirtyEnd = 0; return TRUE;
+    }
+    if (!npt11_update_buffer_range(&dev->npt, id, dirtyStart, shadow + dirtyStart, dirtyEnd - dirtyStart))
+        return FALSE;
+    dirty = FALSE; dirtyStart = dirtyEnd = 0;
+    return TRUE;
+}
 STDMETHODIMP XpVB::GetDevice(IDirect3DDevice9 **ppDev) { *ppDev = dev; dev->AddRef(); return D3D_OK; }
 
 XpIB::XpIB(XpD3D9Device *d, UINT len, DWORD u, D3DFORMAT f, D3DPOOL p)
-    : refs(1), dev(d), length(len), usage(u), fmt(f), pool(p), shadow(NULL), id(0), dirty(FALSE) {
+    : refs(1), dev(d), length(len), usage(u), fmt(f), pool(p), shadow(NULL), id(0),
+      dirty(FALSE), dirtyStart(0), dirtyEnd(0), lockOff(0), lockLen(0), lockReadOnly(FALSE) {
     shadow = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, len ? len : 16);
     if (!shadow) return;
     npt11_create_buffer(&dev->npt, (len + 15u) & ~15u, NPT11_USAGE_DEFAULT, NPT11_BIND_INDEX_BUFFER, 0, &id);
@@ -1170,6 +1326,16 @@ XpIB::XpIB(XpD3D9Device *d, UINT len, DWORD u, D3DFORMAT f, D3DPOOL p)
 XpIB::~XpIB() {
     if (id) npt11_release(&dev->npt, id);
     if (shadow) HeapFree(GetProcessHeap(), 0, shadow);
+}
+BOOL XpIB::FlushDirty() {
+    if (!dirty) return TRUE;
+    if (dirtyEnd <= dirtyStart || dirtyEnd > length) {
+        dirty = FALSE; dirtyStart = dirtyEnd = 0; return TRUE;
+    }
+    if (!npt11_update_buffer_range(&dev->npt, id, dirtyStart, shadow + dirtyStart, dirtyEnd - dirtyStart))
+        return FALSE;
+    dirty = FALSE; dirtyStart = dirtyEnd = 0;
+    return TRUE;
 }
 STDMETHODIMP XpIB::GetDevice(IDirect3DDevice9 **ppDev) { *ppDev = dev; dev->AddRef(); return D3D_OK; }
 
@@ -1444,8 +1610,10 @@ XpD3D9Device::XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp)
       rtTex(0), stgTex(0), rtv(0), dsTex(0), dsv(0), upVB(0), upIB(0),
       cbFFVS(0), cbVSFloat(0), cbVSMisc(0), cbPSFloat(0), cbPSMisc(0), cbIntBool(0),
       lastFrame(NULL), curRT(NULL), curDecl(NULL), curVS(NULL), curPS(NULL),
-      curVB(NULL), curVBOffset(0), curVBStride(0), curIB(NULL),
-      nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0)
+      curIB(NULL),
+      nFfVs(0), nFfPs(0), nIl(0), nRs(0), nDs(0), nBs(0), nSamp(0),
+      traceVsCount(0), tracePsCount(0), tracePrepFailCount(0), traceNotImplCount(0),
+      drawCount(0), presentCount(0)
 {
     presentLogged = presentFailureLogged = false;
     memset(&npt, 0, sizeof(npt));
@@ -1455,6 +1623,9 @@ XpD3D9Device::XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp)
     memset(tss, 0, sizeof(tss));
     memset(sampState, 0, sizeof(sampState));
     memset(psTex, 0, sizeof(psTex));
+    memset(curVB, 0, sizeof(curVB));
+    memset(curVBOffset, 0, sizeof(curVBOffset));
+    memset(curVBStride, 0, sizeof(curVBStride));
     memset(ffVsCache, 0, sizeof(ffVsCache));
     memset(ffPsCache, 0, sizeof(ffPsCache));
     memset(ilCache, 0, sizeof(ilCache));
@@ -1503,6 +1674,8 @@ XpD3D9Device::XpD3D9Device(HWND h, const D3DPRESENT_PARAMETERS *pp)
     if (!npt11_create_buffer(&npt, 20 * 16,  NPT11_USAGE_DEFAULT, NPT11_BIND_CONSTANT_BUFFER, 0, &cbIntBool)) return;
 
     InitDefaults();
+    trace_adapter("Device ready %ux%u hostmem=%lu bytes readback=%lu bytes\n",
+                  width, height, npt.hostmem_size, npt.read_size);
     ok = TRUE;
 }
 
@@ -1512,7 +1685,7 @@ XpD3D9Device::~XpD3D9Device() {
     if (curDecl) curDecl->Release();
     if (curVS) curVS->Release();
     if (curPS) curPS->Release();
-    if (curVB) curVB->Release();
+    for (UINT s = 0; s < XP_MAX_STREAMS; ++s) if (curVB[s]) curVB[s]->Release();
     if (curIB) curIB->Release();
     for (UINT i = 0; i < nFfVs; ++i) {
         if (ffVsCache[i].id) npt11_release(&npt, ffVsCache[i].id);
@@ -1655,7 +1828,7 @@ ULONGLONG XpD3D9Device::GetRsState() {
     UINT64 h = (UINT64)fill | ((UINT64)cull << 8) | ((UINT64)scissor << 16);
     for (UINT i = 0; i < nRs; ++i) if (rsCache[i].hash == h) return rsCache[i].id;
     ULONGLONG id = 0;
-    if (npt11_create_rs_state(&npt, fill, cull, 0, 1, scissor, &id) && nRs < 24) {
+    if (npt11_create_rs_state(&npt, fill, cull, 0, 1, scissor, &id) && nRs < XP_RS_CACHE_CAP) {
         rsCache[nRs].hash = h; rsCache[nRs].id = id; ++nRs;
     }
     return id;
@@ -1674,7 +1847,7 @@ ULONGLONG XpD3D9Device::GetDsState() {
     UINT64 h = tr9_fnv1a(&d, sizeof(d));
     for (UINT i = 0; i < nDs; ++i) if (dsCache[i].hash == h) return dsCache[i].id;
     ULONGLONG id = 0;
-    if (npt11_create_ds_state(&npt, &d, &id) && nDs < 16) {
+    if (npt11_create_ds_state(&npt, &d, &id) && nDs < XP_DS_CACHE_CAP) {
         dsCache[nDs].hash = h; dsCache[nDs].id = id; ++nDs;
     }
     return id;
@@ -1700,7 +1873,7 @@ ULONGLONG XpD3D9Device::GetBlendState() {
     UINT64 h = tr9_fnv1a(&d, sizeof(d));
     for (UINT i = 0; i < nBs; ++i) if (bsCache[i].hash == h) return bsCache[i].id;
     ULONGLONG id = 0;
-    if (npt11_create_blend_state(&npt, &d, &id) && nBs < 24) {
+    if (npt11_create_blend_state(&npt, &d, &id) && nBs < XP_BS_CACHE_CAP) {
         bsCache[nBs].hash = h; bsCache[nBs].id = id; ++nBs;
     }
     return id;
@@ -1732,7 +1905,7 @@ ULONGLONG XpD3D9Device::GetSamplerState(UINT slot) {
     UINT64 h = tr9_fnv1a(&d, sizeof(d));
     for (UINT i = 0; i < nSamp; ++i) if (sampCache[i].hash == h) return sampCache[i].id;
     ULONGLONG id = 0;
-    if (npt11_create_sampler(&npt, &d, &id) && nSamp < 32) {
+    if (npt11_create_sampler(&npt, &d, &id) && nSamp < XP_SAMP_CACHE_CAP) {
         sampCache[nSamp].hash = h; sampCache[nSamp].id = id; ++nSamp;
     }
     return id;
@@ -1791,18 +1964,41 @@ ULONGLONG XpD3D9Device::GetInputLayout(const void *sigDxbc, SIZE_T cbSig, UINT64
     ULONGLONG id = 0;
     BOOL okIl = npt11_create_input_layout(&npt, elems, n, pUseSig, cbUseSig, &id);
     if (pSynth) HeapFree(GetProcessHeap(), 0, pSynth);
-    if (okIl && nIl < 32) {
+    if (okIl && nIl < XP_IL_CACHE_CAP) {
         ilCache[nIl].vdeclHash = curDecl->hash; ilCache[nIl].sigHash = sigHash; ilCache[nIl].id = id; ++nIl;
     }
     return okIl ? id : 0;
 }
 
+static UINT16 compute_active_ps_in_mask(const XpPS *curPS, const TR9_FF_PS_KEY *fpk)
+{
+    UINT16 mask = 0;
+    if (curPS) {
+        mask = curPS->sh.psInLinkMask;
+    } else {
+        mask |= (UINT16)(1u << TR9_LINK_COLOR0);
+        if (fpk->hasSpecular || fpk->specularEnable)
+            mask |= (UINT16)(1u << TR9_LINK_COLOR1);
+        for (UINT s = 0; s < fpk->numStages && s < 8; ++s)
+            mask |= (UINT16)(1u << (TR9_LINK_TEX0 + s));
+    }
+    if (fpk->fogMode != 0)
+        mask |= (UINT16)(1u << TR9_LINK_FOG_PSIZE);
+    return mask;
+}
+
 BOOL XpD3D9Device::PrepareDraw() {
-    if (!ok || !curDecl) return FALSE;
+    if (!ok || !curDecl) {
+        trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: ok=%d curDecl=%p\n", ok, curDecl);
+        return FALSE;
+    }
 
     /* Flush any dirty textures before binding */
     for (UINT s = 0; s < 16; ++s) {
-        if (psTex[s] && !psTex[s]->FlushDirtyMips()) return FALSE;
+        if (psTex[s] && !psTex[s]->FlushDirtyMips()) {
+            trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: FlushDirtyMips slot=%u\n", s);
+            return FALSE;
+        }
     }
 
     /* Determine active RT/DS and ALWAYS unbind PS SRVs before OMSetRenderTargets
@@ -1869,6 +2065,8 @@ BOOL XpD3D9Device::PrepareDraw() {
             fpk.opaqueTexMask |= (UCHAR)(1u << s);
     }
 
+    const UINT16 activePsInMask = compute_active_ps_in_mask(curPS, &fpk);
+
     ULONGLONG vsId = 0, psId = 0, sigHash = 0;
     const void *sigDxbc = NULL;
     SIZE_T cbSig = 0;
@@ -1880,7 +2078,20 @@ BOOL XpD3D9Device::PrepareDraw() {
         TR9_VS_KEY vk;
         memset(&vk, 0, sizeof(vk));
         vk.hasPosT = curDecl->hasPosT;
-        vk.psInMask = curPS ? curPS->sh.psInLinkMask : 0;
+        vk.psInMask = activePsInMask;
+        for (UINT i = 0; i < curDecl->count; ++i) {
+            const D3DVERTEXELEMENT9 *e = &curDecl->elems[i];
+            UCHAR ct = decl_type_comp_type(e->Type);
+            if (!ct) continue;
+            for (UINT r = 0; r < 16; ++r) {
+                if ((curVS->sh.inMask & (1u << r)) &&
+                    curVS->sh.inUsage[r] == e->Usage &&
+                    curVS->sh.inUsageIdx[r] == e->UsageIndex) {
+                    vk.inputCompType[r] = ct;
+                    break;
+                }
+            }
+        }
         for (UINT i = 0; i < curVS->nCache; ++i) {
             if (memcmp(&curVS->cache[i].key, &vk, sizeof(vk)) == 0) {
                 vsId = curVS->cache[i].id; sigDxbc = curVS->cache[i].dxbc;
@@ -1891,20 +2102,43 @@ BOOL XpD3D9Device::PrepareDraw() {
         if (!vsId) {
             SIZE_T cb = 0;
             void *dxbc = tr9_compile_shader_dxbc_parsed(&curVS->sh, &vk, NULL, &cb, NULL);
+            if (dxbc) {
+                BOOL anyNonFloat = FALSE;
+                unsigned char compReg[32];
+                memset(compReg, 0, sizeof(compReg));
+                for (UINT r = 0; r < 16; ++r) {
+                    if (vk.inputCompType[r] != 0) {
+                        anyNonFloat = TRUE;
+                        compReg[r] = (vk.inputCompType[r] == 2) ? 2 : 1;
+                    }
+                }
+                if (anyNonFloat) {
+                    SIZE_T cbRecon = 0;
+                    void *pRecon = tritonReconcileVsInputSig(dxbc, cb, compReg, &cbRecon);
+                    if (pRecon) { HeapFree(GetProcessHeap(), 0, dxbc); dxbc = pRecon; cb = cbRecon; }
+                }
+            }
             if (!dxbc || !npt11_create_vs(&npt, dxbc, (ULONG)cb, &vsId)) {
+                trace_limited(&tracePrepFailCount, 12,
+                              "PrepareDraw FAIL: create_vs v%u.%u psInMask=0x%x\n",
+                              curVS->sh.verMajor, curVS->sh.verMinor, vk.psInMask);
                 if (dxbc) HeapFree(GetProcessHeap(), 0, dxbc);
                 return FALSE;
             }
             sigDxbc = dxbc; cbSig = cb;
             sigHash = tr9_fnv1a(dxbc, cb < 512 ? cb : 512) ^ curVS->sh.hash;
-            if (curVS->nCache < 8) {
-                curVS->cache[curVS->nCache].key = vk;
-                curVS->cache[curVS->nCache].id = vsId;
-                curVS->cache[curVS->nCache].sigHash = sigHash;
-                curVS->cache[curVS->nCache].dxbc = dxbc;
-                curVS->cache[curVS->nCache].cbDxbc = cb;
-                ++curVS->nCache;
+            if (curVS->nCache >= XP_SHADER_CACHE_CAP) {
+                if (curVS->cache[0].id) npt11_release(&npt, curVS->cache[0].id);
+                if (curVS->cache[0].dxbc) HeapFree(GetProcessHeap(), 0, curVS->cache[0].dxbc);
+                memmove(&curVS->cache[0], &curVS->cache[1], (XP_SHADER_CACHE_CAP - 1) * sizeof(VsCacheEntry));
+                curVS->nCache = XP_SHADER_CACHE_CAP - 1;
             }
+            curVS->cache[curVS->nCache].key = vk;
+            curVS->cache[curVS->nCache].id = vsId;
+            curVS->cache[curVS->nCache].sigHash = sigHash;
+            curVS->cache[curVS->nCache].dxbc = dxbc;
+            curVS->cache[curVS->nCache].cbDxbc = cb;
+            ++curVS->nCache;
         }
         progVS = &curVS->sh;
         npt11_update_subresource(&npt, cbVSFloat, vsConstF, sizeof(vsConstF));
@@ -1947,7 +2181,14 @@ BOOL XpD3D9Device::PrepareDraw() {
             }
         }
         fvk.numStages = fpk.numStages;
-        if (curPS) fvk.psInMask = curPS->sh.psInLinkMask;
+        fvk.psInMask = activePsInMask;
+        for (UINT i = 0; i < curDecl->count; ++i) {
+            const D3DVERTEXELEMENT9 *e = &curDecl->elems[i];
+            UCHAR ct = decl_type_comp_type(e->Type);
+            if (!ct) continue;
+            UINT reg = ff_input_reg(e);
+            if (reg < 12u) fvk.inputCompType[reg] = ct;
+        }
         for (UINT i = 0; i < nFfVs; ++i) {
             if (memcmp(&ffVsCache[i].key, &fvk, sizeof(fvk)) == 0) {
                 vsId = ffVsCache[i].id; sigDxbc = ffVsCache[i].dxbc;
@@ -1958,17 +2199,38 @@ BOOL XpD3D9Device::PrepareDraw() {
         if (!vsId) {
             SIZE_T cb = 0;
             void *dxbc = tr9_test_compile_ff_dxbc(FALSE, &fvk, NULL, &cb);
+            if (dxbc) {
+                BOOL anyNonFloat = FALSE;
+                unsigned char compReg[32];
+                memset(compReg, 0, sizeof(compReg));
+                for (UINT r = 0; r < 12u; ++r) {
+                    if (fvk.inputCompType[r] != 0) {
+                        anyNonFloat = TRUE;
+                        compReg[r] = (fvk.inputCompType[r] == 2) ? 2 : 1;
+                    }
+                }
+                if (anyNonFloat) {
+                    SIZE_T cbRecon = 0;
+                    void *pRecon = tritonReconcileVsInputSig(dxbc, cb, compReg, &cbRecon);
+                    if (pRecon) { HeapFree(GetProcessHeap(), 0, dxbc); dxbc = pRecon; cb = cbRecon; }
+                }
+            }
             if (!dxbc || !npt11_create_vs(&npt, dxbc, (ULONG)cb, &vsId)) {
+                trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: create_ff_vs psInMask=0x%x\n", fvk.psInMask);
                 if (dxbc) HeapFree(GetProcessHeap(), 0, dxbc);
                 return FALSE;
             }
             sigDxbc = dxbc; cbSig = cb;
             sigHash = tr9_fnv1a(dxbc, cb < 512 ? cb : 512);
-            if (nFfVs < 16) {
-                ffVsCache[nFfVs].key = fvk; ffVsCache[nFfVs].id = vsId;
-                ffVsCache[nFfVs].sigHash = sigHash; ffVsCache[nFfVs].dxbc = dxbc;
-                ffVsCache[nFfVs].cbDxbc = cb; ++nFfVs;
+            if (nFfVs >= XP_FF_CACHE_CAP) {
+                if (ffVsCache[0].id) npt11_release(&npt, ffVsCache[0].id);
+                if (ffVsCache[0].dxbc) HeapFree(GetProcessHeap(), 0, ffVsCache[0].dxbc);
+                memmove(&ffVsCache[0], &ffVsCache[1], (XP_FF_CACHE_CAP - 1) * sizeof(FfVsCacheEntry));
+                nFfVs = XP_FF_CACHE_CAP - 1;
             }
+            ffVsCache[nFfVs].key = fvk; ffVsCache[nFfVs].id = vsId;
+            ffVsCache[nFfVs].sigHash = sigHash; ffVsCache[nFfVs].dxbc = dxbc;
+            ffVsCache[nFfVs].cbDxbc = cb; ++nFfVs;
         }
         FLOAT ffBuf[128 * 4];
         tr9_ff_fill_vs_constants(&ffState, &fvk, ffBuf, 128);
@@ -2018,10 +2280,18 @@ BOOL XpD3D9Device::PrepareDraw() {
             if (!dxbc) return FALSE;
             BOOL okPs = npt11_create_ps(&npt, dxbc, (ULONG)cb, &psId);
             HeapFree(GetProcessHeap(), 0, dxbc);
-            if (!okPs) return FALSE;
-            if (curPS->nCache < 8) {
-                curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
+            if (!okPs) {
+                trace_limited(&tracePrepFailCount, 12,
+                              "PrepareDraw FAIL: create_ps v%u.%u psInMask=0x%x\n",
+                              curPS->sh.verMajor, curPS->sh.verMinor, curPS->sh.psInLinkMask);
+                return FALSE;
             }
+            if (curPS->nCache >= XP_SHADER_CACHE_CAP) {
+                if (curPS->cache[0].id) npt11_release(&npt, curPS->cache[0].id);
+                memmove(&curPS->cache[0], &curPS->cache[1], (XP_SHADER_CACHE_CAP - 1) * sizeof(PsCacheEntry));
+                curPS->nCache = XP_SHADER_CACHE_CAP - 1;
+            }
+            curPS->cache[curPS->nCache].key = pk; curPS->cache[curPS->nCache].id = psId; ++curPS->nCache;
         }
         npt11_update_subresource(&npt, cbPSFloat, psConstF, sizeof(psConstF));
         npt11_ps_set_cb(&npt, 0, cbPSFloat);
@@ -2037,14 +2307,25 @@ BOOL XpD3D9Device::PrepareDraw() {
             if (!dxbc) return FALSE;
             BOOL okPs = npt11_create_ps(&npt, dxbc, (ULONG)cb, &psId);
             HeapFree(GetProcessHeap(), 0, dxbc);
-            if (!okPs) return FALSE;
-            if (nFfPs < 16) { ffPsCache[nFfPs].key = fpk; ffPsCache[nFfPs].id = psId; ++nFfPs; }
+            if (!okPs) {
+                trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: create_ff_ps stages=%u\n", fpk.numStages);
+                return FALSE;
+            }
+            if (nFfPs >= XP_FF_CACHE_CAP) {
+                if (ffPsCache[0].id) npt11_release(&npt, ffPsCache[0].id);
+                memmove(&ffPsCache[0], &ffPsCache[1], (XP_FF_CACHE_CAP - 1) * sizeof(FfPsCacheEntry));
+                nFfPs = XP_FF_CACHE_CAP - 1;
+            }
+            ffPsCache[nFfPs].key = fpk; ffPsCache[nFfPs].id = psId; ++nFfPs;
         }
         npt11_ps_set_cb(&npt, 2, cbPSMisc);
     }
 
     ULONGLONG ilId = GetInputLayout(sigDxbc, cbSig, sigHash, progVS);
-    if (!ilId) return FALSE;
+    if (!ilId) {
+        trace_limited(&tracePrepFailCount, 12, "PrepareDraw FAIL: GetInputLayout useProgVS=%d\n", useProgVS);
+        return FALSE;
+    }
 
     /* 4. Bind SRVs & Samplers for active slots */
     UINT16 activeMask = curPS
@@ -2133,13 +2414,18 @@ STDMETHODIMP XpD3D9Device::Clear(DWORD, const D3DRECT *, DWORD Flags, D3DCOLOR C
 }
 
 STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT primCount) {
-    if (!curVB || !primCount) return D3DERR_INVALIDCALL;
-    if (curVB->dirty) {
-        npt11_update_subresource(&npt, curVB->id, curVB->shadow, curVB->length);
-        curVB->dirty = FALSE;
+    if (!curVB[0] || !primCount) return D3DERR_INVALIDCALL;
+    for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
+        if (curVB[s] && !curVB[s]->FlushDirty()) return D3DERR_INVALIDCALL;
     }
     if (!PrepareDraw()) return D3DERR_INVALIDCALL;
-    npt11_ia_set_vb(&npt, 0, curVB->id, curVBStride, curVBOffset);
+    if (drawCount++ == 0) {
+        trace_adapter("First Draw (DP pt=%u prims=%u progVS=%d progPS=%d)\n",
+                      (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
+    }
+    for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
+        if (curVB[s]) npt11_ia_set_vb(&npt, s, curVB[s]->id, curVBStride[s], curVBOffset[s]);
+    }
     if (pt == D3DPT_TRIANGLEFAN) {
         if (!ExpandFanIndices(primCount, startV, FALSE)) return D3DERR_INVALIDCALL;
         npt11_ia_set_ib(&npt, upIB, NPT11_DXGI_R16_UINT, 0);
@@ -2153,11 +2439,19 @@ STDMETHODIMP XpD3D9Device::DrawPrimitive(D3DPRIMITIVETYPE pt, UINT startV, UINT 
 }
 
 STDMETHODIMP XpD3D9Device::DrawIndexedPrimitive(D3DPRIMITIVETYPE pt, INT baseV, UINT, UINT, UINT startI, UINT primCount) {
-    if (!curVB || !curIB || !primCount) return D3DERR_INVALIDCALL;
-    if (curVB->dirty) { npt11_update_subresource(&npt, curVB->id, curVB->shadow, curVB->length); curVB->dirty = FALSE; }
-    if (curIB->dirty) { npt11_update_subresource(&npt, curIB->id, curIB->shadow, curIB->length); curIB->dirty = FALSE; }
+    if (!curVB[0] || !curIB || !primCount) return D3DERR_INVALIDCALL;
+    for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
+        if (curVB[s] && !curVB[s]->FlushDirty()) return D3DERR_INVALIDCALL;
+    }
+    if (!curIB->FlushDirty()) return D3DERR_INVALIDCALL;
     if (!PrepareDraw()) return D3DERR_INVALIDCALL;
-    npt11_ia_set_vb(&npt, 0, curVB->id, curVBStride, curVBOffset);
+    if (drawCount++ == 0) {
+        trace_adapter("First Draw (DIP pt=%u prims=%u progVS=%d progPS=%d)\n",
+                      (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
+    }
+    for (UINT s = 0; s < XP_MAX_STREAMS; ++s) {
+        if (curVB[s]) npt11_ia_set_vb(&npt, s, curVB[s]->id, curVBStride[s], curVBOffset[s]);
+    }
     npt11_ia_set_ib(&npt, curIB->id, (curIB->fmt == D3DFMT_INDEX32) ? NPT11_DXGI_R32_UINT : NPT11_DXGI_R16_UINT, 0);
     npt11_ia_set_topology(&npt, map_topology(pt));
     npt11_draw_indexed(&npt, prim_vert_count(pt, primCount), startI, baseV);
@@ -2170,6 +2464,10 @@ STDMETHODIMP XpD3D9Device::DrawPrimitiveUP(D3DPRIMITIVETYPE pt, UINT primCount, 
     if (!pVerts || !vc || !stride || bytes > 65536UL) return D3DERR_INVALIDCALL;
     if (!npt11_update_subresource(&npt, upVB, pVerts, bytes)) return D3DERR_INVALIDCALL;
     if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+    if (drawCount++ == 0) {
+        trace_adapter("First Draw (DPUP pt=%u prims=%u progVS=%d progPS=%d)\n",
+                      (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
+    }
     npt11_ia_set_vb(&npt, 0, upVB, stride, 0);
     if (pt == D3DPT_TRIANGLEFAN) {
         if (!ExpandFanIndices(primCount, 0, FALSE)) return D3DERR_INVALIDCALL;
@@ -2192,6 +2490,10 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT, UIN
     if (!npt11_update_subresource(&npt, upVB, pVerts, vbytes)) return D3DERR_INVALIDCALL;
     if (!npt11_update_subresource(&npt, upIB, pIdx, ibytes)) return D3DERR_INVALIDCALL;
     if (!PrepareDraw()) return D3DERR_INVALIDCALL;
+    if (drawCount++ == 0) {
+        trace_adapter("First Draw (DIPUP pt=%u prims=%u progVS=%d progPS=%d)\n",
+                      (unsigned)pt, primCount, curVS != NULL, curPS != NULL);
+    }
     npt11_ia_set_vb(&npt, 0, upVB, stride, 0);
     npt11_ia_set_ib(&npt, upIB, (idxFmt == D3DFMT_INDEX32) ? NPT11_DXGI_R32_UINT : NPT11_DXGI_R16_UINT, 0);
     npt11_ia_set_topology(&npt, map_topology(pt));
@@ -2208,10 +2510,13 @@ BOOL XpD3D9Device::ReadbackBackbuffer() {
 }
 
 STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const RGNDATA *) {
+    ++presentCount;
     if (!presentLogged) {
-        trace_adapter("First Present backbuffer=%ux%u readback=%lu bytes\n", width, height,
-                      npt.read_size);
+        trace_adapter("First Present backbuffer=%ux%u readback=%lu bytes draws=%u\n", width, height,
+                      npt.read_size, drawCount);
         presentLogged = true;
+    } else if ((presentCount % 60u) == 0u) {
+        trace_adapter("Present #%u draws=%u\n", presentCount, drawCount);
     }
     if (!ReadbackBackbuffer()) {
         if (!presentFailureLogged) {

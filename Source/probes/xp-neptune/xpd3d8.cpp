@@ -196,6 +196,14 @@ static void convert_caps9_to_8(const D3DCAPS9 &c9, D3DCAPS8 *out) {
     c8.Caps &= D3DCAPS_READ_SCANLINE;
     c8.Caps2 = D3DCAPS2_CANRENDERWINDOWED | D3DCAPS2_DYNAMICTEXTURES | D3DCAPS2_FULLSCREENGAMMA;
     c8.Caps3 = D3DCAPS3_ALPHA_FULLSCREEN_FLIP_OR_DISCARD;
+    c8.DevCaps |= 0x00000010u /* EXECUTESYSTEMMEMORY */ |
+                  0x00000020u /* EXECUTEVIDEOMEMORY */ |
+                  0x00000040u /* TLVERTEXSYSTEMMEMORY */ |
+                  0x00000080u /* TLVERTEXVIDEOMEMORY */ |
+                  0x00000400u /* DRAWPRIMTLVERTEX */ |
+                  0x00002000u /* DRAWPRIMITIVES2 */ |
+                  0x00008000u /* DRAWPRIMITIVES2EX */ |
+                  0x00040000u /* CANBLTSYSTONONLOCAL */;
     c8.PrimitiveMiscCaps &= (D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE |
                              D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW |
                              D3DPMISCCAPS_COLORWRITEENABLE |
@@ -214,9 +222,9 @@ static void convert_caps9_to_8(const D3DCAPS9 &c9, D3DCAPS8 *out) {
     c8.LineCaps    &= ~D3DLINECAPS_ANTIALIAS;
     c8.StencilCaps &= ~D3DSTENCILCAPS_TWOSIDED;
     c8.VertexShaderVersion   = D3DVS_VERSION(1, 1);
-    c8.MaxVertexShaderConst  = 256;
+    c8.MaxVertexShaderConst  = 96;
     c8.PixelShaderVersion    = D3DPS_VERSION(1, 4);
-    c8.PixelShader1xMaxValue = 65504.0f;
+    c8.PixelShader1xMaxValue = 8.0f;
     const size_t cbCaps8 = offsetof(D3DCAPS9, DevCaps2); /* 212 bytes */
     memcpy(out, &c8, cbCaps8);
 }

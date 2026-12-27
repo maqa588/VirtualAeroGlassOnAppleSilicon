@@ -52,6 +52,8 @@ static void trace_limited(UINT *counter, UINT limit, const char *format, ...)
 }
 
 static const char *g_lastApi = "init";
+static UINT g_lastTexW = 0, g_lastTexH = 0, g_lastTexLvls = 0;
+static DWORD g_lastTexFmt = 0, g_lastTexUsage = 0;
 
 extern "C" void xpd3d9_tr9_log(const char *fmt, ...)
 {
@@ -80,9 +82,23 @@ static LONG WINAPI xp_crash_filter(EXCEPTION_POINTERS *ep)
         GetModuleFileNameA(hMod, modName, MAX_PATH - 1);
         modOff = (ULONG_PTR)addr - (ULONG_PTR)hMod;
     }
-    trace_adapter("CRASH code=0x%08lx addr=%p mod=%s+0x%lx lastApi=%s\n",
+    trace_adapter("CRASH code=0x%08lx addr=%p mod=%s+0x%lx lastApi=%s tex=(%ux%u lvls=%u fmt=%lu usage=0x%lx)\n",
                   code, addr, modName[0] ? modName : "unknown", (ULONG)modOff,
-                  g_lastApi ? g_lastApi : "?");
+                  g_lastApi ? g_lastApi : "?",
+                  g_lastTexW, g_lastTexH, g_lastTexLvls, g_lastTexFmt, g_lastTexUsage);
+#if defined(_M_IX86)
+    if (ep && ep->ContextRecord) {
+        CONTEXT *ctx = ep->ContextRecord;
+        trace_adapter("  regs EAX=%08lx EBX=%08lx ECX=%08lx EDX=%08lx ESI=%08lx EDI=%08lx\n",
+                      ctx->Eax, ctx->Ebx, ctx->Ecx, ctx->Edx, ctx->Esi, ctx->Edi);
+    }
+    if (addr && !IsBadReadPtr(addr, 16)) {
+        const unsigned char *ip = (const unsigned char *)addr;
+        trace_adapter("  code %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                      ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7],
+                      ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]);
+    }
+#endif
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -256,7 +272,7 @@ struct XpTexFmtInfo {
     BOOL  isBC;
     BOOL  isOpaque;
     BOOL  needsConv; /* software convert to BGRA8 on upload */
-    UINT  convKind;  /* 1=A4R4G4B4, 2=L8, 3=A8B8G8R8 */
+    UINT  convKind;  /* 1=A4R4G4B4, 2=L8, 3=A8B8G8R8, 4=R8G8B8 */
 };
 
 static BOOL map_tex_format(D3DFORMAT fmt, XpTexFmtInfo *out)
@@ -281,6 +297,8 @@ static BOOL map_tex_format(D3DFORMAT fmt, XpTexFmtInfo *out)
         out->dxgi = NPT11_DXGI_A8_UNORM; out->bpp = 1; return TRUE;
     case D3DFMT_A8B8G8R8:
         out->dxgi = NPT11_DXGI_B8G8R8A8_UNORM; out->bpp = 4; out->needsConv = TRUE; out->convKind = 3; return TRUE;
+    case D3DFMT_R8G8B8:
+        out->dxgi = NPT11_DXGI_B8G8R8A8_UNORM; out->bpp = 3; out->isOpaque = TRUE; out->needsConv = TRUE; out->convKind = 4; return TRUE;
     case D3DFMT_DXT1:
         out->dxgi = NPT11_DXGI_BC1_UNORM; out->bpp = 8; out->isBC = TRUE; return TRUE;
     case D3DFMT_DXT3:
@@ -359,6 +377,14 @@ static void fill_device_caps(D3DCAPS9 *c)
                             D3DPTADDRESSCAPS_INDEPENDENTUV;
     c->TextureOpCaps = 0xFFFFFFu;
     c->MaxTextureWidth = c->MaxTextureHeight = 4096;
+    c->MaxTextureRepeat = 8192;
+    c->MaxTextureAspectRatio = 4096;
+    c->MaxPointSize = 64.0f;
+    c->NumSimultaneousRTs = 1;
+    c->StencilCaps = 0x1FFu;
+    c->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 |
+                              D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS |
+                              D3DVTXPCAPS_LOCALVIEWER;
     c->MaxTextureBlendStages = 8;
     c->MaxSimultaneousTextures = 8;
     c->MaxAnisotropy = 16;
@@ -372,6 +398,26 @@ static void fill_device_caps(D3DCAPS9 *c)
     c->VertexShaderVersion = D3DVS_VERSION(3, 0);
     c->PixelShaderVersion = D3DPS_VERSION(3, 0);
     c->PixelShader1xMaxValue = 8.0f;
+    c->MaxVShaderInstructionsExecuted = 65535;
+    c->MaxPShaderInstructionsExecuted = 65535;
+    c->MaxVertexShader30InstructionSlots = 512;
+    c->MaxPixelShader30InstructionSlots = 512;
+    c->DeclTypes = 0x3FFu;
+#ifdef D3DVS20CAPS_PREDICATION
+    c->VS20Caps.Caps = D3DVS20CAPS_PREDICATION;
+#endif
+    c->VS20Caps.DynamicFlowControlDepth = 24;
+    c->VS20Caps.NumTemps = 32;
+    c->VS20Caps.StaticFlowControlDepth = 4;
+#ifdef D3DPS20CAPS_ARBITRARYSWIZZLE
+    c->PS20Caps.Caps = D3DPS20CAPS_ARBITRARYSWIZZLE | D3DPS20CAPS_GRADIENTINSTRUCTIONS |
+                       D3DPS20CAPS_PREDICATION | D3DPS20CAPS_NODEPENDENTREADLIMIT |
+                       D3DPS20CAPS_NOTEXINSTRUCTIONLIMIT;
+#endif
+    c->PS20Caps.DynamicFlowControlDepth = 24;
+    c->PS20Caps.NumTemps = 32;
+    c->PS20Caps.StaticFlowControlDepth = 4;
+    c->PS20Caps.NumInstructionSlots = 512;
 }
 
 class XpD3D9Device;
@@ -1066,6 +1112,7 @@ public:
 
     STDMETHOD(TestCooperativeLevel)() { return D3D_OK; }
     STDMETHOD_(UINT, GetAvailableTextureMem)() {
+        g_lastApi = "GetAvailableTextureMem";
         return npt.hostmem_size ? (UINT)npt.hostmem_size : (64u * 1024u * 1024u);
     }
     STDMETHOD(EvictManagedResources)() { return D3D_OK; }
@@ -1078,6 +1125,7 @@ public:
         return D3D_OK;
     }
     STDMETHOD(GetDeviceCaps)(D3DCAPS9 *pCaps) {
+        g_lastApi = "GetDeviceCaps";
         if (!pCaps) return D3DERR_INVALIDCALL;
         fill_device_caps(pCaps);
         return D3D_OK;
@@ -1136,6 +1184,8 @@ public:
     STDMETHOD(CreateTexture)(UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT fmt,
                              D3DPOOL pool, IDirect3DTexture9 **ppTex, HANDLE *) {
         g_lastApi = "CreateTexture";
+        g_lastTexW = w; g_lastTexH = h; g_lastTexLvls = levels;
+        g_lastTexFmt = (DWORD)fmt; g_lastTexUsage = usage;
         if (!ppTex || !w || !h) return D3DERR_INVALIDCALL;
         XpTexture *t = new XpTexture(this, w, h, levels, usage, fmt, pool);
         if (!t->texId || !t->srvId) {
@@ -2050,6 +2100,13 @@ BOOL XpTexture::FlushDirtyMips() {
                             d[x * 4 + 2] = s[x * 4 + 0];
                             d[x * 4 + 3] = s[x * 4 + 3];
                         }
+                    } else if (fi.convKind == 4) { /* R8G8B8 (BGR bytes) -> BGRA8 */
+                        for (UINT x = 0; x < mipW[i]; ++x) {
+                            d[x * 4 + 0] = s[x * 3 + 0];
+                            d[x * 4 + 1] = s[x * 3 + 1];
+                            d[x * 4 + 2] = s[x * 3 + 2];
+                            d[x * 4 + 3] = 255;
+                        }
                     }
                 }
                 uploaded = npt11_update_tex2d_subresource(&dev->npt, texId, sub, mipW[i], mipH[i],
@@ -2070,6 +2127,7 @@ BOOL XpTexture::FlushDirtyMips() {
 STDMETHODIMP XpTexture::GetDevice(IDirect3DDevice9 **ppDev) { *ppDev = dev; dev->AddRef(); return D3D_OK; }
 
 STDMETHODIMP XpTexture::GetLevelDesc(UINT lvl, D3DSURFACE_DESC *pDesc) {
+    g_lastApi = "Texture::GetLevelDesc";
     if (!pDesc || lvl >= levels) return D3DERR_INVALIDCALL;
     memset(pDesc, 0, sizeof(*pDesc));
     pDesc->Format = fmt;
@@ -2082,12 +2140,14 @@ STDMETHODIMP XpTexture::GetLevelDesc(UINT lvl, D3DSURFACE_DESC *pDesc) {
 }
 
 STDMETHODIMP XpTexture::GetSurfaceLevel(UINT lvl, IDirect3DSurface9 **ppSurf) {
+    g_lastApi = "Texture::GetSurfaceLevel";
     if (!ppSurf || lvl >= levels) return D3DERR_INVALIDCALL;
     *ppSurf = new XpTexSurface(dev, this, lvl);
     return D3D_OK;
 }
 
 STDMETHODIMP XpTexture::LockRect(UINT lvl, D3DLOCKED_RECT *pLR, const RECT *pR, DWORD) {
+    g_lastApi = "Texture::LockRect";
     if (!pLR || lvl >= levels || !mipData[lvl]) return D3DERR_INVALIDCALL;
     pLR->Pitch = (INT)mipPitch[lvl];
     if (pR && !fi.isBC) {
@@ -2099,6 +2159,7 @@ STDMETHODIMP XpTexture::LockRect(UINT lvl, D3DLOCKED_RECT *pLR, const RECT *pR, 
 }
 
 STDMETHODIMP XpTexture::UnlockRect(UINT lvl) {
+    g_lastApi = "Texture::UnlockRect";
     if (lvl >= levels) return D3DERR_INVALIDCALL;
     if (mipData[lvl]) { mipDirty[lvl] = TRUE; anyDirty = TRUE; }
     return D3D_OK;
@@ -3671,7 +3732,12 @@ public:
         HRESULT result = D3D_OK;
         if (resource == D3DRTYPE_CUBETEXTURE &&
             ((usage & ~(DWORD)(D3DUSAGE_QUERY_FILTER | D3DUSAGE_QUERY_WRAPANDMIP)) ||
-             !supports_cube_format(fmt))) result = D3DERR_NOTAVAILABLE;
+             !supports_cube_format(fmt))) {
+            result = D3DERR_NOTAVAILABLE;
+        } else if (resource == D3DRTYPE_TEXTURE && !(usage & D3DUSAGE_DEPTHSTENCIL)) {
+            XpTexFmtInfo tmp;
+            if (!map_tex_format(fmt, &tmp)) result = D3DERR_NOTAVAILABLE;
+        }
         trace_adapter("CheckDeviceFormat adapter=%u usage=0x%lx resource=%u format=%u -> 0x%08lx\n",
                       (unsigned)adapter, usage, (unsigned)resource, (unsigned)fmt, (DWORD)result);
         return result;

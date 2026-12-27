@@ -5,6 +5,7 @@
 #include <newdev.h>
 #include <stdio.h>
 #include <string.h>
+#include "xpnpt_ioctl.h"
 
 #define TARGET_VGA_CC "PCI\\VEN_1AF4&DEV_1050&CC_0300"
 #define TARGET_NONVGA "PCI\\VEN_1AF4&DEV_1050&CC_0380"
@@ -78,6 +79,27 @@ int main(int argc, char **argv)
     DWORD i;
     int rc = 1;
     BOOL reboot = FALSE;
+    if (argc == 2 && !strcmp(argv[1], "abi")) {
+        HANDLE h = CreateFileA(XPNPT_WIN32_PATH_A, GENERIC_READ | GENERIC_WRITE,
+                               0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        XPNPT_INFO info;
+        DWORD bytes = 0;
+        if (h == INVALID_HANDLE_VALUE) {
+            printf("Live xpnpt.sys unavailable (err=%lu)\n", GetLastError());
+            return 1;
+        }
+        memset(&info, 0, sizeof(info));
+        if (!DeviceIoControl(h, IOCTL_XPNPT_GET_INFO, NULL, 0,
+                             &info, sizeof(info), &bytes, NULL)) {
+            printf("IOCTL_XPNPT_GET_INFO failed (err=%lu)\n", GetLastError());
+            CloseHandle(h);
+            return 1;
+        }
+        CloseHandle(h);
+        printf("Live xpnpt.sys ABI: %lu (required: %lu)\n",
+               info.abi_version, (ULONG)XPNPT_ABI_VERSION);
+        return (info.abi_version >= XPNPT_ABI_VERSION) ? 0 : 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "install")) {
         const char *hwid = NULL;
         HDEVINFO scan = SetupDiGetClassDevsA(NULL, "PCI", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);

@@ -2409,6 +2409,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
                 windowsVenusGPU=(venusVulkanLibrary.length>0);
             }
         }
+        BOOL windowsPreWDDMNeptune=windowsNeptuneGPU&&!VIMWindowsCapabilitiesForConfiguration(self.machine.guest,config).hasWDDM;
         NSString *vgaArg=windowsNeptuneGPU?@"none":([requestedWindowsGPU isEqual:@"vmware-svga"]?@"vmware":@"std");
         // Windows client editions enforce a 2-socket limit; expose 1 socket x N cores.
         cpu=VIMWindowsCPUArgument(self.machine.guest,config,appleSilicon,emulation);
@@ -2426,7 +2427,8 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-display",@"none"]];
         NSUInteger winVRAMMiB=VIMWindowsEffectiveVRAMMiB(self.machine.guest,config);
         self.launchedWindowsVRAMMiB=winVRAMMiB;
-        [baseArguments addObjectsFromArray:VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,requestedWindowsGPU,windowsNeptuneGPU,winVRAMMiB)];
+        if(!windowsPreWDDMNeptune)
+            [baseArguments addObjectsFromArray:VIMWindowsDisplayGlobalArgumentsForVRAM(winChipset,requestedWindowsGPU,windowsNeptuneGPU,winVRAMMiB)];
         NSFileManager *winFM=NSFileManager.defaultManager;
         NSString *winStateDir=[self.machine.URL.path stringByAppendingPathComponent:@"State"];
         NSError *stateDirErr=nil;
@@ -2612,8 +2614,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             self.displayView.asynchronousDrawableAcquisition=YES;
             self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
             self.displayView.targetRefreshRateHz=(initialRefreshMHz+500)/1000;
+            NSString *hostMemArg=windowsPreWDDMNeptune?@"64M":VIMWindowsHostMemArgument(winVRAMMiB);
+            BOOL enableVenus=windowsVenusGPU&&!windowsPreWDDMNeptune;
             [baseArguments addObjectsFromArray:@[@"-device",[NSString stringWithFormat:@"virtio-vga-gl,hostmem=%@,blob=true,neptune=true%@,xres=%lu,yres=%lu,refresh_rate=%u",
-                VIMWindowsHostMemArgument(winVRAMMiB),windowsVenusGPU?@",venus=true":@"",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
+                hostMemArg,enableVenus?@",venus=true":@"",(unsigned long)initialPixels.width,(unsigned long)initialPixels.height,initialRefreshMHz]]];
             self.lastRequestedSize=initialPixels;
             if(self.dynamicResolutionEnabled)
                 [self.displayConnection requestWidth:initialPixels.width height:initialPixels.height density:0];

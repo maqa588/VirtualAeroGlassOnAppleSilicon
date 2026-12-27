@@ -6,19 +6,22 @@
 #include <stdio.h>
 #include <string.h>
 
-#define TARGET "PCI\\VEN_1AF4&DEV_1050&CC_0380"
+#define TARGET_NONVGA "PCI\\VEN_1AF4&DEV_1050&CC_0380"
+#define TARGET_VGA    "PCI\\VEN_1AF4&DEV_1050"
 
-static BOOL IsTarget(HDEVINFO list, SP_DEVINFO_DATA *device)
+static const char *MatchTarget(HDEVINFO list, SP_DEVINFO_DATA *device)
 {
     char ids[2048] = {0};
     char *id;
     DWORD type;
     if (!SetupDiGetDeviceRegistryPropertyA(list, device, SPDRP_HARDWAREID,
         &type, (BYTE *)ids, sizeof(ids)-2, NULL) || type != REG_MULTI_SZ)
-        return FALSE;
+        return NULL;
     for (id = ids; *id; id += strlen(id) + 1)
-        if (!_stricmp(id, TARGET)) return TRUE;
-    return FALSE;
+        if (!_stricmp(id, TARGET_NONVGA)) return TARGET_NONVGA;
+    for (id = ids; *id; id += strlen(id) + 1)
+        if (!_stricmp(id, TARGET_VGA)) return TARGET_VGA;
+    return NULL;
 }
 
 static int Inspect(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL remove)
@@ -57,22 +60,33 @@ int main(int argc, char **argv)
     int rc = 1;
     BOOL reboot = FALSE;
     if (argc == 2 && !strcmp(argv[1], "install")) {
-        if (!UpdateDriverForPlugAndPlayDevicesA(NULL, TARGET, "C:\\xpnpt\\xpnpt.inf",
+        const char *hwid = NULL;
+        HDEVINFO scan = SetupDiGetClassDevsA(NULL, "PCI", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (scan != INVALID_HANDLE_VALUE) {
+            device.cbSize = sizeof(device);
+            for (i = 0; SetupDiEnumDeviceInfo(scan, i, &device); ++i) {
+                hwid = MatchTarget(scan, &device);
+                if (hwid) break;
+            }
+            SetupDiDestroyDeviceInfoList(scan);
+        }
+        if (!hwid) hwid = TARGET_NONVGA;
+        if (!UpdateDriverForPlugAndPlayDevicesA(NULL, hwid, "C:\\xpnpt\\xpnpt.inf",
             INSTALLFLAG_FORCE, &reboot)) {
-            printf("Update failed 0x%08lx\n", GetLastError());
+            printf("Update failed for %s: 0x%08lx\n", hwid, GetLastError());
             return 7;
         }
-        printf("Installed. Reboot required: %d\n", reboot);
+        printf("Installed on %s. Reboot required: %d\n", hwid, reboot);
     }
     list = SetupDiGetClassDevsA(NULL, "PCI", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
     if (list == INVALID_HANDLE_VALUE) return 8;
     device.cbSize = sizeof(device);
     for (i = 0; SetupDiEnumDeviceInfo(list, i, &device); ++i) {
-        if (!IsTarget(list, &device)) continue;
+        if (!MatchTarget(list, &device)) continue;
         rc = Inspect(list, &device, argc == 2 && !strcmp(argv[1], "remove"));
         break;
     }
-    if (rc == 1) puts("No matching non-VGA VirtIO GPU");
+    if (rc == 1) puts("No matching VirtIO GPU (1af4:1050)");
     SetupDiDestroyDeviceInfoList(list);
     return rc;
 }

@@ -1101,7 +1101,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             refreshPopup.target=self;refreshPopup.action=@selector(refreshRateChanged:);
             [rows addObject:@[[NSTextField labelWithString:VIMLocalized(@"settings.refresh-rate", @"Refresh Rate:")],refreshPopup]];
 
-            BOOL usesNeptuneGPU=winCaps.hasWDDM&&[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
+            BOOL usesNeptuneGPU=[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
             if(usesNeptuneGPU) {
                 gpuRows=[NSMutableArray new];
 

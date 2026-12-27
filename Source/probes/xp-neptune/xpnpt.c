@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// XP x86 WDM VirtIO-GPU/Neptune transport driver (v0.3).
-// Binds exclusively to the dedicated non-VGA VirtIO-GPU (1af4:1050 cc 0380)
+// XP x86 WDM VirtIO-GPU/Neptune transport driver (v0.5).
+// Binds to VirtIO-GPU (1af4:1050, cc 0380 virtio-gpu-gl-pci or cc 0300 virtio-vga-gl)
 // and exposes versioned IOCTLs on \\.\XpNeptune0 for lab user-mode clients.
 #include <ntifs.h>
 #include "xpnpt_ioctl.h"
@@ -88,6 +88,7 @@ typedef struct _DEVICE {
     BOOLEAN dmaPinned;
 
     PUCHAR bar2Base, common, config, notify;
+    ULONG barMapLen;
     ULONG multiplier, notifyLength;
     PHYSICAL_ADDRESS hostmem;
     ULONG hostmemSize;
@@ -355,12 +356,51 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
                           PCM_RESOURCE_LIST raw,
                           PCM_RESOURCE_LIST translated)
 {
-    ULONG i, pos, steps, bar, offset, span;
+    ULONG i, pos, steps, offset, span;
+    UCHAR capBar = 0xFF, shmBar = 0xFF;
+    ULONG capBarBase = 0, shmBarBase = 0;
+    ULONG capBarLen = 0, shmBarLen = 0;
+    PHYSICAL_ADDRESS capBarTrans, shmBarTrans;
     PCM_PARTIAL_RESOURCE_LIST a, b;
 
     if (!raw || !translated || raw->Count != 1 || translated->Count != 1) return FALSE;
-    if (*(PULONG)pci != 0x10501af4 || pci[11] != 3 || pci[10] != 0x80) return FALSE;
-    bar = *(PULONG)(pci + 0x18) & ~15UL;
+    if (*(PULONG)pci != 0x10501af4 || pci[11] != 3 ||
+        (pci[10] != 0x80 && pci[10] != 0x00)) return FALSE;
+
+    capBarTrans.QuadPart = 0;
+    shmBarTrans.QuadPart = 0;
+
+    /* Pass 1: discover VirtIO PCI capability BAR index and shared-memory BAR index */
+    pos = pci[0x34];
+    for (steps = 0; steps < 48 && pos >= 64 && pos <= 240 && !(pos & 3);
+         ++steps, pos = pci[pos + 1]) {
+        UCHAR cfgType, barIdx;
+        if (pci[pos] != 9 || pci[pos + 2] < 16) continue;
+        cfgType = pci[pos + 3];
+        barIdx = pci[pos + 4];
+        if (barIdx >= 6) continue;
+        if (cfgType == 1 || cfgType == 2 || cfgType == 4) {
+            if (capBar == 0xFF) capBar = barIdx;
+        } else if (cfgType == 8) {
+            if (shmBar == 0xFF) shmBar = barIdx;
+        }
+    }
+    if (capBar == 0xFF) capBar = 2;
+    if (shmBar == 0xFF) shmBar = 4;
+
+    {
+        ULONG rawCap = *(PULONG)(pci + 0x10 + (ULONG)capBar * 4UL);
+        ULONG rawShm = *(PULONG)(pci + 0x10 + (ULONG)shmBar * 4UL);
+        if ((rawCap & 6UL) == 4UL && capBar < 5 &&
+            *(PULONG)(pci + 0x14 + (ULONG)capBar * 4UL) != 0)
+            return FALSE;
+        if ((rawShm & 6UL) == 4UL && shmBar < 5 &&
+            *(PULONG)(pci + 0x14 + (ULONG)shmBar * 4UL) != 0)
+            return FALSE;
+        capBarBase = rawCap & ~15UL;
+        shmBarBase = rawShm & ~15UL;
+    }
+
     a = &raw->List[0].PartialResourceList;
     b = &translated->List[0].PartialResourceList;
     if (a->Count != b->Count) return FALSE;
@@ -368,34 +408,33 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
     for (i = 0; i < a->Count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR r = a->PartialDescriptors + i;
         PCM_PARTIAL_RESOURCE_DESCRIPTOR t = b->PartialDescriptors + i;
-        if (r->Type == CmResourceTypeMemory && t->Type == CmResourceTypeMemory &&
-            !*(PULONG)(pci + 0x24) &&
-            r->u.Memory.Start.QuadPart == (*(PULONG)(pci + 0x20) & ~15UL) &&
-            r->u.Memory.Length == EXPECTED_BAR4_SIZE &&
-            t->u.Memory.Length == EXPECTED_BAR4_SIZE) {
-            dev->hostmem = t->u.Memory.Start;
-            dev->hostmemSize = t->u.Memory.Length;
+        if (r->Type != CmResourceTypeMemory || t->Type != CmResourceTypeMemory) continue;
+        if (shmBarBase && r->u.Memory.Start.QuadPart == shmBarBase &&
+            t->u.Memory.Length >= 0x100000UL) {
+            shmBarTrans = t->u.Memory.Start;
+            shmBarLen = t->u.Memory.Length;
+        }
+        if (capBarBase && r->u.Memory.Start.QuadPart == capBarBase &&
+            t->u.Memory.Length >= 4096UL) {
+            capBarTrans = t->u.Memory.Start;
+            capBarLen = t->u.Memory.Length;
         }
     }
+    if (!capBarLen || !shmBarLen) return FALSE;
 
-    for (i = 0; i < a->Count; ++i) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR r = a->PartialDescriptors + i;
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR t = b->PartialDescriptors + i;
-        if (r->Type == CmResourceTypeMemory && t->Type == CmResourceTypeMemory &&
-            r->u.Memory.Start.QuadPart == bar && t->u.Memory.Length == BAR2_SIZE) {
-            dev->bar2Base = MmMapIoSpace(t->u.Memory.Start, BAR2_SIZE, MmNonCached);
-            break;
-        }
-    }
+    dev->bar2Base = MmMapIoSpace(capBarTrans, capBarLen, MmNonCached);
     if (!dev->bar2Base) return FALSE;
+    dev->barMapLen = capBarLen;
+    dev->hostmem = shmBarTrans;
+    dev->hostmemSize = shmBarLen;
 
     pos = pci[0x34];
     for (steps = 0; steps < 48 && pos >= 64 && pos <= 240 && !(pos & 3);
          ++steps, pos = pci[pos + 1]) {
-        if (pci[pos] != 9 || pci[pos + 2] < 16 || pci[pos + 4] != 2) continue;
+        if (pci[pos] != 9 || pci[pos + 2] < 16 || pci[pos + 4] != capBar) continue;
         offset = *(PULONG)(pci + pos + 8);
         span = *(PULONG)(pci + pos + 12);
-        if (offset >= BAR2_SIZE || span > BAR2_SIZE - offset || (offset & 3)) continue;
+        if (offset >= capBarLen || span > capBarLen - offset || (offset & 3)) continue;
         switch (pci[pos + 3]) {
         case 1:
             if (span >= 56) dev->common = dev->bar2Base + offset;
@@ -448,8 +487,9 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
         dev->adapter = NULL;
     }
     if (dev->bar2Base) {
-        MmUnmapIoSpace(dev->bar2Base, BAR2_SIZE);
+        MmUnmapIoSpace(dev->bar2Base, dev->barMapLen ? dev->barMapLen : BAR2_SIZE);
         dev->bar2Base = NULL;
+        dev->barMapLen = 0;
     }
     dev->common = NULL;
     dev->config = NULL;

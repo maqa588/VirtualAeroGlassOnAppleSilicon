@@ -23,27 +23,337 @@ typedef struct {
     DWORD dwExpectedSize;
 } VAG_GDI2;
 
-#ifndef D3DGDI2_MAGIC
-#define D3DGDI2_MAGIC 0xFFFFFFFFUL
-#endif
-#ifndef D3DGDI2_TYPE_GETD3DCAPS8
-#define D3DGDI2_TYPE_GETD3DCAPS8 0x00000001UL
-#endif
-#ifndef D3DGDI2_TYPE_GETD3DCAPS9
-#define D3DGDI2_TYPE_GETD3DCAPS9 0x00000010UL
-#endif
-#ifndef D3DGDI2_TYPE_GETDDIVERSION
-#define D3DGDI2_TYPE_GETDDIVERSION 0x00000017UL
+/* d3dnthal.h supplies the NT callbacks; these are the XP GetDriverInfo2 wire values. */
+#define VAG_GDI2_MAGIC 0xFFFFFFFFUL
+#define VAG_DX9_DDI_VERSION 4
+#define VAG_D3DCAPS8_SIZE 0xd4
+#define VAG_D3DCAPS9_SIZE 0x130
+#define VAG_D3DPRASTERCAPS_SCISSORTEST 0x01000000UL
+#define VAG_D3DDEVCAPS2_STREAMOFFSET 0x00000001UL
+
+enum {
+    VAG_GDI2_GETD3DCAPS8 = 0x01,
+    VAG_GDI2_GETFORMATCOUNT = 0x02,
+    VAG_GDI2_GETFORMAT = 0x03,
+    VAG_GDI2_DXVERSION = 0x04,
+    VAG_GDI2_GETD3DCAPS9 = 0x10,
+    VAG_GDI2_GETEXTENDEDMODECOUNT = 0x11,
+    VAG_GDI2_GETADAPTERGROUP = 0x13,
+    VAG_GDI2_GETD3DQUERYCOUNT = 0x21,
+    VAG_GDI2_GETDDIVERSION = 0x23
+};
+
+#ifndef D3DHAL3_CB32_DRAWPRIMITIVES2
+#define D3DHAL3_CB32_VALIDATETEXTURESTAGESTATE 0x00000004UL
+#define D3DHAL3_CB32_DRAWPRIMITIVES2 0x00000008UL
 #endif
 
 #define VAG_AGP_HEAP_SIZE (64UL * 1024UL * 1024UL)
-#define VAG_MAX_D3D_CTX 16
 
-static BOOL g_ctxUsed[VAG_MAX_D3D_CTX];
+/* Direct3D format IDs used by the GetDriverInfo2 format list. */
+static const DWORD g_d3dFormats[] = { 22, 21, 23, 75 }; /* X8R8G8B8, A8R8G8B8, R5G6B5, D24S8 */
+
 static PVOID g_parseUnknown = NULL;
 static ULONG g_localFree = 64UL * 1024UL * 1024UL;
 static ULONG g_localTotal = 64UL * 1024UL * 1024UL;
 static ULONG g_agpTotal = VAG_AGP_HEAP_SIZE;
+
+
+/* ---- Minimal port 0xe9 bringup trace (temporary) ---- */
+
+/* ---- Surface handle table (keyed by lpDDLcl + dwSurfaceHandle) ---- */
+#define VAG_MAX_SURFACES 256
+#define VAG_MAX_D3D_CTX  16
+
+typedef struct {
+    BOOL active;
+    PDD_DIRECTDRAW_LOCAL ddlcl;
+    DWORD handle;
+    DD_SURFACE_LOCAL *lcl;
+    DD_SURFACE_GLOBAL *gbl;
+    ULONG width;
+    ULONG height;
+    LONG pitch;
+    ULONG bpp;
+    DWORD ddsCaps;
+    FLATPTR fpVidMem;
+    ULONG neptuneResId;
+} VAG_SURF_ENTRY;
+
+typedef struct {
+    BOOL active;
+    PDD_DIRECTDRAW_LOCAL ddlcl;
+    DWORD rtHandle;
+    DWORD dsHandle;
+    ULONG vpX, vpY, vpW, vpH;
+    DWORD rs[256];
+    DWORD tss[8][32];
+    DWORD vbHandle;
+    DWORD vbOffset;
+    DWORD vbStride;
+    DWORD ibHandle;
+    DWORD ibBase;
+    DWORD fvf;
+    ULONG neptuneCtxId;
+} VAG_D3D_CTX;
+
+static VAG_SURF_ENTRY g_surfaces[VAG_MAX_SURFACES];
+static VAG_D3D_CTX g_contexts[VAG_MAX_D3D_CTX];
+
+static VAG_SURF_ENTRY *FindSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
+{
+    ULONG i;
+    if (!handle) return NULL;
+    for (i = 0; i < VAG_MAX_SURFACES; ++i) {
+        if (g_surfaces[i].active &&
+            g_surfaces[i].ddlcl == ddlcl &&
+            g_surfaces[i].handle == handle) {
+            return &g_surfaces[i];
+        }
+    }
+    return NULL;
+}
+
+static VAG_SURF_ENTRY *AllocSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
+{
+    ULONG i;
+    VAG_SURF_ENTRY *s = FindSurface(ddlcl, handle);
+    if (s) return s;
+    for (i = 0; i < VAG_MAX_SURFACES; ++i) {
+        if (!g_surfaces[i].active) {
+            s = &g_surfaces[i];
+            s->active = TRUE;
+            s->ddlcl = ddlcl;
+            s->handle = handle;
+            s->neptuneResId = 0;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+#pragma optimize("", off)
+static VOID FreeSurfacesForLocal(PDD_DIRECTDRAW_LOCAL ddlcl)
+{
+    ULONG i;
+    for (i = 0; i < VAG_MAX_SURFACES; ++i) {
+        VAG_SURF_ENTRY *s = &g_surfaces[i];
+        if (s->active && s->ddlcl == ddlcl) {
+            s->active = FALSE;
+            s->lcl = NULL;
+            s->gbl = NULL;
+            s->neptuneResId = 0;
+        }
+    }
+    for (i = 0; i < VAG_MAX_D3D_CTX; ++i) {
+        VAG_D3D_CTX *c = &g_contexts[i];
+        if (c->active && c->ddlcl == ddlcl) {
+            c->active = FALSE;
+            c->neptuneCtxId = 0;
+        }
+    }
+}
+#pragma optimize("", on)
+
+/* ---- DP2 command opcodes (d3dhal.h wire values) ---- */
+#define VAG_DP2OP_POINTS                    1
+#define VAG_DP2OP_INDEXEDLINELIST           2
+#define VAG_DP2OP_INDEXEDTRIANGLELIST       3
+#define VAG_DP2OP_RENDERSTATE               8
+#define VAG_DP2OP_LINELIST                 15
+#define VAG_DP2OP_LINESTRIP                16
+#define VAG_DP2OP_INDEXEDLINESTRIP         17
+#define VAG_DP2OP_TRIANGLELIST             18
+#define VAG_DP2OP_TRIANGLESTRIP            19
+#define VAG_DP2OP_INDEXEDTRIANGLESTRIP     20
+#define VAG_DP2OP_TRIANGLEFAN              21
+#define VAG_DP2OP_INDEXEDTRIANGLEFAN       22
+#define VAG_DP2OP_TRIANGLEFAN_IMM          23
+#define VAG_DP2OP_LINELIST_IMM             24
+#define VAG_DP2OP_TEXTURESTAGESTATE        25
+#define VAG_DP2OP_INDEXEDTRIANGLELIST2     26
+#define VAG_DP2OP_INDEXEDLINELIST2         27
+#define VAG_DP2OP_VIEWPORTINFO             28
+#define VAG_DP2OP_WINFO                    29
+#define VAG_DP2OP_SETPALETTE               30
+#define VAG_DP2OP_UPDATEPALETTE            31
+#define VAG_DP2OP_ZRANGE                   32
+#define VAG_DP2OP_SETMATERIAL              33
+#define VAG_DP2OP_SETLIGHT                 34
+#define VAG_DP2OP_CREATELIGHT              35
+#define VAG_DP2OP_SETTRANSFORM             36
+#define VAG_DP2OP_EXT                      37
+#define VAG_DP2OP_TEXBLT                   38
+#define VAG_DP2OP_STATESET                 39
+#define VAG_DP2OP_SETPRIORITY              40
+#define VAG_DP2OP_SETRENDERTARGET          41
+#define VAG_DP2OP_CLEAR                    42
+#define VAG_DP2OP_SETTEXLOD                43
+#define VAG_DP2OP_SETCLIPPLANE             44
+#define VAG_DP2OP_CREATEVERTEXSHADER       45
+#define VAG_DP2OP_DELETEVERTEXSHADER       46
+#define VAG_DP2OP_SETVERTEXSHADER          47
+#define VAG_DP2OP_SETVERTEXSHADERCONST     48
+#define VAG_DP2OP_SETSTREAMSOURCE          49
+#define VAG_DP2OP_SETSTREAMSOURCEUM        50
+#define VAG_DP2OP_SETINDICES               51
+#define VAG_DP2OP_DRAWPRIMITIVE            52
+#define VAG_DP2OP_DRAWINDEXEDPRIMITIVE     53
+#define VAG_DP2OP_CREATEPIXELSHADER        54
+#define VAG_DP2OP_DELETEPIXELSHADER        55
+#define VAG_DP2OP_SETPIXELSHADER           56
+#define VAG_DP2OP_SETPIXELSHADERCONST      57
+#define VAG_DP2OP_CLIPPEDTRIANGLEFAN       58
+#define VAG_DP2OP_DRAWPRIMITIVE2           59
+#define VAG_DP2OP_DRAWINDEXEDPRIMITIVE2    60
+#define VAG_DP2OP_DRAWRECTPATCH            61
+#define VAG_DP2OP_DRAWTRIPATCH             62
+#define VAG_DP2OP_VOLUMEBLT                63
+#define VAG_DP2OP_BUFFERBLT                64
+#define VAG_DP2OP_MULTIPLYTRANSFORM        65
+#define VAG_DP2OP_ADDDIRTYRECT             66
+#define VAG_DP2OP_ADDDIRTYBOX              67
+#define VAG_DP2OP_CREATEVERTEXSHADERDECL   71
+#define VAG_DP2OP_DELETEVERTEXSHADERDECL   72
+#define VAG_DP2OP_SETVERTEXSHADERDECL      73
+#define VAG_DP2OP_CREATEVERTEXSHADERFUNC   74
+#define VAG_DP2OP_DELETEVERTEXSHADERFUNC   75
+#define VAG_DP2OP_SETVERTEXSHADERFUNC      76
+#define VAG_DP2OP_SETVERTEXSHADERCONSTI    77
+#define VAG_DP2OP_SETSCISSORRECT           79
+#define VAG_DP2OP_SETSTREAMSOURCE2         80
+#define VAG_DP2OP_BLT                      81
+#define VAG_DP2OP_COLORFILL                82
+#define VAG_DP2OP_SETVERTEXSHADERCONSTB    83
+#define VAG_DP2OP_CREATEQUERY              84
+#define VAG_DP2OP_SETRENDERTARGET2         85
+#define VAG_DP2OP_SETDEPTHSTENCIL          86
+#define VAG_DP2OP_RESPONSE                 87
+#define VAG_DP2OP_RESPONSECONTINUE         88
+#define VAG_DP2OP_ISSUEQUERY               89
+#define VAG_DP2OP_SETPIXELSHADERCONSTI     90
+#define VAG_DP2OP_SETPIXELSHADERCONSTB     91
+#define VAG_DP2OP_SETSAMPLEMASK            92
+#define VAG_DP2OP_STRECHRECT               93
+#define VAG_DP2OP_COMPOSERECTS             94
+#define VAG_DP2OP_SETRENDERTARGET2_END     95
+
+typedef struct {
+    BYTE bCommand;
+    BYTE bReserved;
+    WORD wStateCount;
+} VAG_DP2CMD;
+
+typedef struct {
+    DWORD dwRenderState;
+    DWORD dwState;
+} VAG_DP2RENDERSTATE;
+
+typedef struct {
+    WORD wStage;
+    WORD TSState;
+    DWORD dwValue;
+} VAG_DP2TSS;
+
+typedef struct {
+    DWORD dwX;
+    DWORD dwY;
+    DWORD dwWidth;
+    DWORD dwHeight;
+} VAG_DP2VIEWPORT;
+
+typedef struct {
+    DWORD dwFlags;
+    DWORD dwColor;
+    DWORD dvFillDepth;
+    DWORD dwFillStencil;
+    RECT Rects[1];
+} VAG_DP2CLEAR;
+
+static VOID ClearSurfaceColor(VAG_SURF_ENTRY *rt, DWORD color, const RECT *rects, ULONG count)
+{
+    ULONG r, y, x;
+    UCHAR *base;
+    if (!rt || rt->fpVidMem < 0x10000UL || (rt->bpp != 32 && rt->bpp != 16)) return;
+    base = (UCHAR *)rt->fpVidMem;
+    for (r = 0; r < count; ++r) {
+        LONG x0 = rects[r].left;
+        LONG y0 = rects[r].top;
+        LONG x1 = rects[r].right;
+        LONG y1 = rects[r].bottom;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (LONG)rt->width) x1 = (LONG)rt->width;
+        if (y1 > (LONG)rt->height) y1 = (LONG)rt->height;
+        for (y = (ULONG)y0; y < (ULONG)y1; ++y) {
+            UCHAR *row = base + y * rt->pitch;
+            if (rt->bpp == 32) {
+                ULONG *p32 = (ULONG *)row;
+                for (x = (ULONG)x0; x < (ULONG)x1; ++x) p32[x] = color;
+            } else {
+                USHORT *p16 = (USHORT *)row;
+                USHORT c16 = (USHORT)(((color >> 8) & 0xF800) |
+                                      ((color >> 5) & 0x07E0) |
+                                      ((color >> 3) & 0x001F));
+                for (x = (ULONG)x0; x < (ULONG)x1; ++x) p16[x] = c16;
+            }
+        }
+    }
+}
+
+
+typedef struct {
+    DWORD x, y, z, rhw; /* IEEE-754 float bits */
+    DWORD color;
+} VAG_VTX_RHWD;
+
+static LONG FloatBitsToInt(DWORD bits)
+{
+    LONG sign = (bits & 0x80000000UL) ? -1 : 1;
+    LONG exp = (LONG)((bits >> 23) & 0xFFUL) - 127;
+    ULONG mant = (bits & 0x007FFFFFUL) | 0x00800000UL;
+    LONG val;
+    if (exp < 0) return 0;
+    if (exp > 22) val = (LONG)(mant << (exp > 30 ? 30 - 23 : exp - 23));
+    else val = (LONG)(mant >> (23 - exp));
+    return sign * val;
+}
+
+static VOID RasterTri32(VAG_SURF_ENTRY *rt, const VAG_VTX_RHWD *v0,
+                        const VAG_VTX_RHWD *v1, const VAG_VTX_RHWD *v2)
+{
+    LONG x0, y0, x1, y1, x2, y2;
+    LONG minX, minY, maxX, maxY, x, y, area;
+    UCHAR *base;
+    if (!rt || rt->fpVidMem < 0x10000UL || rt->bpp != 32) return;
+    x0 = FloatBitsToInt(v0->x); y0 = FloatBitsToInt(v0->y);
+    x1 = FloatBitsToInt(v1->x); y1 = FloatBitsToInt(v1->y);
+    x2 = FloatBitsToInt(v2->x); y2 = FloatBitsToInt(v2->y);
+    area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (!area) return;
+    minX = x0; if (x1 < minX) minX = x1; if (x2 < minX) minX = x2;
+    minY = y0; if (y1 < minY) minY = y1; if (y2 < minY) minY = y2;
+    maxX = x0; if (x1 > maxX) maxX = x1; if (x2 > maxX) maxX = x2;
+    maxY = y0; if (y1 > maxY) maxY = y1; if (y2 > maxY) maxY = y2;
+    if (minX < 0) minX = 0;
+    if (minY < 0) minY = 0;
+    if (maxX >= (LONG)rt->width) maxX = (LONG)rt->width - 1;
+    if (maxY >= (LONG)rt->height) maxY = (LONG)rt->height - 1;
+    base = (UCHAR *)rt->fpVidMem;
+    for (y = minY; y <= maxY; ++y) {
+        ULONG *row = (ULONG *)(base + y * rt->pitch);
+        for (x = minX; x <= maxX; ++x) {
+            LONG w0 = (x1 - x) * (y2 - y) - (x2 - x) * (y1 - y);
+            LONG w1 = (x2 - x) * (y0 - y) - (x0 - x) * (y2 - y);
+            LONG w2 = (x0 - x) * (y1 - y) - (x1 - x) * (y0 - y);
+            if (area > 0) {
+                if (w0 >= 0 && w1 >= 0 && w2 >= 0) row[x] = v0->color;
+            } else {
+                if (w0 <= 0 && w1 <= 0 && w2 <= 0) row[x] = v0->color;
+            }
+        }
+    }
+}
 
 static BOOL GuidEq(const GUID *a, const GUID *b)
 {
@@ -76,7 +386,31 @@ static DWORD APIENTRY VagDD_CanCreateSurface(PDD_CANCREATESURFACEDATA d)
 
 static DWORD APIENTRY VagDD_CreateSurface(PDD_CREATESURFACEDATA d)
 {
+    ULONG i;
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    for (i = 0; i < d->dwSCnt; ++i) {
+        DD_SURFACE_LOCAL *lcl = d->lplpSList ? d->lplpSList[i] : NULL;
+        DD_SURFACE_GLOBAL *gbl = lcl ? lcl->lpGbl : NULL;
+        if (!lcl || !gbl) continue;
+        if (lcl->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) continue;
+        if (gbl->fpVidMem == 0 && gbl->wWidth > 0 && gbl->wHeight > 0) {
+            /* Keep user-mem allocation for LockRect visibility; guard kernel writes against sentinel 0x4 */
+            ULONG bpp = gbl->ddpfSurface.dwRGBBitCount ? gbl->ddpfSurface.dwRGBBitCount : 32;
+            LONG pitch = gbl->lPitch > 0 ? gbl->lPitch : (LONG)(gbl->wWidth * ((bpp + 7) / 8));
+            ULONG size = (ULONG)pitch * gbl->wHeight;
+            {
+                PVOID mem = EngAllocUserMem(size, 'DgaV');
+                if (mem) {
+                    ZeroBytes(mem, size);
+                    gbl->lPitch = pitch;
+                    gbl->dwUserMemSize = size;
+                    gbl->fpVidMem = (FLATPTR)mem;
+                    gbl->dwReserved1 = (ULONG_PTR)mem; /* mark EngAllocUserMem-owned */
+                    if (d->lpDDSurfaceDesc) d->lpDDSurfaceDesc->lPitch = pitch;
+                }
+            }
+        }
+    }
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -84,6 +418,11 @@ static DWORD APIENTRY VagDD_CreateSurface(PDD_CREATESURFACEDATA d)
 static DWORD APIENTRY VagDD_DestroySurface(PDD_DESTROYSURFACEDATA d)
 {
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    if (d->lpDDSurface && d->lpDDSurface->lpGbl && d->lpDDSurface->lpGbl->dwReserved1) {
+        EngFreeUserMem((PVOID)d->lpDDSurface->lpGbl->dwReserved1);
+        d->lpDDSurface->lpGbl->dwReserved1 = 0;
+        d->lpDDSurface->lpGbl->fpVidMem = 0;
+    }
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -249,7 +588,38 @@ static DWORD APIENTRY VagDD_FlipToGDISurface(PDD_FLIPTOGDISURFACEDATA d)
 
 static DWORD APIENTRY VagDD_CreateSurfaceEx(PDD_CREATESURFACEEXDATA d)
 {
+    PDD_SURFACE_LOCAL lcl;
+    PDD_SURFACE_GLOBAL gbl;
+    DWORD handle;
+    VAG_SURF_ENTRY *s;
+
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    lcl = d->lpDDSLcl;
+    if (!lcl || !lcl->lpSurfMore) {
+        d->ddRVal = DD_OK;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    handle = lcl->lpSurfMore->dwSurfaceHandle;
+    if (!handle) {
+        d->ddRVal = DD_OK;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    gbl = lcl->lpGbl;
+    s = AllocSurface(d->lpDDLcl, handle);
+    if (!s) {
+        d->ddRVal = DDERR_OUTOFMEMORY;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    s->lcl = lcl;
+    s->gbl = gbl;
+    s->ddsCaps = lcl->ddsCaps.dwCaps;
+    if (gbl) {
+        s->width = gbl->wWidth;
+        s->height = gbl->wHeight;
+        s->pitch = gbl->lPitch;
+        s->bpp = gbl->ddpfSurface.dwRGBBitCount ? gbl->ddpfSurface.dwRGBBitCount : 32;
+        s->fpVidMem = (gbl->fpVidMem >= 0x10000UL) ? gbl->fpVidMem : 0;
+    }
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -257,13 +627,7 @@ static DWORD APIENTRY VagDD_CreateSurfaceEx(PDD_CREATESURFACEEXDATA d)
 static DWORD APIENTRY VagDD_DestroyDDLocal(PDD_DESTROYDDLOCALDATA d)
 {
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
-    d->ddRVal = DD_OK;
-    return DDHAL_DRIVER_HANDLED;
-}
-
-static DWORD APIENTRY VagDD_GetDriverState(PDD_GETDRIVERSTATEDATA d)
-{
-    if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    FreeSurfacesForLocal(d->pDDLcl);
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -273,15 +637,26 @@ static DWORD APIENTRY VagDD_GetDriverState(PDD_GETDRIVERSTATEDATA d)
 static DWORD APIENTRY VagD3D_ContextCreate(LPD3DNTHAL_CONTEXTCREATEDATA d)
 {
     ULONG i;
+    VAG_D3D_CTX *ctx;
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
     for (i = 0; i < VAG_MAX_D3D_CTX; ++i) {
-        if (!g_ctxUsed[i]) {
-            g_ctxUsed[i] = TRUE;
+        if (!g_contexts[i].active) {
+            ctx = &g_contexts[i];
+            ZeroBytes(ctx, sizeof(*ctx));
+            ctx->active = TRUE;
+            ctx->ddlcl = d->lpDDLcl;
+            if (d->lpDDSLcl && d->lpDDSLcl->lpSurfMore) {
+                ctx->rtHandle = d->lpDDSLcl->lpSurfMore->dwSurfaceHandle;
+            }
+            if (d->lpDDSZLcl && d->lpDDSZLcl->lpSurfMore) {
+                ctx->dsHandle = d->lpDDSZLcl->lpSurfMore->dwSurfaceHandle;
+            }
             d->dwhContext = (ULONG_PTR)(i + 1);
             d->ddrval = DD_OK;
             return DDHAL_DRIVER_HANDLED;
         }
     }
+    d->dwhContext = 0;
     d->ddrval = DDERR_OUTOFMEMORY;
     return DDHAL_DRIVER_HANDLED;
 }
@@ -290,9 +665,12 @@ static DWORD APIENTRY VagD3D_ContextDestroy(LPD3DNTHAL_CONTEXTDESTROYDATA d)
 {
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
     if (d->dwhContext >= 1 && d->dwhContext <= VAG_MAX_D3D_CTX) {
-        g_ctxUsed[d->dwhContext - 1] = FALSE;
+        g_contexts[d->dwhContext - 1].active = FALSE;
+        g_contexts[d->dwhContext - 1].neptuneCtxId = 0;
+        d->ddrval = DD_OK;
+    } else {
+        d->ddrval = DDERR_INVALIDPARAMS;
     }
-    d->ddrval = DD_OK;
     return DDHAL_DRIVER_HANDLED;
 }
 
@@ -306,7 +684,314 @@ static DWORD APIENTRY VagD3D_ValidateTextureStageState(LPD3DNTHAL_VALIDATETEXTUR
 
 static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
 {
+    VAG_D3D_CTX *ctx;
+    UCHAR *cmdBase;
+    ULONG pos, end;
+
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    if (d->dwhContext < 1 || d->dwhContext > VAG_MAX_D3D_CTX ||
+        !g_contexts[d->dwhContext - 1].active) {
+        d->dwErrorOffset = 0;
+        d->ddrval = DDERR_INVALIDPARAMS;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    ctx = &g_contexts[d->dwhContext - 1];
+    if (!d->lpDDCommands || !d->lpDDCommands->lpGbl || d->lpDDCommands->lpGbl->fpVidMem < 0x10000UL) {
+        d->dwErrorOffset = 0;
+        d->ddrval = DD_OK;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    cmdBase = (UCHAR *)d->lpDDCommands->lpGbl->fpVidMem;
+    pos = d->dwCommandOffset;
+    end = pos + d->dwCommandLength;
+
+    while (pos + sizeof(VAG_DP2CMD) <= end) {
+        VAG_DP2CMD *cmd = (VAG_DP2CMD *)(cmdBase + pos);
+        ULONG cnt = cmd->wStateCount;
+        ULONG advance = 0;
+        pos += sizeof(VAG_DP2CMD);
+
+        switch (cmd->bCommand) {
+        case VAG_DP2OP_RENDERSTATE:
+            {
+                ULONG i;
+                VAG_DP2RENDERSTATE *rs = (VAG_DP2RENDERSTATE *)(cmdBase + pos);
+                advance = cnt * sizeof(VAG_DP2RENDERSTATE);
+                if (pos + advance <= end) {
+                    for (i = 0; i < cnt; ++i) {
+                        if (rs[i].dwRenderState < 256) {
+                            ctx->rs[rs[i].dwRenderState] = rs[i].dwState;
+                        }
+                    }
+                }
+            }
+            break;
+        case VAG_DP2OP_TEXTURESTAGESTATE:
+            {
+                ULONG i;
+                VAG_DP2TSS *ts = (VAG_DP2TSS *)(cmdBase + pos);
+                advance = cnt * sizeof(VAG_DP2TSS);
+                if (pos + advance <= end) {
+                    for (i = 0; i < cnt; ++i) {
+                        if (ts[i].wStage < 8 && ts[i].TSState < 32) {
+                            ctx->tss[ts[i].wStage][ts[i].TSState] = ts[i].dwValue;
+                        }
+                    }
+                }
+            }
+            break;
+        case VAG_DP2OP_VIEWPORTINFO:
+            {
+                VAG_DP2VIEWPORT *vp = (VAG_DP2VIEWPORT *)(cmdBase + pos);
+                advance = cnt * sizeof(VAG_DP2VIEWPORT);
+                if (cnt && pos + advance <= end) {
+                    ctx->vpX = vp->dwX;
+                    ctx->vpY = vp->dwY;
+                    ctx->vpW = vp->dwWidth;
+                    ctx->vpH = vp->dwHeight;
+                }
+            }
+            break;
+        case VAG_DP2OP_WINFO:
+            advance = cnt * 8;
+            break;
+        case VAG_DP2OP_ZRANGE:
+            advance = cnt * 8;
+            break;
+        case VAG_DP2OP_SETRENDERTARGET:
+            {
+                DWORD *h = (DWORD *)(cmdBase + pos);
+                advance = cnt * 8;
+                if (cnt && pos + advance <= end) {
+                    ctx->rtHandle = h[0];
+                    ctx->dsHandle = h[1];
+                }
+            }
+            break;
+        case VAG_DP2OP_SETRENDERTARGET2:
+            {
+                DWORD *h = (DWORD *)(cmdBase + pos);
+                advance = cnt * 8;
+                if (cnt && pos + advance <= end && h[0] == 0) {
+                    ctx->rtHandle = h[1];
+                }
+            }
+            break;
+        case VAG_DP2OP_SETDEPTHSTENCIL:
+            {
+                DWORD *h = (DWORD *)(cmdBase + pos);
+                advance = cnt * 4;
+                if (cnt && pos + advance <= end) {
+                    ctx->dsHandle = h[0];
+                }
+            }
+            break;
+        case VAG_DP2OP_CLEAR:
+            {
+                VAG_DP2CLEAR *cl = (VAG_DP2CLEAR *)(cmdBase + pos);
+                advance = 16 + cnt * sizeof(RECT);
+                if (pos + advance <= end && (cl->dwFlags & 1 /* D3DCLEAR_TARGET */)) {
+                    VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->rtHandle);
+                    ClearSurfaceColor(rt, cl->dwColor, cl->Rects, cnt);
+                }
+            }
+            break;
+        case VAG_DP2OP_SETSTREAMSOURCE:
+            {
+                DWORD *ss = (DWORD *)(cmdBase + pos);
+                advance = cnt * 12;
+                if (cnt && pos + advance <= end && ss[0] == 0) {
+                    ctx->vbHandle = ss[1];
+                    ctx->vbStride = ss[2];
+                }
+            }
+            break;
+        case VAG_DP2OP_SETSTREAMSOURCE2:
+            {
+                DWORD *ss = (DWORD *)(cmdBase + pos);
+                advance = cnt * 16;
+                if (cnt && pos + advance <= end && ss[0] == 0) {
+                    ctx->vbHandle = ss[1];
+                    ctx->vbOffset = ss[2];
+                    ctx->vbStride = ss[3];
+                }
+            }
+            break;
+        case VAG_DP2OP_SETSTREAMSOURCEUM:
+            advance = cnt * 8;
+            break;
+        case VAG_DP2OP_SETINDICES:
+            {
+                DWORD *ib = (DWORD *)(cmdBase + pos);
+                advance = cnt * 8;
+                if (cnt && pos + advance <= end) {
+                    ctx->ibHandle = ib[0];
+                    ctx->ibBase = ib[1];
+                }
+            }
+            break;
+        case VAG_DP2OP_CREATEVERTEXSHADERDECL:
+            if (pos + 8 <= end) {
+                DWORD numEl = *(DWORD *)(cmdBase + pos + 4);
+                advance = 8 + numEl * 8;
+            }
+            break;
+        case VAG_DP2OP_CREATEVERTEXSHADERFUNC:
+        case VAG_DP2OP_CREATEPIXELSHADER:
+            if (pos + 8 <= end) {
+                DWORD codeBytes = *(DWORD *)(cmdBase + pos + 4);
+                advance = 8 + codeBytes;
+            }
+            break;
+        case VAG_DP2OP_SETVERTEXSHADER:
+        case VAG_DP2OP_SETVERTEXSHADERDECL:
+        case VAG_DP2OP_SETVERTEXSHADERFUNC:
+        case VAG_DP2OP_SETPIXELSHADER:
+        case VAG_DP2OP_DELETEVERTEXSHADER:
+        case VAG_DP2OP_DELETEVERTEXSHADERDECL:
+        case VAG_DP2OP_DELETEVERTEXSHADERFUNC:
+        case VAG_DP2OP_DELETEPIXELSHADER:
+            advance = cnt * 4;
+            break;
+        case VAG_DP2OP_SETVERTEXSHADERCONST:
+        case VAG_DP2OP_SETPIXELSHADERCONST:
+        case VAG_DP2OP_SETVERTEXSHADERCONSTI:
+        case VAG_DP2OP_SETPIXELSHADERCONSTI:
+            if (pos + 8 <= end) {
+                DWORD regCount = *(DWORD *)(cmdBase + pos + 4);
+                advance = 8 + regCount * 16;
+            }
+            break;
+        case VAG_DP2OP_SETVERTEXSHADERCONSTB:
+        case VAG_DP2OP_SETPIXELSHADERCONSTB:
+            if (pos + 8 <= end) {
+                DWORD regCount = *(DWORD *)(cmdBase + pos + 4);
+                advance = 8 + regCount * 4;
+            }
+            break;
+        case VAG_DP2OP_SETSCISSORRECT:
+            advance = cnt * sizeof(RECT);
+            break;
+        case VAG_DP2OP_DRAWPRIMITIVE:
+            {
+                ULONG i;
+                for (i = 0; i < cnt && pos + (i + 1) * 12 <= end; ++i) {
+                    DWORD *dp = (DWORD *)(cmdBase + pos + i * 12);
+                    DWORD primType = dp[0];
+                    DWORD vStart = dp[1];
+                    DWORD primCount = dp[2];
+                    if (primType == 4 /* D3DPT_TRIANGLELIST */ &&
+                        ctx->vbStride >= sizeof(VAG_VTX_RHWD)) {
+                        VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->rtHandle);
+                        VAG_SURF_ENTRY *vbs = FindSurface(ctx->ddlcl, ctx->vbHandle);
+                        UCHAR *vb = NULL;
+                        if (vbs && vbs->fpVidMem >= 0x10000UL)
+                            vb = (UCHAR *)vbs->fpVidMem + ctx->vbOffset + vStart * ctx->vbStride;
+                        else if (d->lpDDVertex && d->lpDDVertex->lpGbl && d->lpDDVertex->lpGbl->fpVidMem >= 0x10000UL)
+                            vb = (UCHAR *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset + vStart * ctx->vbStride;
+                        if (vb) {
+                            ULONG t;
+                            for (t = 0; t < primCount; ++t) {
+                                VAG_VTX_RHWD *v0 = (VAG_VTX_RHWD *)(vb + (t * 3 + 0) * ctx->vbStride);
+                                VAG_VTX_RHWD *v1 = (VAG_VTX_RHWD *)(vb + (t * 3 + 1) * ctx->vbStride);
+                                VAG_VTX_RHWD *v2 = (VAG_VTX_RHWD *)(vb + (t * 3 + 2) * ctx->vbStride);
+                                RasterTri32(rt, v0, v1, v2);
+                            }
+                        }
+                    }
+                }
+                advance = cnt * 12;
+            }
+            break;
+        case VAG_DP2OP_DRAWPRIMITIVE2:
+            {
+                ULONG i;
+                for (i = 0; i < cnt && pos + (i + 1) * 12 <= end; ++i) {
+                    DWORD *dp = (DWORD *)(cmdBase + pos + i * 12);
+                    DWORD primType = dp[0];
+                    DWORD firstVtxOff = dp[1];
+                    DWORD primCount = dp[2];
+                    if (primType == 4 /* D3DPT_TRIANGLELIST */ &&
+                        ctx->vbStride >= sizeof(VAG_VTX_RHWD)) {
+                        VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->rtHandle);
+                        VAG_SURF_ENTRY *vbs = FindSurface(ctx->ddlcl, ctx->vbHandle);
+                        UCHAR *vb = NULL;
+                        if (vbs && vbs->fpVidMem >= 0x10000UL)
+                            vb = (UCHAR *)vbs->fpVidMem + ctx->vbOffset + firstVtxOff;
+                        else if (d->lpDDVertex && d->lpDDVertex->lpGbl && d->lpDDVertex->lpGbl->fpVidMem >= 0x10000UL)
+                            vb = (UCHAR *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset + firstVtxOff;
+                        if (vb) {
+                        ULONG t;
+                        for (t = 0; t < primCount; ++t) {
+                            VAG_VTX_RHWD *v0 = (VAG_VTX_RHWD *)(vb + (t * 3 + 0) * ctx->vbStride);
+                            VAG_VTX_RHWD *v1 = (VAG_VTX_RHWD *)(vb + (t * 3 + 1) * ctx->vbStride);
+                            VAG_VTX_RHWD *v2 = (VAG_VTX_RHWD *)(vb + (t * 3 + 2) * ctx->vbStride);
+                            RasterTri32(rt, v0, v1, v2);
+                        }
+                        }
+                    }
+                }
+                advance = cnt * 12;
+            }
+            break;
+        case VAG_DP2OP_DRAWINDEXEDPRIMITIVE:
+            advance = cnt * 20;
+            break;
+        case VAG_DP2OP_DRAWINDEXEDPRIMITIVE2:
+            advance = cnt * 20;
+            break;
+        case VAG_DP2OP_SETMATERIAL:
+            advance = cnt * 68;
+            break;
+        case VAG_DP2OP_SETLIGHT:
+            advance = cnt * 8;
+            break;
+        case VAG_DP2OP_CREATELIGHT:
+            advance = cnt * 4;
+            break;
+        case VAG_DP2OP_SETTRANSFORM:
+        case VAG_DP2OP_MULTIPLYTRANSFORM:
+            advance = cnt * 68;
+            break;
+        case VAG_DP2OP_SETCLIPPLANE:
+            advance = cnt * 20;
+            break;
+        case VAG_DP2OP_STATESET:
+            advance = cnt * 12;
+            break;
+        case VAG_DP2OP_SETPRIORITY:
+        case VAG_DP2OP_SETTEXLOD:
+            advance = cnt * 8;
+            break;
+        case VAG_DP2OP_TEXBLT:
+            advance = cnt * 24;
+            break;
+        case VAG_DP2OP_BLT:
+            advance = cnt * 44;
+            break;
+        case VAG_DP2OP_COLORFILL:
+            advance = cnt * 28;
+            break;
+        case VAG_DP2OP_ADDDIRTYRECT:
+            advance = cnt * 20;
+            break;
+        case VAG_DP2OP_ADDDIRTYBOX:
+            advance = cnt * 28;
+            break;
+        case VAG_DP2OP_CREATEQUERY:
+        case VAG_DP2OP_ISSUEQUERY:
+            advance = cnt * 8;
+            break;
+        default:
+            d->dwErrorOffset = pos - sizeof(VAG_DP2CMD);
+            d->ddrval = DD_OK;
+            return DDHAL_DRIVER_HANDLED;
+        }
+        if (pos + advance > end) {
+            break;
+        }
+        pos += advance;
+    }
     d->dwErrorOffset = 0;
     d->ddrval = DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -319,9 +1004,84 @@ static D3DNTHAL_CALLBACKS g_d3dCallbacks = {
 };
 
 static D3DNTHAL_GLOBALDRIVERDATA g_d3dGlobal;
+static DWORD APIENTRY VagDD_CanCreateD3DBuffer(PDD_CANCREATESURFACEDATA d)
+{
+    DWORD caps;
+    if (!d || !d->lpDDSurfaceDesc) return DDHAL_DRIVER_NOTHANDLED;
+    caps = d->lpDDSurfaceDesc->ddsCaps.dwCaps;
+    d->ddRVal = (caps & DDSCAPS_EXECUTEBUFFER) && !(caps & DDSCAPS_VIDEOMEMORY)
+        ? DD_OK : DDERR_UNSUPPORTED;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+static DWORD APIENTRY VagDD_CreateD3DBuffer(PDD_CREATESURFACEDATA d)
+{
+    DD_SURFACE_LOCAL *surface;
+    DD_SURFACE_GLOBAL *buffer;
+    DDSURFACEDESC *desc;
+    DWORD size;
+    if (!d || !d->lpDDSurfaceDesc || d->dwSCnt != 1 ||
+        !d->lplpSList || !d->lplpSList[0] || !d->lplpSList[0]->lpGbl) {
+        return DDHAL_DRIVER_NOTHANDLED;
+    }
+    surface = d->lplpSList[0];
+    desc = d->lpDDSurfaceDesc;
+    size = (desc->dwFlags & DDSD_LINEARSIZE) ? desc->dwLinearSize : desc->dwWidth;
+    if (!(surface->ddsCaps.dwCaps & DDSCAPS_EXECUTEBUFFER) ||
+        (surface->ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) ||
+        size == 0 || size > 0x7fffffffUL) {
+        d->ddRVal = DDERR_UNSUPPORTED;
+        return DDHAL_DRIVER_HANDLED;
+    }
+    buffer = surface->lpGbl;
+    buffer->fpVidMem = DDHAL_PLEASEALLOC_USERMEM;
+    buffer->dwUserMemSize = size;
+    buffer->dwBlockSizeY = 1;
+    buffer->lPitch = (LONG)size;
+    desc->lPitch = (LONG)size;
+    d->ddRVal = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+}
+
+/* XP exposes the buffer table to the runtime when its callbacks are registered.
+ * DirectDraw owns the user-memory allocations requested by CreateD3DBuffer. */
+static DD_D3DBUFCALLBACKS g_d3dBufferCallbacks = {
+    sizeof(DD_D3DBUFCALLBACKS),
+    DDHAL_D3DBUFCB32_CANCREATED3DBUF | DDHAL_D3DBUFCB32_CREATED3DBUF,
+    VagDD_CanCreateD3DBuffer,
+    VagDD_CreateD3DBuffer
+};
+
+static DDSURFACEDESC g_texFormats[2];
+
+static VOID InitTexFormats(VOID)
+{
+    ZeroBytes(g_texFormats, sizeof(g_texFormats));
+    g_texFormats[0].dwSize = sizeof(DDSURFACEDESC);
+    g_texFormats[0].dwFlags = DDSD_PIXELFORMAT | DDSD_CAPS;
+    g_texFormats[0].ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+    g_texFormats[0].ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    g_texFormats[0].ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
+    g_texFormats[0].ddpfPixelFormat.dwRGBBitCount = 32;
+    g_texFormats[0].ddpfPixelFormat.dwRBitMask = 0x00FF0000;
+    g_texFormats[0].ddpfPixelFormat.dwGBitMask = 0x0000FF00;
+    g_texFormats[0].ddpfPixelFormat.dwBBitMask = 0x000000FF;
+    g_texFormats[0].ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
+
+    g_texFormats[1].dwSize = sizeof(DDSURFACEDESC);
+    g_texFormats[1].dwFlags = DDSD_PIXELFORMAT | DDSD_CAPS;
+    g_texFormats[1].ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+    g_texFormats[1].ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    g_texFormats[1].ddpfPixelFormat.dwFlags = DDPF_RGB;
+    g_texFormats[1].ddpfPixelFormat.dwRGBBitCount = 16;
+    g_texFormats[1].ddpfPixelFormat.dwRBitMask = 0xF800;
+    g_texFormats[1].ddpfPixelFormat.dwGBitMask = 0x07E0;
+    g_texFormats[1].ddpfPixelFormat.dwBBitMask = 0x001F;
+}
 
 static VOID InitD3DGlobalData(VOID)
 {
+    InitTexFormats();
     ZeroBytes(&g_d3dGlobal, sizeof(g_d3dGlobal));
     g_d3dGlobal.dwSize = sizeof(g_d3dGlobal);
     g_d3dGlobal.hwCaps.dwSize = sizeof(D3DNTHALDEVICEDESC_V1);
@@ -338,10 +1098,7 @@ static VOID InitD3DGlobalData(VOID)
                                    D3DDEVCAPS_TEXTURESYSTEMMEMORY |
                                    D3DDEVCAPS_TEXTUREVIDEOMEMORY |
                                    D3DDEVCAPS_DRAWPRIMTLVERTEX |
-                                   D3DDEVCAPS_HWRASTERIZATION |
-                                   D3DDEVCAPS_HWTRANSFORMANDLIGHT |
-                                   DDCAPS2_NONLOCALVIDMEM |
-                               DDCAPS2_NONLOCALVIDMEMCAPS;
+                                   D3DDEVCAPS_HWRASTERIZATION;
     g_d3dGlobal.hwCaps.dwDeviceRenderBitDepth = DDBD_16 | DDBD_32;
     g_d3dGlobal.hwCaps.dwDeviceZBufferBitDepth = DDBD_16 | DDBD_24 | DDBD_32;
     g_d3dGlobal.hwCaps.dwMaxVertexCount = 65536;
@@ -379,15 +1136,14 @@ static VOID InitD3DGlobalData(VOID)
                                                          D3DPTADDRESSCAPS_MIRROR |
                                                          D3DPTADDRESSCAPS_CLAMP;
     g_d3dGlobal.hwCaps.dpcLineCaps = g_d3dGlobal.hwCaps.dpcTriCaps;
-    g_d3dGlobal.dwNumVertices = 65536;
-    g_d3dGlobal.dwNumClipVertices = 0;
-    g_d3dGlobal.dwNumTextureFormats = 0;
-    g_d3dGlobal.lpTextureFormats = NULL;
+    g_d3dGlobal.dwNumTextureFormats = sizeof(g_texFormats) / sizeof(g_texFormats[0]);
+    g_d3dGlobal.lpTextureFormats = g_texFormats;
 }
 
 static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
 {
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
+    d->dwActualSize = 0;
     d->ddRVal = DDERR_CURRENTLYNOTAVAIL;
 
     if (GuidEq(&d->guidInfo, &GUID_NonLocalVidMemCaps)) {
@@ -414,6 +1170,8 @@ static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
         if (cb3 && d->dwExpectedSize >= sizeof(*cb3)) {
             ZeroBytes(cb3, sizeof(*cb3));
             cb3->dwSize = sizeof(*cb3);
+            cb3->dwFlags = D3DHAL3_CB32_VALIDATETEXTURESTAGESTATE |
+                           D3DHAL3_CB32_DRAWPRIMITIVES2;
             cb3->ValidateTextureStageState = VagD3D_ValidateTextureStageState;
             cb3->DrawPrimitives2 = VagD3D_DrawPrimitives2;
             d->dwActualSize = sizeof(*cb3);
@@ -450,6 +1208,7 @@ static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
         if (d->lpvData && d->dwExpectedSize >= sizeof(DWORD) + 2 * sizeof(DDPIXELFORMAT)) {
             DWORD *cnt = (DWORD *)d->lpvData;
             DDPIXELFORMAT *pf = (DDPIXELFORMAT *)((UCHAR *)d->lpvData + sizeof(DWORD));
+            /* XP consumes a DWORD count followed by DDPIXELFORMAT entries. */
             *cnt = 2;
             ZeroBytes(pf, 2 * sizeof(DDPIXELFORMAT));
             pf[0].dwSize = sizeof(DDPIXELFORMAT);
@@ -468,29 +1227,39 @@ static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
         }
         return DDHAL_DRIVER_NOTHANDLED;
     }
-    if (d->guidInfo.Data1 == 0xf828169cUL && d->lpvData && d->dwExpectedSize >= 16) {
+    if (GuidEq(&d->guidInfo, &GUID_DDStereoMode) && d->lpvData &&
+        d->dwExpectedSize >= sizeof(VAG_GDI2)) {
         VAG_GDI2 *g2 = (VAG_GDI2 *)d->lpvData;
-        if (g2->dwMagic == D3DGDI2_MAGIC) {
+        if (g2->dwMagic == VAG_GDI2_MAGIC) {
             DWORD sz = g2->dwExpectedSize;
             DWORD *out = (DWORD *)d->lpvData;
-            if (g2->dwType == 0x04 /* GETDDIVERSION */ && sz >= 0x18) {
-                /* DD_GETDDIVERSIONDATA: gdi2(16), dwDDIVersion, dwHALVersion */
-                out[4] = 4; /* DX9_DDI_VERSION */
-                out[5] = 0;
+            /* The payload size is in GetDriverInfo2, not the outer request. */
+            if (g2->dwType == VAG_GDI2_DXVERSION && sz >= 0x18) {
                 d->dwActualSize = 0x18;
                 d->ddRVal = DD_OK;
                 return DDHAL_DRIVER_HANDLED;
             }
-            if (g2->dwType == 0x10 /* GETD3DCAPS9 */ && sz >= 0x130) {
-                ZeroBytes(d->lpvData, 0x130);
+            if (g2->dwType == VAG_GDI2_GETDDIVERSION && sz >= 0x18) {
+                /* Keep the input DX version in out[4]. */
+                out[5] = VAG_DX9_DDI_VERSION;
+                d->dwActualSize = 0x18;
+                d->ddRVal = DD_OK;
+                return DDHAL_DRIVER_HANDLED;
+            }
+            if ((g2->dwType == VAG_GDI2_GETD3DCAPS9 && sz >= VAG_D3DCAPS9_SIZE) ||
+                (g2->dwType == VAG_GDI2_GETD3DCAPS8 && sz >= VAG_D3DCAPS8_SIZE)) {
+                BOOL caps9 = (g2->dwType == VAG_GDI2_GETD3DCAPS9);
+                DWORD capsSize = caps9 ? VAG_D3DCAPS9_SIZE : VAG_D3DCAPS8_SIZE;
+
+                /* D3DCAPS8 is the common prefix of D3DCAPS9. */
+                ZeroBytes(d->lpvData, capsSize);
                 out[0]  = 1;          /* DeviceType = D3DDEVTYPE_HAL */
                 out[1]  = 0;          /* AdapterOrdinal */
                 out[2]  = 0x00020000; /* Caps: READ_SCANLINE */
-                out[3]  = 0x60000000; /* Caps2: FULLSCREENGAMMA | DYNAMICTEXTURES */
-                out[4]  = 0x000003A0; /* Caps3 */
+                out[3]  = 0x20000000; /* Caps2: DYNAMICTEXTURES */
                 out[5]  = 0x80000001; /* PresentationIntervals: IMMEDIATE | ONE */
                 out[6]  = 0x00000001; /* CursorCaps: COLOR */
-                out[7]  = 0x0007BBEF; /* DevCaps: HWRAST | HWTNL | TEXVIDMEM | TEXNONLOCAL | ... */
+                out[7]  = g_d3dGlobal.hwCaps.dwDevCaps;
                 out[8]  = 0x00000FF2; /* PrimitiveMiscCaps */
                 out[9]  = 0x001771BF; /* RasterCaps */
                 out[10] = 0x000000FF; /* ZCmpCaps */
@@ -498,133 +1267,86 @@ static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
                 out[12] = 0x00001FFF; /* DestBlendCaps */
                 out[13] = 0x000000FF; /* AlphaCmpCaps */
                 out[14] = 0x00084208; /* ShadeCaps */
-                out[15] = 0x000008C5; /* TextureCaps */
+                out[15] = g_d3dGlobal.hwCaps.dpcTriCaps.dwTextureCaps;
                 out[16] = 0x07030700; /* TextureFilterCaps */
-                out[17] = 0x07030700; /* CubeTextureFilterCaps */
-                out[18] = 0x07030700; /* VolumeTextureFilterCaps */
                 out[19] = 0x0000003F; /* TextureAddressCaps */
-                out[20] = 0x0000003F; /* VolumeTextureAddressCaps */
                 out[21] = 0x0000001F; /* LineCaps */
                 out[22] = 4096;       /* MaxTextureWidth */
                 out[23] = 4096;       /* MaxTextureHeight */
-                out[24] = 256;        /* MaxVolumeExtent */
                 out[25] = 8192;       /* MaxTextureRepeat */
                 out[26] = 4096;       /* MaxTextureAspectRatio */
                 out[27] = 16;         /* MaxAnisotropy */
-                out[28] = 0x4F7FFFFF; /* MaxVertexW (1e10f) */
+                out[28] = 0x4F7FFFFF; /* MaxVertexW */
                 out[34] = 0x000000FF; /* StencilCaps */
                 out[35] = 0x00100008; /* FVFCaps */
                 out[36] = 0x00FFFFFF; /* TextureOpCaps */
                 out[37] = 8;          /* MaxTextureBlendStages */
                 out[38] = 8;          /* MaxSimultaneousTextures */
-                out[39] = 0x000001FF; /* VertexProcessingCaps */
-                out[40] = 8;          /* MaxActiveLights */
-                out[41] = 4;          /* MaxUserClipPlanes */
-                out[42] = 4;          /* MaxVertexBlendMatrices */
-                out[43] = 8;          /* MaxVertexBlendMatrixIndex */
                 out[44] = 0x42800000; /* MaxPointSize (64.0f) */
                 out[45] = 0x000FFFFF; /* MaxPrimitiveCount */
                 out[46] = 0x000FFFFF; /* MaxVertexIndex */
                 out[47] = 16;         /* MaxStreams */
                 out[48] = 256;        /* MaxStreamStride */
-                out[49] = 0xFFFE0300; /* VertexShaderVersion 3.0 */
-                out[50] = 256;        /* MaxVertexShaderConst */
-                out[51] = 0xFFFF0300; /* PixelShaderVersion 3.0 */
-                out[52] = 0x477FE000; /* PixelShader1xMaxValue (65504.0f) */
-                out[53] = 0x00000001; /* DevCaps2 */
-                out[56] = 0;          /* MasterAdapterOrdinal */
-                out[57] = 0;          /* AdapterOrdinalInGroup */
-                out[58] = 1;          /* NumberOfAdaptersInGroup */
-                out[60] = 4;          /* NumSimultaneousRTs */
-                d->dwActualSize = 0x130;
+                if (caps9) {
+                    /* Required by XP's DX9 DDI capability validation. */
+                    out[9] |= VAG_D3DPRASTERCAPS_SCISSORTEST;
+                    out[53] = VAG_D3DDEVCAPS2_STREAMOFFSET;
+                    out[58] = 1;       /* NumberOfAdaptersInGroup */
+                    out[60] = 1;       /* NumSimultaneousRTs */
+                }
+                d->dwActualSize = capsSize;
                 d->ddRVal = DD_OK;
                 return DDHAL_DRIVER_HANDLED;
             }
-            if (g2->dwType == 0x01 /* GETD3DCAPS8 */ && sz >= 0xd4) {
-                ZeroBytes(d->lpvData, 0xd4);
-                out[0] = 1;           /* D3DDEVTYPE_HAL */
-                out[2] = 0x00020000;
-                out[3] = 0x20000000;
-                out[5] = 0x80000001;
-                out[7] = 0x0007FFFF;  /* DevCaps */
-                out[22] = 4096;
-                out[23] = 4096;
-                out[38] = 8;
-                out[39] = 8;
-                out[46] = 0x000FFFFF;
-                out[47] = 0x000FFFFF;
-                out[48] = 16;
-                out[49] = 256;
-                out[50] = 0xFFFE0101; /* VS 1.1 */
-                out[51] = 96;
-                out[52] = 0xFFFF0104; /* PS 1.4 */
-                d->dwActualSize = 0xd4;
-                d->ddRVal = DD_OK;
-                return DDHAL_DRIVER_HANDLED;
-            }
-            if (g2->dwType == 0x02 /* GETFORMATCOUNT */ && sz >= 0x18) {
-                out[4] = 4; /* X8R8G8B8, A8R8G8B8, R5G6B5, D24S8 */
+            if (g2->dwType == VAG_GDI2_GETFORMATCOUNT && sz >= 0x18) {
+                out[4] = sizeof(g_d3dFormats) / sizeof(g_d3dFormats[0]);
                 out[5] = 0;
                 d->dwActualSize = 0x18;
                 d->ddRVal = DD_OK;
                 return DDHAL_DRIVER_HANDLED;
             }
-            if (g2->dwType == 0x03 /* GETFORMAT */ && sz >= 0x18) {
+            if (g2->dwType == VAG_GDI2_GETFORMAT && sz >= 0x14 + sizeof(DDPIXELFORMAT)) {
                 DWORD idx = out[4];
                 DDPIXELFORMAT *pf = (DDPIXELFORMAT *)(out + 5);
-                if (sz >= 0x14 + sizeof(DDPIXELFORMAT)) {
-                    ZeroBytes(pf, sizeof(DDPIXELFORMAT));
-                    pf->dwSize = sizeof(DDPIXELFORMAT);
-                    if (idx == 0) {
-                        /* D3DFMT_X8R8G8B8 */
-                        pf->dwFlags = 0x00000040 | 0x00800000; /* DDPF_RGB | DDPF_D3DFORMAT */
-                        pf->dwFourCC = 22;
-                        pf->dwRGBBitCount = 32;
-                        pf->dwRBitMask = 0x00FF0000;
-                        pf->dwGBitMask = 0x0000FF00;
-                        pf->dwBBitMask = 0x000000FF;
-                    } else if (idx == 1) {
-                        /* D3DFMT_A8R8G8B8 */
-                        pf->dwFlags = 0x00000041 | 0x00800000;
-                        pf->dwFourCC = 21;
-                        pf->dwRGBBitCount = 32;
-                        pf->dwRBitMask = 0x00FF0000;
-                        pf->dwGBitMask = 0x0000FF00;
-                        pf->dwBBitMask = 0x000000FF;
-                        pf->dwRGBAlphaBitMask = 0xFF000000;
-                    } else if (idx == 2) {
-                        /* D3DFMT_R5G6B5 */
-                        pf->dwFlags = 0x00000040 | 0x00800000;
-                        pf->dwFourCC = 23;
-                        pf->dwRGBBitCount = 16;
-                        pf->dwRBitMask = 0xF800;
-                        pf->dwGBitMask = 0x07E0;
-                        pf->dwBBitMask = 0x001F;
-                    } else {
-                        /* D3DFMT_D24S8 */
-                        pf->dwFlags = 0x00004400 | 0x00800000; /* DDPF_ZBUFFER | DDPF_STENCILBUFFER */
-                        pf->dwFourCC = 75;
-                        pf->dwZBufferBitDepth = 32;
-                        pf->dwStencilBitDepth = 8;
-                        pf->dwZBitMask = 0x00FFFFFF;
-                        pf->dwStencilBitMask = 0xFF000000;
-                    }
-                    d->dwActualSize = 0x14 + sizeof(DDPIXELFORMAT);
-                    d->ddRVal = DD_OK;
+                if (idx >= sizeof(g_d3dFormats) / sizeof(g_d3dFormats[0])) {
+                    d->ddRVal = DDERR_INVALIDPARAMS;
                     return DDHAL_DRIVER_HANDLED;
                 }
-                return DDHAL_DRIVER_NOTHANDLED;
+                ZeroBytes(pf, sizeof(*pf));
+                pf->dwSize = sizeof(*pf);
+                pf->dwFlags = DDPF_D3DFORMAT;
+                pf->dwFourCC = g_d3dFormats[idx];
+                if (idx == 3) {
+                    pf->dwOperations = D3DFORMAT_OP_ZSTENCIL;
+                } else {
+                    pf->dwOperations = D3DFORMAT_OP_TEXTURE |
+                                       D3DFORMAT_OP_OFFSCREEN_RENDERTARGET |
+                                       D3DFORMAT_OP_SAME_FORMAT_RENDERTARGET;
+                    if (idx != 1) {
+                        pf->dwOperations |= D3DFORMAT_OP_DISPLAYMODE |
+                                            D3DFORMAT_OP_3DACCELERATION;
+                    }
+                }
+                d->dwActualSize = 0x14 + sizeof(*pf);
+                d->ddRVal = DD_OK;
+                return DDHAL_DRIVER_HANDLED;
             }
-            if (g2->dwType == 0x11 /* GETD3DQUERYCOUNT */ && sz >= 0x18) {
-                out[4] = 0; /* dwNumQueries */
+            if (g2->dwType == VAG_GDI2_GETEXTENDEDMODECOUNT && sz >= 0x18) {
+                out[4] = 0;
                 d->dwActualSize = 0x18;
                 d->ddRVal = DD_OK;
                 return DDHAL_DRIVER_HANDLED;
             }
-            if (g2->dwType == 0x13 /* GETADAPTERGROUP */ && sz >= 0x1c) {
+            if (g2->dwType == VAG_GDI2_GETD3DQUERYCOUNT && sz >= 0x14) {
+                out[4] = 0;
+                d->dwActualSize = 0x14;
+                d->ddRVal = DD_OK;
+                return DDHAL_DRIVER_HANDLED;
+            }
+            if (g2->dwType == VAG_GDI2_GETADAPTERGROUP && sz >= 0x1c) {
                 out[4] = 1; /* ulUniqueAdapterGroupId */
-                out[5] = 0; /* ulMasterAdapterOrdinal */
-                out[6] = 0; /* ulAdapterOrdinalInGroup */
+                out[5] = 0; /* Reserved */
+                out[6] = 0; /* Reserved */
                 d->dwActualSize = 0x1c;
                 d->ddRVal = DD_OK;
                 return DDHAL_DRIVER_HANDLED;
@@ -644,6 +1366,21 @@ static DWORD APIENTRY VagDD_GetDriverInfo(PDD_GETDRIVERINFODATA d)
             mc->dwFlags = DDHAL_MISCCB32_GETAVAILDRIVERMEMORY;
             mc->GetAvailDriverMemory = VagDD_GetAvailDriverMemory;
             d->dwActualSize = sizeof(*mc);
+            d->ddRVal = DD_OK;
+            return DDHAL_DRIVER_HANDLED;
+        }
+        return DDHAL_DRIVER_NOTHANDLED;
+    }
+    if (GuidEq(&d->guidInfo, &GUID_Miscellaneous2Callbacks)) {
+        DD_MISCELLANEOUS2CALLBACKS *mc2 = (DD_MISCELLANEOUS2CALLBACKS *)d->lpvData;
+        if (mc2 && d->dwExpectedSize >= sizeof(*mc2)) {
+            ZeroBytes(mc2, sizeof(*mc2));
+            mc2->dwSize = sizeof(*mc2);
+            mc2->dwFlags = DDHAL_MISC2CB32_CREATESURFACEEX |
+                           DDHAL_MISC2CB32_DESTROYDDLOCAL;
+            mc2->CreateSurfaceEx = VagDD_CreateSurfaceEx;
+            mc2->DestroyDDLocal = VagDD_DestroyDDLocal;
+            d->dwActualSize = sizeof(*mc2);
             d->ddRVal = DD_OK;
             return DDHAL_DRIVER_HANDLED;
         }
@@ -710,6 +1447,7 @@ BOOL APIENTRY VagGetDirectDrawInfo(DHPDEV dhpdev, DD_HALINFO *pHalInfo,
     pHalInfo->ddCaps.dwVidMemFree = g_localFree;
     pHalInfo->lpD3DGlobalDriverData = &g_d3dGlobal;
     pHalInfo->lpD3DHALCallbacks = &g_d3dCallbacks;
+    pHalInfo->lpD3DBufCallbacks = &g_d3dBufferCallbacks;
     pHalInfo->GetDriverInfo = VagDD_GetDriverInfo;
 
     numHeaps = (fbLen > primaryBytes + 4096UL) ? 2 : 1;

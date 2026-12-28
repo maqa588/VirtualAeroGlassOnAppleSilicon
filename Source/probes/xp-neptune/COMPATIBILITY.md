@@ -1,12 +1,18 @@
 # Windows XP 图形兼容性现状
 
-当前单 GPU 包包含 XPDM GDI 驱动、Neptune 传输和四个应用局部运行库。D3D9 探针通过 26/26，D3D8、DirectDraw/D3D7、OpenGL 1.5 各通过 4/4。系统 DirectDraw/D3D HAL 与 OpenGL ICD 仍待接入。以下记录早期的系统对照、兼容边界与基准诊断。 [当前构建和安装](README.md)
+## 原生 XPDM HAL 实验
 
-适用范围为 XP SP3 x86、单卡 VirtIO-VGA、vagvbe 与 xpnpt 通信驱动，以及应用目录中的 Neptune `d3d9.dll`。
+XP SP3 x86 单 GPU 隔离测试机使用 `vagdisp.dll`。系统 DirectDraw 返回硬件 HAL 和 AGP 非本地内存，系统 Direct3D 7 枚举出 HAL。系统 Direct3D 8 和 9 的 `GetDeviceCaps(HAL)` 均返回 `S_OK`，Direct3D 9 的 32 位窗口模式 `CheckDeviceType` 也通过。`dxdiag /t` 显示 DDI 9，DirectDraw、Direct3D 和 AGP 均为 Enabled。系统 OpenGL ICD 探针通过 4/4。
+
+系统 `C:\WINDOWS\System32\d3d9.dll` 的 `CreateDevice(HAL)` 已返回 `S_OK`。通过 `CreateSurfaceEx` 表面句柄表（`EngAllocUserMem` 分配真实后备内存）、`ContextCreate`/`ContextDestroy`、`ValidateTextureStageState` 及零 CRT 的 DP2 命令解析器（支持 `CLEAR`、`SETSTREAMSOURCE`/`SETSTREAMSOURCE2`、`DRAWPRIMITIVE`/`DRAWPRIMITIVE2` 及顶点着色器声明/函数创建），隔离测试机实测 `Clear(10,10)=0xff0080ff`、`Tri(160,120)=0xffff0000`、`LockRect` 与 `Present` 均返回 `S_OK`。下一步是将 surface 句柄与 DP2 命令经 `vagvbe.sys` → `xpnpt.sys` 桥接到 Neptune/DXMT（复用 `vagcursor-miniport.c` 的内核 `ZwDeviceIoControlFile` 模式），实现硬件 shader/纹理渲染。应用局部运行库的渲染结果记录在下文。 [XPDM HAL 源码](../../drivers/xp-vbe/vagdd.c)
+
+## 历史对照环境
+
+下文的系统软件路径对照使用 XP SP3 x86、单卡 VirtIO-VGA、`vagvbe.sys`、系统 `framebuf.dll` 和 `xpnpt.sys`，以及部署在应用目录中的 Neptune 运行库。 [构建和安装](README.md)
 
 ## 系统图形接口与应用局部接口
 
-XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpnpt 注册为下层过滤驱动，给用户态提供 Neptune 传输。系统 DirectDraw 和 Direct3D runtime 需要显示驱动提供对应的 HAL 和 DDI，当前没有实现这层接入。应用目录中的 `d3d9.dll` 只对实际加载它的进程有效。因而 dxdiag 显示 `framebuf.dll`、DDI 版本未知以及 DirectDraw、Direct3D 和 AGP 纹理加速不可用，符合当前实现。显示模式里的 60 Hz 是桌面模式参数。参见 [XP 安装 INF](xpnpt.inf)、[局部 DLL 导出](xpd3d9.def)和 [Microsoft DdGetDriverInfo 说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ddrawint/nc-ddrawint-pdd_getdriverinfo)。
+XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpnpt 注册为下层过滤驱动，给用户态提供 Neptune 传输。系统 DirectDraw 和 Direct3D runtime 依赖显示驱动提供对应的 HAL 和 DDI。应用目录中的 `d3d9.dll` 只对实际加载它的进程有效。因而 dxdiag 显示 `framebuf.dll`、DDI 版本未知以及 DirectDraw、Direct3D 和 AGP 纹理加速不可用，符合当前实现。显示模式里的 60 Hz 是桌面模式参数。参见 [XP 安装 INF](xpnpt.inf)、[局部 DLL 导出](xpd3d9.def)和 [Microsoft DdGetDriverInfo 说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ddrawint/nc-ddrawint-pdd_getdriverinfo)。
 
 在同一个隔离的 XP 副本中，用 WDK 7.1 编译 [d3d9test](d3d9test.cpp)，分别查询系统与应用局部 runtime。查询固定使用适配器 0 和 `D3DDEVTYPE_HAL`，不创建绘图设备。
 
@@ -18,9 +24,9 @@ XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpn
 
 系统对照复现了 3DMark06 截图上的同一个错误码。3DMark06 进程实际装载的模块尚未采样。3DMark2000 和 2001 SE 的截图显示的是其 3D 设备或功能检测失败。两个程序所需的 DirectDraw/D3D7 和 D3D8 入口目前没有接入 Neptune。
 
-## 支持矩阵
+## 对照环境的支持矩阵
 
-| 图形 API | 当前支持 | 已验证的边界 |
+| 图形 API | 当时支持 | 已验证的边界 |
 | --- | --- | --- |
 | GDI | XP 桌面工作 | XPDM miniport 和系统 framebuffer，1280×800×32 实测 |
 | DirectDraw | 系统加速 HAL 未接入，无局部 `ddraw.dll` | XP 可有系统软件路径。未验证游戏所需的调色板、ColorKey、Blt、Flip 和独占模式 |

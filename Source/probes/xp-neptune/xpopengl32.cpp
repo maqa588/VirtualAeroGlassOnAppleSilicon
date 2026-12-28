@@ -91,11 +91,18 @@ static HMODULE load_local_d3d9() {
     if (g_hGLMod && GetModuleFileNameA(g_hGLMod, path, MAX_PATH)) {
         char *slash = strrchr(path, '\\');
         if (slash) {
+#ifdef VAG_GL_ICD
+            strcpy(slash + 1, "vagd3d9.dll");
+#else
             strcpy(slash + 1, "d3d9.dll");
+#endif
             g_hD3D9Mod = LoadLibraryA(path);
         }
     }
+#ifndef VAG_GL_ICD
     if (!g_hD3D9Mod) g_hD3D9Mod = LoadLibraryA("d3d9.dll");
+#endif
+    if (!g_hD3D9Mod) g_hD3D9Mod = LoadLibraryA("C:\\xpnpt\\package\\app-local\\d3d9.dll");
     if (!g_hD3D9Mod) g_hD3D9Mod = LoadLibraryA("C:\\xpnpt\\d3d9.dll");
     return g_hD3D9Mod;
 }
@@ -807,7 +814,11 @@ int WINAPI wglDescribePixelFormat(HDC, int iPixelFormat, UINT nBytes, LPPIXELFOR
         memset(ppfd, 0, sizeof(*ppfd));
         ppfd->nSize = sizeof(*ppfd);
         ppfd->nVersion = 1;
+#ifdef VAG_GL_ICD
+        ppfd->dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+#else
         ppfd->dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER | PFD_GENERIC_ACCELERATED;
+#endif
         ppfd->iPixelType = PFD_TYPE_RGBA;
         ppfd->cColorBits = 32;
         ppfd->cRedBits = 8; ppfd->cRedShift = 16;
@@ -2219,6 +2230,68 @@ void APIENTRY glTexImage1D(GLenum, GLint, GLint, GLsizei, GLint, GLenum, GLenum,
 void APIENTRY glTexSubImage1D(GLenum, GLint, GLint, GLsizei, GLenum, GLenum, const GLvoid *) {}
 
 } /* extern "C" */
+
+#ifdef VAG_GL_ICD
+#include "xpgl_icd_table.h"
+typedef VOID (APIENTRY *PFN_ICD_SETPROCTABLE)(const VAGGL_PROCTABLE *);
+
+extern "C" {
+BOOL APIENTRY DrvValidateVersion(ULONG ulVersion) {
+    return (ulVersion <= 2) ? TRUE : FALSE;
+}
+BOOL APIENTRY DrvCopyContext(HGLRC src, HGLRC dst, UINT mask) {
+    return wglCopyContext(src, dst, mask);
+}
+HGLRC APIENTRY DrvCreateContext(HDC hdc) {
+    return wglCreateContext(hdc);
+}
+HGLRC APIENTRY DrvCreateLayerContext(HDC hdc, int plane) {
+    return wglCreateLayerContext(hdc, plane);
+}
+BOOL APIENTRY DrvDeleteContext(HGLRC hglrc) {
+    return wglDeleteContext(hglrc);
+}
+BOOL APIENTRY DrvDescribeLayerPlane(HDC hdc, int iPF, int plane, UINT bytes, LPLAYERPLANEDESCRIPTOR lpd) {
+    return wglDescribeLayerPlane(hdc, iPF, plane, bytes, lpd);
+}
+int APIENTRY DrvDescribePixelFormat(HDC hdc, int iPF, UINT bytes, LPPIXELFORMATDESCRIPTOR ppfd) {
+    return wglDescribePixelFormat(hdc, iPF, bytes, ppfd);
+}
+int APIENTRY DrvGetLayerPaletteEntries(HDC hdc, int plane, int start, int entries, COLORREF *cr) {
+    return wglGetLayerPaletteEntries(hdc, plane, start, entries, cr);
+}
+PROC APIENTRY DrvGetProcAddress(LPCSTR name) {
+    return wglGetProcAddress(name);
+}
+BOOL APIENTRY DrvRealizeLayerPalette(HDC hdc, int plane, BOOL realize) {
+    return wglRealizeLayerPalette(hdc, plane, realize);
+}
+BOOL APIENTRY DrvReleaseContext(HGLRC hglrc) {
+    if (g_curCtx && (HGLRC)g_curCtx == hglrc) g_curCtx = NULL;
+    return TRUE;
+}
+const VAGGL_PROCTABLE *APIENTRY DrvSetContext(HDC hdc, HGLRC hglrc, PFN_ICD_SETPROCTABLE callback) {
+    if (!wglMakeCurrent(hdc, hglrc)) return NULL;
+    if (callback) callback(&g_icdProcTable);
+    return &g_icdProcTable;
+}
+int APIENTRY DrvSetLayerPaletteEntries(HDC hdc, int plane, int start, int entries, CONST COLORREF *cr) {
+    return wglSetLayerPaletteEntries(hdc, plane, start, entries, cr);
+}
+BOOL APIENTRY DrvSetPixelFormat(HDC hdc, int iPF) {
+    return wglSetPixelFormat(hdc, iPF, NULL);
+}
+BOOL APIENTRY DrvShareLists(HGLRC a, HGLRC b) {
+    return wglShareLists(a, b);
+}
+BOOL APIENTRY DrvSwapBuffers(HDC hdc) {
+    return wglSwapBuffers(hdc);
+}
+BOOL APIENTRY DrvSwapLayerBuffers(HDC hdc, UINT planes) {
+    return wglSwapLayerBuffers(hdc, planes);
+}
+} /* extern "C" */
+#endif
 
 BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {

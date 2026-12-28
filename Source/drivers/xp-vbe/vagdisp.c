@@ -7,6 +7,25 @@
 #define VAG_TAG 'DgaV'
 #define VAG_MAX_MODES 40
 
+#ifndef QUERYESCSUPPORT
+#define QUERYESCSUPPORT 8
+#endif
+#ifndef OPENGL_CMD
+#define OPENGL_CMD 4352
+#endif
+#ifndef OPENGL_GETINFO
+#define OPENGL_GETINFO 4353
+#endif
+#ifndef OPENGL_GETINFO_DRVNAME
+#define OPENGL_GETINFO_DRVNAME 0
+#endif
+
+typedef struct {
+    ULONG ulVersion;
+    ULONG ulDriverVersion;
+    WCHAR awch[MAX_PATH + 1];
+} VAG_OPENGL_INFO;
+
 typedef struct {
     HANDLE miniport;
     HDEV device;
@@ -373,6 +392,36 @@ static BOOL APIENTRY AssertMode(DHPDEV handle, BOOL enable)
     return VideoIo(pdev->miniport, IOCTL_VIDEO_RESET_DEVICE, NULL, 0, NULL, 0);
 }
 
+static ULONG APIENTRY VagEscape(SURFOBJ *surface, ULONG escape, ULONG inBytes, PVOID in,
+                                ULONG outBytes, PVOID out)
+{
+    UNREFERENCED_PARAMETER(surface);
+    if (escape == QUERYESCSUPPORT) {
+        if (in && inBytes >= sizeof(ULONG)) {
+            ULONG code = *(ULONG *)in;
+            if (code == OPENGL_GETINFO || code == OPENGL_CMD) return 1;
+        }
+        return 0;
+    }
+    if (escape == OPENGL_GETINFO) {
+        if (in && inBytes >= sizeof(ULONG) && *(ULONG *)in == OPENGL_GETINFO_DRVNAME &&
+            out && outBytes >= sizeof(VAG_OPENGL_INFO)) {
+            VAG_OPENGL_INFO *info = (VAG_OPENGL_INFO *)out;
+            static const WCHAR icdName[] = L"vaggl";
+            ClearMemory(info, sizeof(*info));
+            info->ulVersion = 2;
+            info->ulDriverVersion = 1;
+            CopyBytes(info->awch, icdName, sizeof(icdName));
+            return 1;
+        }
+        return 0;
+    }
+    if (escape == OPENGL_CMD) {
+        return 0;
+    }
+    return 0;
+}
+
 static DRVFN functions[] = {
     { INDEX_DrvEnablePDEV,     (PFN)EnablePDEV },
     { INDEX_DrvCompletePDEV,   (PFN)CompletePDEV },
@@ -382,7 +431,8 @@ static DRVFN functions[] = {
     { INDEX_DrvAssertMode,     (PFN)AssertMode },
     { INDEX_DrvGetModes,       (PFN)GetModes },
     { INDEX_DrvSetPointerShape, (PFN)SetPointerShape },
-    { INDEX_DrvMovePointer,    (PFN)MovePointer }
+    { INDEX_DrvMovePointer,    (PFN)MovePointer },
+    { INDEX_DrvEscape,         (PFN)VagEscape }
 };
 
 BOOL APIENTRY DrvEnableDriver(ULONG version, ULONG bytes, DRVENABLEDATA *data)

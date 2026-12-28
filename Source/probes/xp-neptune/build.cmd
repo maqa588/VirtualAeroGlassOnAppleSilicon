@@ -33,6 +33,8 @@ copy /y "%~dp0xpddraw.*" C:\xpnpt\ >nul
 copy /y "%~dp0ddrawtest.cpp" C:\xpnpt\ >nul
 copy /y "%~dp0ddraw7_min.h" C:\xpnpt\ >nul
 copy /y "%~dp0xpopengl32.*" C:\xpnpt\ >nul
+copy /y "%~dp0xpicd.def" C:\xpnpt\ >nul
+copy /y "%~dp0xpgl_icd_table.h" C:\xpnpt\ >nul
 copy /y "%~dp0gltest.cpp" C:\xpnpt\ >nul
 copy /y "%~dp0wglgears.cpp" C:\xpnpt\ >nul
 copy /y "%~dp0lab.c" C:\xpnpt\ >nul
@@ -87,6 +89,12 @@ cl /nologo /c /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I C:\xpnpt /I"%KIT%\inc\api" /I
 if errorlevel 1 exit /b 1
 link /nologo /dll /def:xpopengl32.def /subsystem:windows,5.01 /machine:x86 /out:opengl32.dll xpopengl32.obj /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib uuid.lib libcmt.lib oldnames.lib
 if errorlevel 1 exit /b 1
+cl /nologo /c /W3 /O1 /MT /DVAG_GL_ICD /D_WIN32_WINNT=0x0501 /I C:\xpnpt /I"%KIT%\inc\api" /I"%KIT%\inc\crt" /Foxpicd.obj xpopengl32.cpp
+if errorlevel 1 exit /b 1
+link /nologo /dll /def:xpicd.def /subsystem:windows,5.01 /machine:x86 /out:vaggl.dll xpicd.obj /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib uuid.lib libcmt.lib oldnames.lib
+if errorlevel 1 exit /b 1
+copy /y d3d9.dll vagd3d9.dll >nul
+if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I C:\xpnpt /I"%KIT%\inc\api" /I"%KIT%\inc\crt" gltest.cpp /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib opengl32.lib
 if errorlevel 1 exit /b 1
 cl /nologo /W3 /O1 /MT /D_WIN32_WINNT=0x0501 /I C:\xpnpt /I"%KIT%\inc\api" /I"%KIT%\inc\crt" wglgears.cpp /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" user32.lib gdi32.lib kernel32.lib opengl32.lib
@@ -94,7 +102,7 @@ if errorlevel 1 exit /b 1
 set "XP_PACKAGE=C:\xpnpt\package"
 if not exist "%XP_PACKAGE%\driver" mkdir "%XP_PACKAGE%\driver"
 if not exist "%XP_PACKAGE%\app-local" mkdir "%XP_PACKAGE%\app-local"
-for %%F in (vagdisp.dll vagvbe.sys xpnpt.sys xpnpt.inf lab.exe) do (
+for %%F in (vagdisp.dll vagvbe.sys xpnpt.sys xpnpt.inf lab.exe vaggl.dll vagd3d9.dll) do (
     copy /y "%%F" "%XP_PACKAGE%\driver\" >nul
     if errorlevel 1 exit /b 1
 )

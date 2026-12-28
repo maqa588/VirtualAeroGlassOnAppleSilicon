@@ -21,6 +21,8 @@ DriverFiles = 12
 vagvbe.sys=1
 xpnpt.sys=1
 vagdisp.dll=1
+vaggl.dll=1
+vagd3d9.dll=1
 
 [Manufacturer]
 %Vendor%=Lab,NTx86.5.1
@@ -32,6 +34,7 @@ vagdisp.dll=1
 
 [Probe]
 CopyFiles=DriverFiles,DisplayFiles
+AddReg=VagVbe_OpenGL_AddReg
 
 [DriverFiles]
 vagvbe.sys,,,2
@@ -39,6 +42,14 @@ xpnpt.sys,,,2
 
 [DisplayFiles]
 vagdisp.dll,,,2
+vaggl.dll,,,2
+vagd3d9.dll,,,2
+
+[VagVbe_OpenGL_AddReg]
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "Dll", 0x00000000, "vaggl"
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "DriverVersion", 0x00010001, 1
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "Flags", 0x00010001, 1
+HKLM, "SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\vaggl", "Version", 0x00010001, 2
 
 [Probe.SoftwareSettings]
 AddReg=VagVbe_SoftwareDeviceSettings

@@ -16,6 +16,8 @@ copy /y "%DISPLAY_SOURCE%vagnptring.h" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
 copy /y "%DISPLAY_SOURCE%vagnptring.c" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%vagshaders.h" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
 copy /y "%DISPLAY_SOURCE%build-display.cmd" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
 copy /y "%DISPLAY_SOURCE%vagcursor.h" C:\xpnpt\ >nul

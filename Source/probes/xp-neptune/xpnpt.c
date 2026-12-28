@@ -403,7 +403,8 @@ static BOOLEAN HandleCursorLocked(DEVICE *dev, VAG_CURSOR_COMMAND *command, ULON
     case VAG_CURSOR_CLEAR:
         dev->cursorHasShape = FALSE;
         dev->cursorDefined = FALSE;
-        /* fall through */
+        dev->cursorVisible = FALSE;
+        return SendCursor(dev, TRUE);
     case VAG_CURSOR_HIDE:
         dev->cursorVisible = FALSE;
         return SendCursor(dev, FALSE);

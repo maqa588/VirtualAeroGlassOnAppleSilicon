@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: MIT
 ; Unified single-GPU XP x86 Display driver stack for VirtIO-VGA-GL (1AF4:1050):
-;   Display driver:  inbox framebuf.dll, with vagdisp.dll available via lab use-display
+;   Display driver:  vagdisp.dll (XPDM + VirtIO-GPU cursor queue 1), framebuf.dll rollback
 ;   Function driver: vagvbe.sys (Bochs VBE DISPI I/O)
 ;   Lower filter:    xpnpt.sys  (VirtIO-GPU Neptune v2 transport on \\.\XpNeptune0)
 [Version]
@@ -44,7 +44,7 @@ vagdisp.dll,,,2
 AddReg=VagVbe_SoftwareDeviceSettings
 
 [VagVbe_SoftwareDeviceSettings]
-HKR,, InstalledDisplayDrivers, 0x00010000, framebuf
+HKR,, InstalledDisplayDrivers, 0x00010000, vagdisp
 HKR,, VgaCompatible,           0x00010001, 0
 HKR,, DefaultSettings.XResolution, 0x00010001, 1280
 HKR,, DefaultSettings.YResolution, 0x00010001, 800

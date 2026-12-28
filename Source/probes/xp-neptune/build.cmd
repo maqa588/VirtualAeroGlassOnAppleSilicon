@@ -6,6 +6,7 @@ if not exist C:\xpnpt\triton9 mkdir C:\xpnpt\triton9
 if not exist C:\xpnpt\triton9\compat mkdir C:\xpnpt\triton9\compat
 copy /y "%~dp0xpnpt.*" C:\xpnpt\ >nul
 set "DISPLAY_SOURCE=%~dp0..\..\drivers\xp-vbe\"
+if exist "%~dp0..\xp-vbe\build-display.cmd" set "DISPLAY_SOURCE=%~dp0..\xp-vbe\"
 if exist "%~dp0build-display.cmd" set "DISPLAY_SOURCE=%~dp0"
 copy /y "%DISPLAY_SOURCE%vagdisp.c" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
@@ -104,8 +105,9 @@ for %%F in (d3d9.dll d3d8.dll ddraw.dll opengl32.dll) do (
 (
     echo Virtual Aero Glass for Windows XP SP3 x86 on VirtIO-VGA-GL
     echo.
-    echo Run driver\lab.exe install as administrator and reboot.
-    echo Run driver\lab.exe abi, then driver\lab.exe use-display and reboot.
+    echo Run driver\lab.exe install as administrator and reboot once.
+    echo vagdisp.dll, vagvbe.sys, and xpnpt.sys activate together after that reboot.
+    echo Run driver\lab.exe abi to verify the live transport ABI.
     echo Run driver\lab.exe restore-display and reboot to restore framebuf.dll.
     echo Copy the four DLLs from app-local next to a game's executable to enable Neptune 3D.
     echo The 3D DLLs are application-local. Install them with the game's executable.

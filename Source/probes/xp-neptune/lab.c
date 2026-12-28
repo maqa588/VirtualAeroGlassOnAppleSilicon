@@ -102,9 +102,30 @@ static int SelectDisplay(HDEVINFO list, SP_DEVINFO_DATA *device, BOOL useXpdm)
         }
         memcpy(path + length, file, sizeof(file));
         if (!CopyFileA(source, path, FALSE)) {
-            printf("Copy vagdisp.dll failed: %lu\n", GetLastError());
-            RegCloseKey(key);
-            return 5;
+            DWORD err = GetLastError();
+            if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
+                char staged[MAX_PATH];
+                if (strlen(path) + 5 < sizeof(staged)) {
+                    sprintf(staged, "%s.new", path);
+                    if (CopyFileA(source, staged, FALSE) &&
+                        MoveFileExA(staged, path,
+                                    MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING)) {
+                        printf("Scheduled vagdisp.dll replacement on reboot.\n");
+                    } else {
+                        printf("Stage vagdisp.dll failed: %lu\n", GetLastError());
+                        RegCloseKey(key);
+                        return 5;
+                    }
+                } else {
+                    printf("Copy vagdisp.dll failed: %lu\n", err);
+                    RegCloseKey(key);
+                    return 5;
+                }
+            } else {
+                printf("Copy vagdisp.dll failed: %lu\n", err);
+                RegCloseKey(key);
+                return 5;
+            }
         }
     }
     rc = RegSetValueExA(key, "InstalledDisplayDrivers", 0, REG_MULTI_SZ,
@@ -243,6 +264,8 @@ int main(int argc, char **argv)
     for (i = 0; SetupDiEnumDeviceInfo(list, i, &device); ++i) {
         if (!MatchTarget(list, &device)) continue;
         if (argc == 2 && !strcmp(argv[1], "use-display"))
+            rc = SelectDisplay(list, &device, TRUE);
+        else if (argc == 2 && !strcmp(argv[1], "install"))
             rc = SelectDisplay(list, &device, TRUE);
         else if (argc == 2 && !strcmp(argv[1], "restore-display"))
             rc = SelectDisplay(list, &device, FALSE);

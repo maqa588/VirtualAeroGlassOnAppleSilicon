@@ -42,12 +42,15 @@
 #define VAG_NPT_COM(iface, method)    (0xFF000000UL | ((ULONG)(iface) << 8) | (ULONG)(method))
 
 #define VAG_DXGI_FORMAT_B8G8R8A8_UNORM 87UL
+#define VAG_DXGI_FORMAT_B5G6R5_UNORM   85UL
 #define VAG_DXGI_FORMAT_R32G32B32A32_FLOAT 2UL
 #define VAG_DXGI_FORMAT_R32G32B32_FLOAT    6UL
 #define VAG_DXGI_FORMAT_R32G32_FLOAT       16UL
 #define VAG_D3D11_USAGE_DEFAULT        0UL
 #define VAG_D3D11_USAGE_STAGING        3UL
 #define VAG_D3D11_BIND_VERTEX_BUFFER   1UL
+#define VAG_D3D11_BIND_CONSTANT_BUFFER 4UL
+#define VAG_D3D11_BIND_SHADER_RESOURCE 8UL
 #define VAG_D3D11_BIND_RENDER_TARGET   0x20UL
 #define VAG_D3D11_CPU_ACCESS_READ      0x20000UL
 #define VAG_D3D11_FILL_SOLID           3UL
@@ -69,6 +72,18 @@ typedef struct _VAG_NPT_SUBMIT_RING {
     UCHAR data[VAG_NPT_RING_CTL_MAX];
 } VAG_NPT_SUBMIT_RING;
 #endif
+
+#define VAG_NPT_TEX_CACHE 4
+typedef struct _VAG_NPT_TEX_ENTRY {
+    ULONG     gen;
+    ULONG     handle;
+    ULONG     w;
+    ULONG     h;
+    ULONG     bppBytes;
+    ULONG     version;
+    ULONGLONG texId;
+    ULONGLONG srvId;
+} VAG_NPT_TEX_ENTRY;
 
 typedef struct _VAG_NPT_RING {
     BOOL      open;
@@ -100,6 +115,7 @@ typedef struct _VAG_NPT_RING {
     ULONG     rtHandle;
     ULONG     rtW;
     ULONG     rtH;
+    ULONG     rtBpp;            /* bytes per pixel: 2 or 4 */
     ULONGLONG rtTexId;
     ULONGLONG rtvId;
     ULONGLONG stgTexId;
@@ -124,6 +140,19 @@ typedef struct _VAG_NPT_RING {
     ULONG     rsCount;
     ULONGLONG rsStateId[4];
     ULONG     rsKey[4];
+
+    /* Textured / alpha-tested pixel shader pipeline */
+    ULONGLONG psVarId[24];      /* [mode * 8 + alphaFunc] */
+    ULONGLONG psCbId;
+    ULONG     psCbRef;
+    BOOL      psCbValid;
+    VAG_NPT_TEX_ENTRY texCache[VAG_NPT_TEX_CACHE];
+    ULONG     texNext;
+    ULONGLONG lastSrvId;
+    ULONGLONG lastSampId;
+    ULONGLONG sampId[8];
+    ULONG     sampKey[8];
+    ULONG     sampNext;
 
     ULONG     metalClearOk;
     ULONG     metalFallback;
@@ -157,10 +186,23 @@ BOOL VagNptCmdClearRtv(VAG_NPT_RING *r, ULONGLONG rtvId, const ULONG rgbaBits[4]
 BOOL VagNptCmdCopyResource(VAG_NPT_RING *r, ULONGLONG dstId, ULONGLONG srcId);
 BOOL VagNptCmdFlush(VAG_NPT_RING *r);
 BOOL VagNptCmdMapReadTex2d(VAG_NPT_RING *r, ULONGLONG stgTexId,
-                          ULONG w, ULONG h, PUCHAR dstBase, LONG dstPitch);
+                          ULONG w, ULONG h, ULONG bppBytes,
+                          PUCHAR dstBase, LONG dstPitch);
 BOOL VagNptCmdReadback(VAG_NPT_RING *r, PUCHAR dstBase, LONG dstPitch);
 BOOL VagNptCmdUpdateTex2d(VAG_NPT_RING *r, ULONGLONG texId, ULONG w, ULONG h,
-                          const UCHAR *src, LONG pitch);
+                          ULONG bppBytes, const UCHAR *src, LONG pitch);
+BOOL VagNptCmdCreateSrv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
+BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
+                            ULONG addrV, ULONG maxAniso, ULONG borderColor,
+                            ULONGLONG *outId);
+BOOL VagNptCmdPsSetSrv(VAG_NPT_RING *r, ULONG startSlot, ULONG count, ULONGLONG srvId);
+BOOL VagNptCmdPsSetSampler(VAG_NPT_RING *r, ULONG startSlot, ULONG count,
+                           ULONGLONG sampId);
+BOOL VagNptCmdPsSetCb(VAG_NPT_RING *r, ULONG slot, ULONGLONG cbId);
+BOOL VagNptCmdUpdateCb(VAG_NPT_RING *r, ULONGLONG cbId, const VOID *data, ULONG bytes);
+BOOL VagNptCmdCreatePs(VAG_NPT_RING *r, const UCHAR *dxbc, ULONG len, ULONGLONG *outId);
+BOOL VagNptCmdCreatePsVariant(VAG_NPT_RING *r, ULONG mode, ULONG func, ULONGLONG *outId);
+BOOL VagNptCmdCreateCbBuffer(VAG_NPT_RING *r, ULONG bytes, ULONGLONG *outId);
 BOOL VagNptCmdCreateBlendState(VAG_NPT_RING *r, ULONG enable, ULONG srcBlend,
                                ULONG destBlend, ULONG blendOp, ULONG writeMask,
                                ULONGLONG *outId);

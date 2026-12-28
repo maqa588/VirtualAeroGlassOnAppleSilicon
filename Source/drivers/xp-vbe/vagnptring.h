@@ -42,10 +42,17 @@
 #define VAG_NPT_COM(iface, method)    (0xFF000000UL | ((ULONG)(iface) << 8) | (ULONG)(method))
 
 #define VAG_DXGI_FORMAT_B8G8R8A8_UNORM 87UL
+#define VAG_DXGI_FORMAT_R32G32B32A32_FLOAT 2UL
+#define VAG_DXGI_FORMAT_R32G32B32_FLOAT    6UL
+#define VAG_DXGI_FORMAT_R32G32_FLOAT       16UL
 #define VAG_D3D11_USAGE_DEFAULT        0UL
 #define VAG_D3D11_USAGE_STAGING        3UL
+#define VAG_D3D11_BIND_VERTEX_BUFFER   1UL
 #define VAG_D3D11_BIND_RENDER_TARGET   0x20UL
 #define VAG_D3D11_CPU_ACCESS_READ      0x20000UL
+#define VAG_D3D11_FILL_SOLID           3UL
+#define VAG_D3D11_CULL_NONE            1UL
+#define VAG_D3D11_PRIMITIVE_TRIANGLELIST 4UL
 #define VAG_D3D_DRIVER_TYPE_HARDWARE   1UL
 #define VAG_D3D_FEATURE_LEVEL_11_0     0xb000UL
 #define VAG_D3D_FEATURE_LEVEL_10_1     0xa100UL
@@ -97,8 +104,19 @@ typedef struct _VAG_NPT_RING {
     ULONGLONG rtvId;
     ULONGLONG stgTexId;
 
+    /* Minimal triangle pipeline (fixed DXBC + dynamic VB) */
+    BOOL      pipelineReady;
+    BOOL      rtValid;          /* Metal RT texture mirrors rt->fpVidMem */
+    ULONGLONG vbId;
+    ULONGLONG vsId;
+    ULONGLONG psId;
+    ULONGLONG ilId;
+    ULONGLONG rsId;
+
     ULONG     metalClearOk;
     ULONG     metalFallback;
+    ULONG     metalTriOk;
+    ULONG     metalTriFallback;
     ULONG     ringWaitLoops;
 } VAG_NPT_RING;
 
@@ -128,5 +146,19 @@ BOOL VagNptCmdCopyResource(VAG_NPT_RING *r, ULONGLONG dstId, ULONGLONG srcId);
 BOOL VagNptCmdFlush(VAG_NPT_RING *r);
 BOOL VagNptCmdMapReadTex2d(VAG_NPT_RING *r, ULONGLONG stgTexId,
                           ULONG w, ULONG h, PUCHAR dstBase, LONG dstPitch);
+
+/* Minimal triangle pipeline */
+BOOL VagNptCmdCreatePipeline(VAG_NPT_RING *r);
+BOOL VagNptCmdUpdateBuffer(VAG_NPT_RING *r, ULONGLONG resId, ULONG dstOff,
+                           const VOID *data, ULONG bytes);
+BOOL VagNptCmdIaSetIl(VAG_NPT_RING *r, ULONGLONG ilId);
+BOOL VagNptCmdIaSetVb(VAG_NPT_RING *r, ULONG slot, ULONGLONG vbId,
+                      ULONG stride, ULONG offset);
+BOOL VagNptCmdIaSetTopology(VAG_NPT_RING *r, ULONG topology);
+BOOL VagNptCmdVsSetShader(VAG_NPT_RING *r, ULONGLONG vsId);
+BOOL VagNptCmdPsSetShader(VAG_NPT_RING *r, ULONGLONG psId);
+BOOL VagNptCmdRsSetState(VAG_NPT_RING *r, ULONGLONG rsId);
+BOOL VagNptCmdRsSetViewport(VAG_NPT_RING *r, ULONG x, ULONG y, ULONG w, ULONG h);
+BOOL VagNptCmdDraw(VAG_NPT_RING *r, ULONG vertexCount, ULONG startVertex);
 
 #endif /* VAG_NPT_RING_H */

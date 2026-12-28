@@ -8,6 +8,75 @@
 #include "vagkernelnpt.h"
 #include "vagnptring.h"
 
+/* Fixed SM4 DXBC blobs shared with xptri.c (POSITION/TEXCOORD/COLOR passthrough) */
+static const UCHAR kVagDxbcVs4PosUvCol[452] = {
+    0x44, 0x58, 0x42, 0x43, 0x15, 0x43, 0xf4, 0x5d, 0xce, 0xef, 0x65, 0x78,
+    0x2a, 0xe8, 0xca, 0xe9, 0xf7, 0xef, 0x7c, 0xf7, 0x01, 0x00, 0x00, 0x00,
+    0xc4, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
+    0x9c, 0x00, 0x00, 0x00, 0x10, 0x01, 0x00, 0x00, 0x49, 0x53, 0x47, 0x4e,
+    0x68, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x07, 0x00, 0x00,
+    0x59, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00,
+    0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x0f, 0x00, 0x00,
+    0x50, 0x4f, 0x53, 0x49, 0x54, 0x49, 0x4f, 0x4e, 0x00, 0x54, 0x45, 0x58,
+    0x43, 0x4f, 0x4f, 0x52, 0x44, 0x00, 0x43, 0x4f, 0x4c, 0x4f, 0x52, 0x00,
+    0x4f, 0x53, 0x47, 0x4e, 0x6c, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x08, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x03, 0x0c, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x0f, 0x00, 0x00, 0x00, 0x53, 0x56, 0x5f, 0x50, 0x6f, 0x73, 0x69, 0x74,
+    0x69, 0x6f, 0x6e, 0x00, 0x54, 0x45, 0x58, 0x43, 0x4f, 0x4f, 0x52, 0x44,
+    0x00, 0x43, 0x4f, 0x4c, 0x4f, 0x52, 0x00, 0xab, 0x53, 0x48, 0x44, 0x52,
+    0xac, 0x00, 0x00, 0x00, 0x40, 0x00, 0x01, 0x00, 0x2b, 0x00, 0x00, 0x00,
+    0x6a, 0x08, 0x00, 0x01, 0x5f, 0x00, 0x00, 0x03, 0x72, 0x10, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5f, 0x00, 0x00, 0x03, 0x32, 0x10, 0x10, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x5f, 0x00, 0x00, 0x03, 0xf2, 0x10, 0x10, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x04, 0xf2, 0x20, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x03,
+    0x32, 0x20, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x03,
+    0xf2, 0x20, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x05,
+    0x72, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, 0x1e, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x05, 0x82, 0x20, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f,
+    0x36, 0x00, 0x00, 0x05, 0x32, 0x20, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x46, 0x1e, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x05,
+    0xf2, 0x20, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x46, 0x1e, 0x10, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x01
+};
+
+static const UCHAR kVagDxbcPs4Color[280] = {
+    0x44, 0x58, 0x42, 0x43, 0x13, 0x3f, 0x0f, 0x16, 0xa8, 0x99, 0x68, 0xcc,
+    0x90, 0x20, 0xae, 0xe7, 0xc6, 0x07, 0x42, 0xf2, 0x01, 0x00, 0x00, 0x00,
+    0x18, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
+    0xa0, 0x00, 0x00, 0x00, 0xd4, 0x00, 0x00, 0x00, 0x49, 0x53, 0x47, 0x4e,
+    0x6c, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+    0x5c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x0f, 0x00, 0x00,
+    0x53, 0x56, 0x5f, 0x50, 0x6f, 0x73, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x00,
+    0x54, 0x45, 0x58, 0x43, 0x4f, 0x4f, 0x52, 0x44, 0x00, 0x43, 0x4f, 0x4c,
+    0x4f, 0x52, 0x00, 0xab, 0x4f, 0x53, 0x47, 0x4e, 0x2c, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x53, 0x56, 0x5f, 0x54,
+    0x61, 0x72, 0x67, 0x65, 0x74, 0x00, 0xab, 0xab, 0x53, 0x48, 0x44, 0x52,
+    0x3c, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+    0x6a, 0x08, 0x00, 0x01, 0x62, 0x10, 0x00, 0x03, 0xf2, 0x10, 0x10, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x03, 0xf2, 0x20, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x05, 0xf2, 0x20, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x46, 0x1e, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x3e, 0x00, 0x00, 0x01
+};
+
 /* Wait loop limit (avoid hanging win32k if host dies; DXMT first init takes ~0.5s) */
 #define VAG_RING_MAX_WAIT_LOOPS 50000000UL
 #define VAG_RING_NOTIFY_EVERY   64UL
@@ -125,6 +194,22 @@ static VOID WCount(VAG_NPT_WRITER *w, ULONG n)
 {
     WU32(w, n);
     WU32(w, 0UL);
+}
+
+static VOID WBlob(VAG_NPT_WRITER *w, const VOID *src, ULONG len)
+{
+    static const UCHAR zeros[4] = { 0, 0, 0, 0 };
+    ULONG padded = (len + 3UL) & ~3UL;
+    WBytes(w, src, len);
+    if (padded > len) WBytes(w, zeros, padded - len);
+}
+
+static VOID WriteU32LE(UCHAR *p, ULONG v)
+{
+    p[0] = (UCHAR)(v & 0xFFUL);
+    p[1] = (UCHAR)((v >> 8) & 0xFFUL);
+    p[2] = (UCHAR)((v >> 16) & 0xFFUL);
+    p[3] = (UCHAR)((v >> 24) & 0xFFUL);
 }
 
 static VOID WInit(VAG_NPT_WRITER *w, UCHAR *buf, ULONG cap,
@@ -453,6 +538,11 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
         if (r->rtvId)    VagNptCmdRelease(r, r->rtvId);
         if (r->stgTexId) VagNptCmdRelease(r, r->stgTexId);
         if (r->rtTexId)  VagNptCmdRelease(r, r->rtTexId);
+        if (r->vbId)     VagNptCmdRelease(r, r->vbId);
+        if (r->vsId)     VagNptCmdRelease(r, r->vsId);
+        if (r->psId)     VagNptCmdRelease(r, r->psId);
+        if (r->ilId)     VagNptCmdRelease(r, r->ilId);
+        if (r->rsId)     VagNptCmdRelease(r, r->rsId);
         if (r->devReady) {
             VagNptCmdRelease(r, r->ctxObjId);
             VagNptCmdRelease(r, r->devId);
@@ -492,6 +582,13 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
     r->rtTexId = 0;
     r->rtvId = 0;
     r->stgTexId = 0;
+    r->pipelineReady = FALSE;
+    r->rtValid = FALSE;
+    r->vbId = 0;
+    r->vsId = 0;
+    r->psId = 0;
+    r->ilId = 0;
+    r->rsId = 0;
     r->dead = TRUE;
 }
 
@@ -704,4 +801,284 @@ BOOL VagNptCmdMapReadTex2d(VAG_NPT_RING *r, ULONGLONG stgTexId,
     WFinish(&w);
     if (w.oom || w.pos != 80UL) return FALSE;
     return RingSync(r, unmapBuf, w.pos, unmapRep, sizeof(unmapRep));
+}
+
+/* ---- Minimal triangle pipeline ---- */
+
+static BOOL VagNptCmdCreateBuffer(VAG_NPT_RING *r, ULONG byteWidth, ULONG usage,
+                                  ULONG bindFlags, ULONG cpuAccess, ULONGLONG *outId)
+{
+    UCHAR buf[128];
+    VAG_NPT_WRITER w;
+    ULONGLONG id = AllocObjId(r);
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_DEV, 0),
+          VAG_NPT_CMD_FLAG_REPLY, r->devId);
+    WPtr(&w, 1);
+    WU32(&w, byteWidth);
+    WU32(&w, usage);
+    WU32(&w, bindFlags);
+    WU32(&w, cpuAccess);
+    WU32(&w, 0UL);
+    WU32(&w, 0UL);
+    WPtr(&w, 0);
+    WU64(&w, id);
+    if (!RingSyncHr(r, &w)) return FALSE;
+    *outId = id;
+    return TRUE;
+}
+
+static BOOL VagNptCmdCreateShader(VAG_NPT_RING *r, ULONG method,
+                                  const UCHAR *dxbc, ULONG len, ULONGLONG *outId)
+{
+    UCHAR buf[1024];
+    VAG_NPT_WRITER w;
+    ULONGLONG id = AllocObjId(r);
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_DEV, method),
+          VAG_NPT_CMD_FLAG_REPLY, r->devId);
+    WCount(&w, len);
+    WBlob(&w, dxbc, len);
+    WCount(&w, len);
+    WU64(&w, 0);
+    WU64(&w, id);
+    if (!RingSyncHr(r, &w)) return FALSE;
+    *outId = id;
+    return TRUE;
+}
+
+static BOOL VagNptCmdCreateInputLayout(VAG_NPT_RING *r, ULONGLONG *outId)
+{
+    UCHAR buf[1024];
+    VAG_NPT_WRITER w;
+    ULONGLONG id = AllocObjId(r);
+    static const char namePos[] = "POSITION";
+    static const char nameUv[]  = "TEXCOORD";
+    static const char nameCol[] = "COLOR";
+
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_DEV, 8),
+          VAG_NPT_CMD_FLAG_REPLY, r->devId);
+    WCount(&w, 3UL);
+
+    WCount(&w, (ULONG)sizeof(namePos));
+    WBlob(&w, namePos, (ULONG)sizeof(namePos));
+    WU32(&w, 0UL);
+    WU32(&w, VAG_DXGI_FORMAT_R32G32B32_FLOAT);
+    WU32(&w, 0UL);
+    WU32(&w, 0UL);
+    WU32(&w, 0UL);
+    WU32(&w, 0UL);
+
+    WCount(&w, (ULONG)sizeof(nameUv));
+    WBlob(&w, nameUv, (ULONG)sizeof(nameUv));
+    WU32(&w, 0UL);
+    WU32(&w, VAG_DXGI_FORMAT_R32G32_FLOAT);
+    WU32(&w, 0UL);
+    WU32(&w, 12UL);
+    WU32(&w, 0UL);
+    WU32(&w, 0UL);
+
+    WCount(&w, (ULONG)sizeof(nameCol));
+    WBlob(&w, nameCol, (ULONG)sizeof(nameCol));
+    WU32(&w, 0UL);
+    WU32(&w, VAG_DXGI_FORMAT_R32G32B32A32_FLOAT);
+    WU32(&w, 0UL);
+    WU32(&w, 20UL);
+    WU32(&w, 0UL);
+    WU32(&w, 0UL);
+
+    WU32(&w, 3UL); /* NumElements */
+    WCount(&w, (ULONG)sizeof(kVagDxbcVs4PosUvCol));
+    WBlob(&w, kVagDxbcVs4PosUvCol, (ULONG)sizeof(kVagDxbcVs4PosUvCol));
+    WCount(&w, (ULONG)sizeof(kVagDxbcVs4PosUvCol));
+    WU64(&w, id);
+    if (!RingSyncHr(r, &w)) return FALSE;
+    *outId = id;
+    return TRUE;
+}
+
+static BOOL VagNptCmdCreateRsState(VAG_NPT_RING *r, ULONGLONG *outId)
+{
+    UCHAR buf[128];
+    VAG_NPT_WRITER w;
+    ULONGLONG id = AllocObjId(r);
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_DEV, 19),
+          VAG_NPT_CMD_FLAG_REPLY, r->devId);
+    WPtr(&w, 1);
+    WU32(&w, VAG_D3D11_FILL_SOLID);
+    WU32(&w, VAG_D3D11_CULL_NONE);
+    WU32(&w, 0UL); /* FrontCounterClockwise */
+    WU32(&w, 0UL); /* DepthBias */
+    WU32(&w, 0UL); /* DepthBiasClamp (0.0f bits) */
+    WU32(&w, 0UL); /* SlopeScaledDepthBias (0.0f bits) */
+    WU32(&w, 1UL); /* DepthClipEnable */
+    WU32(&w, 0UL); /* ScissorEnable */
+    WU32(&w, 0UL); /* MultisampleEnable */
+    WU32(&w, 0UL); /* AntialiasedLineEnable */
+    WU64(&w, id);
+    if (!RingSyncHr(r, &w)) return FALSE;
+    *outId = id;
+    return TRUE;
+}
+
+BOOL VagNptCmdCreatePipeline(VAG_NPT_RING *r)
+{
+    if (!r || !r->open || !r->devReady) return FALSE;
+    if (r->pipelineReady) return TRUE;
+    if (!VagNptCmdCreateBuffer(r, 65536UL, VAG_D3D11_USAGE_DEFAULT,
+                               VAG_D3D11_BIND_VERTEX_BUFFER, 0UL, &r->vbId)) {
+        return FALSE;
+    }
+    if (!VagNptCmdCreateShader(r, 9UL, kVagDxbcVs4PosUvCol,
+                               (ULONG)sizeof(kVagDxbcVs4PosUvCol), &r->vsId)) {
+        return FALSE;
+    }
+    if (!VagNptCmdCreateShader(r, 12UL, kVagDxbcPs4Color,
+                               (ULONG)sizeof(kVagDxbcPs4Color), &r->psId)) {
+        return FALSE;
+    }
+    if (!VagNptCmdCreateInputLayout(r, &r->ilId)) return FALSE;
+    if (!VagNptCmdCreateRsState(r, &r->rsId)) return FALSE;
+    r->pipelineReady = TRUE;
+    return TRUE;
+}
+
+BOOL VagNptCmdUpdateBuffer(VAG_NPT_RING *r, ULONGLONG resId, ULONG dstOff,
+                           const VOID *data, ULONG bytes)
+{
+    static const UCHAR zeros[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    const UCHAR *src = (const UCHAR *)data;
+    ULONG off = 0;
+    if (!r || !r->open || !resId || !data || !bytes) return FALSE;
+    while (off < bytes) {
+        UCHAR hdr[80];
+        VAG_NPT_WRITER w;
+        ULONG chunk = bytes - off;
+        ULONG aligned;
+        if (chunk > 32768UL) chunk = 32768UL;
+        aligned = (chunk + 7UL) & ~7UL;
+        if (!RingReserve(r, 80UL + aligned)) return FALSE;
+        WInit(&w, hdr, sizeof(hdr), VAG_NPT_CMD_RESOURCE_UPDATE, 0, resId);
+        WU32(&w, 0UL);                      /* subresource */
+        WU32(&w, chunk);                    /* row_pitch */
+        WU32(&w, 0UL);                      /* depth_pitch */
+        WU32(&w, chunk);                    /* byte_size */
+        WU32(&w, 1UL);                      /* has_box */
+        WU32(&w, dstOff + off);             /* box_left */
+        WU32(&w, 0UL);                      /* box_top */
+        WU32(&w, 0UL);                      /* box_front */
+        WU32(&w, dstOff + off + chunk);     /* box_right */
+        WU32(&w, 1UL);                      /* box_bottom */
+        WU32(&w, 1UL);                      /* box_back */
+        WU32(&w, 0UL);                      /* copy_flags */
+        WU64(&w, r->ctxObjId);              /* context_id */
+        WFinish(&w);
+        if (w.oom || w.pos != 80UL) return FALSE;
+        WriteU32LE(hdr + 16, 80UL + aligned);
+        if (!RingWrite(r, hdr, 80UL)) return FALSE;
+        if (!RingWrite(r, src + off, chunk)) return FALSE;
+        if (aligned > chunk) {
+            if (!RingWrite(r, zeros, aligned - chunk)) return FALSE;
+        }
+        off += chunk;
+    }
+    return TRUE;
+}
+
+BOOL VagNptCmdIaSetIl(VAG_NPT_RING *r, ULONGLONG ilId)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 10),
+          0, r->ctxObjId);
+    WU64(&w, ilId);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdIaSetVb(VAG_NPT_RING *r, ULONG slot, ULONGLONG vbId,
+                      ULONG stride, ULONG offset)
+{
+    UCHAR buf[128];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 11),
+          0, r->ctxObjId);
+    WU32(&w, slot);
+    WU32(&w, 1UL);
+    WCount(&w, 1UL);
+    WU64(&w, vbId);
+    WCount(&w, 1UL);
+    WU32(&w, stride);
+    WCount(&w, 1UL);
+    WU32(&w, offset);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdIaSetTopology(VAG_NPT_RING *r, ULONG topology)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 17),
+          0, r->ctxObjId);
+    WU32(&w, topology);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdVsSetShader(VAG_NPT_RING *r, ULONGLONG vsId)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 4),
+          0, r->ctxObjId);
+    WU64(&w, vsId);
+    WCount(&w, 0UL);
+    WU32(&w, 0UL);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdPsSetShader(VAG_NPT_RING *r, ULONGLONG psId)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 2),
+          0, r->ctxObjId);
+    WU64(&w, psId);
+    WCount(&w, 0UL);
+    WU32(&w, 0UL);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdRsSetState(VAG_NPT_RING *r, ULONGLONG rsId)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 36),
+          0, r->ctxObjId);
+    WU64(&w, rsId);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdRsSetViewport(VAG_NPT_RING *r, ULONG x, ULONG y, ULONG w_px, ULONG h_px)
+{
+    UCHAR buf[128];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 37),
+          0, r->ctxObjId);
+    WU32(&w, 1UL);
+    WCount(&w, 1UL);
+    WU32(&w, VagUIntToFloatBits(x));
+    WU32(&w, VagUIntToFloatBits(y));
+    WU32(&w, VagUIntToFloatBits(w_px));
+    WU32(&w, VagUIntToFloatBits(h_px));
+    WU32(&w, 0UL);          /* MinDepth 0.0f */
+    WU32(&w, 0x3F800000UL); /* MaxDepth 1.0f */
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdDraw(VAG_NPT_RING *r, ULONG vertexCount, ULONG startVertex)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 6),
+          0, r->ctxObjId);
+    WU32(&w, vertexCount);
+    WU32(&w, startVertex);
+    return RingAsync(r, &w);
 }

@@ -14,6 +14,9 @@
 #ifndef VAG_METAL_CLEAR
 #define VAG_METAL_CLEAR 1
 #endif
+#ifndef VAG_METAL_DRAW
+#define VAG_METAL_DRAW 1
+#endif
 
 
 typedef struct {
@@ -802,6 +805,7 @@ static BOOL VagMetalEnsureTarget(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
         return TRUE;
     }
 
+    r->rtValid = FALSE;
     if (r->rtvId)    { VagNptCmdRelease(r, r->rtvId);    r->rtvId = 0; }
     if (r->stgTexId) { VagNptCmdRelease(r, r->stgTexId); r->stgTexId = 0; }
     if (r->rtTexId)  { VagNptCmdRelease(r, r->rtTexId);  r->rtTexId = 0; }
@@ -874,7 +878,193 @@ static BOOL VagMetalClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
         return FALSE;
     }
 
+    r->rtValid = TRUE;
     ++r->metalClearOk;
+    return TRUE;
+}
+
+static BOOL VagMetalEnsurePipeline(VAG_D3D_CTX *ctx)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    if (!r->devReady) return FALSE;
+    if (r->pipelineReady) return TRUE;
+    if (!VagNptCmdCreatePipeline(r)) {
+        VagNptRingClose(r);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* ---- Zero-float TLVERTEX (XYZRHW+DIFFUSE) -> clip-space VTX4 ---- */
+typedef struct {
+    ULONG x, y, z;
+    ULONG u, v;
+    ULONG r, g, b, a;
+} VAG_VTX4;
+
+static LONG VagFloatBitsToFixedQ16(ULONG bits)
+{
+    ULONG sign, exp, mant;
+    LONG shift;
+    ULONG fixed;
+
+    exp = (bits >> 23) & 0xFFUL;
+    if (exp == 0) return 0; /* zero / denormal */
+    sign = bits & 0x80000000UL;
+    mant = (bits & 0x007FFFFFUL) | 0x00800000UL;
+    shift = (LONG)exp - 134; /* value * 2^16 = mant * 2^(exp-134) */
+    if (shift > 7) {
+        return sign ? (LONG)0x80000000UL : 0x7FFFFFFFL;
+    }
+    if (shift >= 0) {
+        fixed = mant << shift;
+    } else {
+        if (-shift >= 32) fixed = 0;
+        else fixed = mant >> (-shift);
+    }
+    return sign ? -(LONG)fixed : (LONG)fixed;
+}
+
+static ULONG VagFixedQ16ToFloatBits(LONG v)
+{
+    ULONG sign = 0;
+    ULONG mag;
+    ULONG k, exp, mant;
+
+    if (v == 0) return 0;
+    if (v < 0) {
+        sign = 0x80000000UL;
+        mag = (ULONG)(-(v + 1)) + 1UL;
+    } else {
+        mag = (ULONG)v;
+    }
+    k = 0;
+    while ((mag >> (k + 1)) != 0) ++k;
+    exp = k + 127UL - 16UL;
+    if (k <= 23UL) mant = (mag << (23UL - k)) & 0x007FFFFFUL;
+    else mant = (mag >> (k - 23UL)) & 0x007FFFFFUL;
+    return sign | (exp << 23) | mant;
+}
+
+static ULONG VagClipXFromFixed(LONG xFixed, ULONG width)
+{
+    LONG ratio;
+    if (!width) return 0;
+    ratio = xFixed / (LONG)width;
+    if (ratio > 131072L) ratio = 131072L;
+    if (ratio < -131072L) ratio = -131072L;
+    return VagFixedQ16ToFloatBits((ratio << 1) - 65536L);
+}
+
+static ULONG VagClipYFromFixed(LONG yFixed, ULONG height)
+{
+    LONG ratio;
+    if (!height) return 0;
+    ratio = yFixed / (LONG)height;
+    if (ratio > 131072L) ratio = 131072L;
+    if (ratio < -131072L) ratio = -131072L;
+    return VagFixedQ16ToFloatBits(65536L - (ratio << 1));
+}
+
+static VOID VagMetalConvertVertex(VAG_VTX4 *out, const VAG_VTX_RHWD *in,
+                                  ULONG w, ULONG h)
+{
+    LONG xf = VagFloatBitsToFixedQ16(in->x);
+    LONG yf = VagFloatBitsToFixedQ16(in->y);
+    ULONG z = in->z;
+    out->x = VagClipXFromFixed(xf, w);
+    out->y = VagClipYFromFixed(yf, h);
+    if (z & 0x80000000UL) z = 0UL;
+    if (z > 0x3F800000UL) z = 0x3F800000UL;
+    out->z = z;
+    out->u = 0UL;
+    out->v = 0UL;
+#ifdef VAG_METAL_SMOKING_GUN_TRI_COLOR
+    {
+        DWORD tc = VAG_METAL_SMOKING_GUN_TRI_COLOR;
+        out->r = VagByteToFloatBits((tc >> 16) & 0xFFUL);
+        out->g = VagByteToFloatBits((tc >> 8)  & 0xFFUL);
+        out->b = VagByteToFloatBits( tc        & 0xFFUL);
+        out->a = VagByteToFloatBits((tc >> 24) & 0xFFUL);
+    }
+#else
+    out->r = VagByteToFloatBits((in->color >> 16) & 0xFFUL);
+    out->g = VagByteToFloatBits((in->color >> 8)  & 0xFFUL);
+    out->b = VagByteToFloatBits( in->color        & 0xFFUL);
+    out->a = VagByteToFloatBits((in->color >> 24) & 0xFFUL);
+#endif
+}
+
+#define VAG_METAL_TRIS_PER_BATCH 8UL
+
+static BOOL VagMetalDrawTriangles(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
+                                  const UCHAR *vb, ULONG primCount, ULONG stride)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    ULONG done = 0;
+
+    if (!rt || !vb || !primCount || !stride || rt->bpp != 32 ||
+        rt->fpVidMem < 0x10000UL || !rt->width || !rt->height ||
+        rt->pitch < (LONG)(rt->width * 4UL)) {
+        return FALSE;
+    }
+    if (!r->rtValid) return FALSE;
+    if (!VagMetalEnsureDevice(ctx, rt->width, rt->height)) {
+        ++r->metalTriFallback;
+        return FALSE;
+    }
+    if (!VagMetalEnsureTarget(ctx, rt)) {
+        VagNptRingClose(r);
+        ++r->metalTriFallback;
+        return FALSE;
+    }
+    if (!r->rtValid) return FALSE;
+    if (!VagMetalEnsurePipeline(ctx)) {
+        ++r->metalTriFallback;
+        return FALSE;
+    }
+
+    while (done < primCount) {
+        ULONG batch = primCount - done;
+        ULONG i, vcount, bytes;
+        VAG_VTX4 verts[VAG_METAL_TRIS_PER_BATCH * 3UL];
+        const UCHAR *src;
+
+        if (batch > VAG_METAL_TRIS_PER_BATCH) batch = VAG_METAL_TRIS_PER_BATCH;
+        vcount = batch * 3UL;
+        src = vb + done * 3UL * stride;
+        for (i = 0; i < vcount; ++i) {
+            VagMetalConvertVertex(&verts[i],
+                                  (const VAG_VTX_RHWD *)(src + i * stride),
+                                  rt->width, rt->height);
+        }
+        bytes = vcount * (ULONG)sizeof(VAG_VTX4);
+        if (!VagNptCmdUpdateBuffer(r, r->vbId, 0UL, (const VOID *)verts, bytes) ||
+            !VagNptCmdOmSetRt(r, r->rtvId, 0) ||
+            !VagNptCmdRsSetState(r, r->rsId) ||
+            !VagNptCmdRsSetViewport(r, 0UL, 0UL, rt->width, rt->height) ||
+            !VagNptCmdIaSetIl(r, r->ilId) ||
+            !VagNptCmdIaSetVb(r, 0UL, r->vbId, (ULONG)sizeof(VAG_VTX4), 0UL) ||
+            !VagNptCmdIaSetTopology(r, VAG_D3D11_PRIMITIVE_TRIANGLELIST) ||
+            !VagNptCmdVsSetShader(r, r->vsId) ||
+            !VagNptCmdPsSetShader(r, r->psId) ||
+            !VagNptCmdDraw(r, vcount, 0UL)) {
+            VagNptRingClose(r);
+            ++r->metalTriFallback;
+            return FALSE;
+        }
+        done += batch;
+    }
+
+    if (!VagNptCmdCopyResource(r, r->stgTexId, r->rtTexId) ||
+        !VagNptCmdFlush(r) ||
+        !VagNptCmdMapReadTex2d(r, r->stgTexId, rt->width, rt->height,
+                               (PUCHAR)rt->fpVidMem, rt->pitch)) {
+        VagNptRingClose(r);
+        ++r->metalTriFallback;
+        return FALSE;
+    }
+    ++r->metalTriOk;
     return TRUE;
 }
 #endif
@@ -994,14 +1184,16 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
         case VAG_DP2OP_CLEAR:
             {
                 VAG_DP2CLEAR *cl = (VAG_DP2CLEAR *)(cmdBase + pos);
+                BOOL metalOk = FALSE;
                 advance = 16 + cnt * sizeof(RECT);
                 if (pos + advance <= end && (cl->dwFlags & 1 /* D3DCLEAR_TARGET */)) {
                     VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->rtHandle);
 #if VAG_METAL_CLEAR
-                    if (!VagMetalClear(ctx, rt, cl->dwColor, cl->Rects, cnt))
+                    metalOk = VagMetalClear(ctx, rt, cl->dwColor, cl->Rects, cnt);
 #endif
-                    {
+                    if (!metalOk) {
                         ClearSurfaceColor(rt, cl->dwColor, cl->Rects, cnt);
+                        ctx->nptRing.rtValid = FALSE;
                     }
                 }
             }
@@ -1101,11 +1293,18 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                             vb = (UCHAR *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset + vStart * ctx->vbStride;
                         if (vb) {
                             ULONG t;
-                            for (t = 0; t < primCount; ++t) {
-                                VAG_VTX_RHWD *v0 = (VAG_VTX_RHWD *)(vb + (t * 3 + 0) * ctx->vbStride);
-                                VAG_VTX_RHWD *v1 = (VAG_VTX_RHWD *)(vb + (t * 3 + 1) * ctx->vbStride);
-                                VAG_VTX_RHWD *v2 = (VAG_VTX_RHWD *)(vb + (t * 3 + 2) * ctx->vbStride);
-                                RasterTri32(rt, v0, v1, v2);
+                            BOOL metalOk = FALSE;
+#if VAG_METAL_CLEAR && VAG_METAL_DRAW
+                            metalOk = VagMetalDrawTriangles(ctx, rt, vb, primCount, ctx->vbStride);
+#endif
+                            if (!metalOk) {
+                                for (t = 0; t < primCount; ++t) {
+                                    VAG_VTX_RHWD *v0 = (VAG_VTX_RHWD *)(vb + (t * 3 + 0) * ctx->vbStride);
+                                    VAG_VTX_RHWD *v1 = (VAG_VTX_RHWD *)(vb + (t * 3 + 1) * ctx->vbStride);
+                                    VAG_VTX_RHWD *v2 = (VAG_VTX_RHWD *)(vb + (t * 3 + 2) * ctx->vbStride);
+                                    RasterTri32(rt, v0, v1, v2);
+                                }
+                                ctx->nptRing.rtValid = FALSE;
                             }
                         }
                     }
@@ -1132,11 +1331,18 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                             vb = (UCHAR *)d->lpDDVertex->lpGbl->fpVidMem + d->dwVertexOffset + firstVtxOff;
                         if (vb) {
                         ULONG t;
-                        for (t = 0; t < primCount; ++t) {
-                            VAG_VTX_RHWD *v0 = (VAG_VTX_RHWD *)(vb + (t * 3 + 0) * ctx->vbStride);
-                            VAG_VTX_RHWD *v1 = (VAG_VTX_RHWD *)(vb + (t * 3 + 1) * ctx->vbStride);
-                            VAG_VTX_RHWD *v2 = (VAG_VTX_RHWD *)(vb + (t * 3 + 2) * ctx->vbStride);
-                            RasterTri32(rt, v0, v1, v2);
+                        BOOL metalOk = FALSE;
+#if VAG_METAL_CLEAR && VAG_METAL_DRAW
+                        metalOk = VagMetalDrawTriangles(ctx, rt, vb, primCount, ctx->vbStride);
+#endif
+                        if (!metalOk) {
+                            for (t = 0; t < primCount; ++t) {
+                                VAG_VTX_RHWD *v0 = (VAG_VTX_RHWD *)(vb + (t * 3 + 0) * ctx->vbStride);
+                                VAG_VTX_RHWD *v1 = (VAG_VTX_RHWD *)(vb + (t * 3 + 1) * ctx->vbStride);
+                                VAG_VTX_RHWD *v2 = (VAG_VTX_RHWD *)(vb + (t * 3 + 2) * ctx->vbStride);
+                                RasterTri32(rt, v0, v1, v2);
+                            }
+                            ctx->nptRing.rtValid = FALSE;
                         }
                         }
                     }

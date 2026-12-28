@@ -8,6 +8,7 @@
 #include <ddrawint.h>
 #include <d3dnthal.h>
 #include <ntddvdeo.h>
+#include "vagkernelnpt.h"
 
 
 typedef struct {
@@ -95,10 +96,22 @@ typedef struct {
     DWORD ibBase;
     DWORD fvf;
     ULONG neptuneCtxId;
+    HANDLE miniport;
 } VAG_D3D_CTX;
+
+static BOOL VagNptCall(HANDLE miniport, VAG_NPT_REQ *req)
+{
+    DWORD returned = 0;
+    if (!miniport || !req) return FALSE;
+    return EngDeviceIoControl(miniport, VAG_NPT_VIDEO_IOCTL,
+                              req, sizeof(*req),
+                              req, sizeof(*req),
+                              &returned) == 0;
+}
 
 static VAG_SURF_ENTRY g_surfaces[VAG_MAX_SURFACES];
 static VAG_D3D_CTX g_contexts[VAG_MAX_D3D_CTX];
+static HANDLE g_ddMiniport;
 
 static VAG_SURF_ENTRY *FindSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
 {
@@ -645,6 +658,22 @@ static DWORD APIENTRY VagD3D_ContextCreate(LPD3DNTHAL_CONTEXTCREATEDATA d)
             ZeroBytes(ctx, sizeof(*ctx));
             ctx->active = TRUE;
             ctx->ddlcl = d->lpDDLcl;
+            {
+                HANDLE mp = (d->lpDDLcl && d->lpDDLcl->lpGbl && d->lpDDLcl->lpGbl->dhpdev)
+                    ? ((VAG_PDEV_DD *)d->lpDDLcl->lpGbl->dhpdev)->miniport
+                    : g_ddMiniport;
+                if (mp) {
+                    VAG_NPT_REQ req;
+                    ZeroBytes(&req, sizeof(req));
+                    req.op = VAG_NPT_OP_CTX_CREATE;
+                    req.name[0] = 'v'; req.name[1] = 'a'; req.name[2] = 'g';
+                    req.name[3] = 'd'; req.name[4] = 'd';
+                    ctx->miniport = mp;
+                    if (VagNptCall(mp, &req) && req.ctxId) {
+                        ctx->neptuneCtxId = req.ctxId;
+                    }
+                }
+            }
             if (d->lpDDSLcl && d->lpDDSLcl->lpSurfMore) {
                 ctx->rtHandle = d->lpDDSLcl->lpSurfMore->dwSurfaceHandle;
             }
@@ -665,8 +694,17 @@ static DWORD APIENTRY VagD3D_ContextDestroy(LPD3DNTHAL_CONTEXTDESTROYDATA d)
 {
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
     if (d->dwhContext >= 1 && d->dwhContext <= VAG_MAX_D3D_CTX) {
-        g_contexts[d->dwhContext - 1].active = FALSE;
-        g_contexts[d->dwhContext - 1].neptuneCtxId = 0;
+        VAG_D3D_CTX *ctx = &g_contexts[d->dwhContext - 1];
+        if (ctx->neptuneCtxId && ctx->miniport) {
+            VAG_NPT_REQ req;
+            ZeroBytes(&req, sizeof(req));
+            req.op = VAG_NPT_OP_CTX_DESTROY;
+            req.ctxId = ctx->neptuneCtxId;
+            (VOID)VagNptCall(ctx->miniport, &req);
+        }
+        ctx->active = FALSE;
+        ctx->neptuneCtxId = 0;
+        ctx->miniport = NULL;
         d->ddrval = DD_OK;
     } else {
         d->ddrval = DDERR_INVALIDPARAMS;
@@ -1475,7 +1513,7 @@ BOOL APIENTRY VagEnableDirectDraw(DHPDEV dhpdev,
                                   DD_SURFACECALLBACKS *pSurfaceCallBacks,
                                   DD_PALETTECALLBACKS *pPaletteCallBacks)
 {
-    UNREFERENCED_PARAMETER(dhpdev);
+    if (dhpdev) g_ddMiniport = ((VAG_PDEV_DD *)dhpdev)->miniport;
     if (pCallBacks) {
         pCallBacks->dwSize = sizeof(*pCallBacks);
         pCallBacks->dwFlags = DDHAL_CB32_CANCREATESURFACE |
@@ -1516,4 +1554,5 @@ BOOL APIENTRY VagEnableDirectDraw(DHPDEV dhpdev,
 VOID APIENTRY VagDisableDirectDraw(DHPDEV dhpdev)
 {
     UNREFERENCED_PARAMETER(dhpdev);
+    g_ddMiniport = NULL;
 }

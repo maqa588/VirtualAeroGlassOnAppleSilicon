@@ -5,6 +5,7 @@
 #include <ntifs.h>
 #include "xpnpt_ioctl.h"
 #include "vagcursor.h"
+#include "vagkernelnpt.h"
 
 #define GPU_FEATURES       0x19UL /* VIRGL | RESOURCE_BLOB | CONTEXT_INIT */
 #define NEPTUNE_ID         7UL
@@ -151,6 +152,15 @@ typedef struct _DEVICE {
     ULONG nextCtxId;
     ULONG nextResId;
     BLOB_ENTRY blobs[XPNPT_MAX_BLOBS];
+    struct {
+        BOOLEAN used;
+        ULONG ctxId;
+        ULONG resId;
+        ULONG offset;
+        ULONG size;
+        ULONG alignedSize;
+        PUCHAR kva;
+    } kblobs[VAG_NPT_MAX_KBLOBS];
 } DEVICE;
 
 typedef struct _CTRL_DEVICE {
@@ -164,6 +174,9 @@ typedef struct _CTRL_DEVICE {
 static PDEVICE_OBJECT cursorEndpoint;
 static DEVICE *cursorOwner;
 static KMUTEX cursorEndpointLock;
+static PDEVICE_OBJECT nptKernelEndpoint;
+static DEVICE *nptKernelOwner;
+static KMUTEX nptKernelEndpointLock;
 
 #define READ16(p, offset) READ_REGISTER_USHORT((PUSHORT)((p) + (offset)))
 #define READ32(p, offset) READ_REGISTER_ULONG((PULONG)((p) + (offset)))
@@ -510,6 +523,16 @@ static BOOLEAN AllocBar4Offset(DEVICE *dev, ULONG alignedSize, ULONG *outOffset)
             }
         }
         if (!overlap) {
+            for (i = 0; i < VAG_NPT_MAX_KBLOBS; ++i) {
+                if (!dev->kblobs[i].used || !dev->kblobs[i].alignedSize) continue;
+                if (cand < dev->kblobs[i].offset + dev->kblobs[i].alignedSize &&
+                    cand + alignedSize > dev->kblobs[i].offset) {
+                    overlap = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!overlap) {
             *outOffset = cand;
             return TRUE;
         }
@@ -682,6 +705,8 @@ static BOOLEAN MapPciBars(DEVICE *dev, PUCHAR pci,
     return dev->common && dev->config && dev->notify && dev->hostmem.QuadPart != 0;
 }
 
+static VOID DestroyKBlobAt(DEVICE *dev, ULONG idx);
+
 static VOID TeardownHardwareLocked(DEVICE *dev)
 {
     UNICODE_STRING symLink;
@@ -690,6 +715,12 @@ static VOID TeardownHardwareLocked(DEVICE *dev)
     dev->cursorHasShape = FALSE;
     dev->cursorVisible = FALSE;
     DestroySessionLocked(dev);
+    {
+        ULONG ki;
+        for (ki = 0; ki < VAG_NPT_MAX_KBLOBS; ++ki) {
+            if (dev->kblobs[ki].used) DestroyKBlobAt(dev, ki);
+        }
+    }
     dev->ownerFile = NULL;
 
     if (dev->symLinkCreated) {
@@ -845,6 +876,11 @@ static NTSTATUS StartHardware(DEVICE *dev, PIO_STACK_LOCATION stack)
         if (!cursorOwner) cursorOwner = dev;
         KeReleaseMutex(&cursorEndpointLock, FALSE);
     }
+    if (nptKernelEndpoint) {
+        KeWaitForSingleObject(&nptKernelEndpointLock, Executive, KernelMode, FALSE, NULL);
+        if (!nptKernelOwner) nptKernelOwner = dev;
+        KeReleaseMutex(&nptKernelEndpointLock, FALSE);
+    }
     return STATUS_SUCCESS;
 
 fail:
@@ -915,6 +951,262 @@ static VOID DisconnectCursor(DEVICE *dev)
     KeWaitForSingleObject(&cursorEndpointLock, Executive, KernelMode, FALSE, NULL);
     if (cursorOwner == dev) cursorOwner = NULL;
     KeReleaseMutex(&cursorEndpointLock, FALSE);
+    KeWaitForSingleObject(&nptKernelEndpointLock, Executive, KernelMode, FALSE, NULL);
+    if (nptKernelOwner == dev) nptKernelOwner = NULL;
+    KeReleaseMutex(&nptKernelEndpointLock, FALSE);
+}
+
+static VOID DestroyKBlobAt(DEVICE *dev, ULONG idx)
+{
+    ULONG resId, ctxId;
+    ULONG *d;
+    if (!dev->kblobs[idx].used) return;
+    resId = dev->kblobs[idx].resId;
+    ctxId = dev->kblobs[idx].ctxId;
+    if (dev->kblobs[idx].kva) {
+        MmUnmapIoSpace(dev->kblobs[idx].kva, dev->kblobs[idx].size);
+        dev->kblobs[idx].kva = NULL;
+    }
+    if (dev->queue && !dev->queueDead && ctxId) {
+        d = dev->queue->request.data;
+        d[0] = resId;
+        d[1] = 0;
+        (VOID)SendCmd(dev, CMD_RES_UNMAPBLOB, ctxId, 32, RESP_OK, 24);
+        d[0] = resId;
+        d[1] = 0;
+        (VOID)SendCmd(dev, CMD_RES_UNREF, ctxId, 32, RESP_OK, 24);
+    }
+    RtlZeroMemory(&dev->kblobs[idx], sizeof(dev->kblobs[idx]));
+}
+
+static NTSTATUS DispatchKernelNpt(PIRP irp, PIO_STACK_LOCATION stack)
+{
+    DEVICE *dev;
+    PVOID buf = irp->AssociatedIrp.SystemBuffer;
+    ULONG inLen = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    ULONG_PTR info = 0;
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    ULONG op;
+
+    if (irp->RequestorMode != KernelMode) {
+        irp->IoStatus.Status = STATUS_ACCESS_DENIED;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_ACCESS_DENIED;
+    }
+    if (stack->Parameters.DeviceIoControl.IoControlCode != VAG_NPT_KERNEL_IOCTL ||
+        !buf || inLen < sizeof(ULONG)) {
+        irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    op = *(ULONG *)buf;
+    KeWaitForSingleObject(&nptKernelEndpointLock, Executive, KernelMode, FALSE, NULL);
+    dev = nptKernelOwner;
+    if (!dev) {
+        KeReleaseMutex(&nptKernelEndpointLock, FALSE);
+        irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    KeWaitForSingleObject(&dev->lock, Executive, KernelMode, FALSE, NULL);
+    if (!dev->ready || dev->queueDead) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto out;
+    }
+
+    switch (op) {
+    case VAG_NPT_OP_PING: {
+        VAG_NPT_REQ *req = (VAG_NPT_REQ *)buf;
+        if (inLen < sizeof(VAG_NPT_REQ) || outLen < sizeof(VAG_NPT_REQ)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        req->wire = dev->wire;
+        req->caps = dev->caps;
+        req->hostmemSize = dev->hostmemSize;
+        req->status = 0;
+        info = sizeof(VAG_NPT_REQ);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case VAG_NPT_OP_CTX_CREATE: {
+        VAG_NPT_REQ *req = (VAG_NPT_REQ *)buf;
+        char nameCopy[32];
+        ULONG nameLen = 0, ctxId;
+        ULONG *d;
+        if (inLen < sizeof(VAG_NPT_REQ) || outLen < sizeof(VAG_NPT_REQ)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        RtlCopyMemory(nameCopy, req->name, sizeof(nameCopy));
+        nameCopy[31] = '\0';
+        while (nameLen < 31 && nameCopy[nameLen]) ++nameLen;
+        if (!nameLen) {
+            RtlCopyMemory(nameCopy, "vagdd", 5);
+            nameLen = 5;
+        }
+        ctxId = dev->nextCtxId++;
+        if (!ctxId) ctxId = dev->nextCtxId++;
+        d = dev->queue->request.data;
+        RtlZeroMemory(d, 72);
+        d[0] = nameLen;
+        d[1] = NEPTUNE_ID;
+        RtlCopyMemory(&d[2], nameCopy, nameLen);
+        if (!SendCmd(dev, CMD_CTX_CREATE, ctxId, 96, RESP_OK, 24)) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        req->ctxId = ctxId;
+        req->status = 0;
+        info = sizeof(VAG_NPT_REQ);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case VAG_NPT_OP_CTX_DESTROY: {
+        VAG_NPT_REQ *req = (VAG_NPT_REQ *)buf;
+        ULONG i;
+        if (inLen < sizeof(VAG_NPT_REQ)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        for (i = 0; i < VAG_NPT_MAX_KBLOBS; ++i) {
+            if (dev->kblobs[i].used && dev->kblobs[i].ctxId == req->ctxId)
+                DestroyKBlobAt(dev, i);
+        }
+        if (req->ctxId && dev->queue && !dev->queueDead)
+            (VOID)SendCmd(dev, CMD_CTX_DESTROY, req->ctxId, 24, RESP_OK, 24);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case VAG_NPT_OP_SUBMIT_3D: {
+        VAG_NPT_SUBMIT_REQ *req = (VAG_NPT_SUBMIT_REQ *)buf;
+        ULONG *d;
+        if (inLen < 16 || req->bytes < 4 || req->bytes > VAG_NPT_MAX_SUBMIT_BYTES ||
+            (req->bytes & 3) || inLen < 16 + req->bytes || !req->ctxId) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        d = dev->queue->request.data;
+        d[0] = req->bytes;
+        d[1] = 0;
+        RtlCopyMemory(d + 2, req->data, req->bytes);
+        if (!SendCmd(dev, CMD_SUBMIT_3D, req->ctxId, 32 + req->bytes, RESP_OK, 24)) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case VAG_NPT_OP_KBLOB_CREATE: {
+        VAG_NPT_REQ *req = (VAG_NPT_REQ *)buf;
+        ULONG i, slot = VAG_NPT_MAX_KBLOBS, alignedSize, offset, resId;
+        ULONG *d;
+        PHYSICAL_ADDRESS phys;
+        PUCHAR kva;
+        if (inLen < sizeof(VAG_NPT_REQ) || outLen < sizeof(VAG_NPT_REQ)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (!req->ctxId || !req->size || req->size > XPNPT_MAX_BLOB_BYTES ||
+            (req->size & (XPNPT_PAGE_SIZE - 1))) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        for (i = 0; i < VAG_NPT_MAX_KBLOBS; ++i) {
+            if (!dev->kblobs[i].used) { slot = i; break; }
+        }
+        if (slot == VAG_NPT_MAX_KBLOBS) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        alignedSize = (req->size + XPNPT_BLOB_ALIGN - 1UL) & ~(XPNPT_BLOB_ALIGN - 1UL);
+        if (alignedSize < req->size || !AllocBar4Offset(dev, alignedSize, &offset)) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        resId = dev->nextResId++;
+        if (!resId) resId = dev->nextResId++;
+        d = dev->queue->request.data;
+        RtlZeroMemory(d, 64);
+        d[0] = resId;
+        d[1] = 2; /* VIRTIO_GPU_BLOB_MEM_HOST3D */
+        d[2] = 1; /* VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE */
+        d[6] = req->size;
+        if (!SendCmd(dev, CMD_RES_CREATEBLOB, req->ctxId, 56, RESP_OK, 24)) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        RtlZeroMemory(d, 64);
+        d[0] = resId;
+        d[1] = 0;
+        d[2] = offset;
+        d[3] = 0;
+        if (!SendCmd(dev, CMD_RES_MAPBLOB, req->ctxId, 40, RESP_MAP_INFO, 32)) {
+            d[0] = resId;
+            d[1] = 0;
+            (VOID)SendCmd(dev, CMD_RES_UNREF, req->ctxId, 32, RESP_OK, 24);
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+        phys.QuadPart = dev->hostmem.QuadPart + offset;
+        kva = MmMapIoSpace(phys, req->size, MmNonCached);
+        if (!kva) {
+            d[0] = resId; d[1] = 0;
+            (VOID)SendCmd(dev, CMD_RES_UNMAPBLOB, req->ctxId, 32, RESP_OK, 24);
+            d[0] = resId; d[1] = 0;
+            (VOID)SendCmd(dev, CMD_RES_UNREF, req->ctxId, 32, RESP_OK, 24);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        dev->kblobs[slot].used = TRUE;
+        dev->kblobs[slot].ctxId = req->ctxId;
+        dev->kblobs[slot].resId = resId;
+        dev->kblobs[slot].offset = offset;
+        dev->kblobs[slot].size = req->size;
+        dev->kblobs[slot].alignedSize = alignedSize;
+        dev->kblobs[slot].kva = kva;
+        req->resId = resId;
+        req->kvaLo = (ULONG)(ULONG_PTR)kva;
+        req->kvaHi = 0;
+        req->status = 0;
+        info = sizeof(VAG_NPT_REQ);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case VAG_NPT_OP_KBLOB_DESTROY: {
+        VAG_NPT_REQ *req = (VAG_NPT_REQ *)buf;
+        ULONG i;
+        if (inLen < sizeof(VAG_NPT_REQ)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        status = STATUS_NOT_FOUND;
+        for (i = 0; i < VAG_NPT_MAX_KBLOBS; ++i) {
+            if (dev->kblobs[i].used && dev->kblobs[i].resId == req->resId) {
+                DestroyKBlobAt(dev, i);
+                status = STATUS_SUCCESS;
+                break;
+            }
+        }
+        break;
+    }
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+out:
+    KeReleaseMutex(&dev->lock, FALSE);
+    KeReleaseMutex(&nptKernelEndpointLock, FALSE);
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = info;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
 }
 
 static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
@@ -924,7 +1216,7 @@ static NTSTATUS HandleCreate(PDEVICE_OBJECT device, PIRP irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     NTSTATUS status;
 
-    if (device == cursorEndpoint) {
+    if (device == cursorEndpoint || device == nptKernelEndpoint) {
         return FinishCursorRequest(irp, irp->RequestorMode == KernelMode ?
                                    STATUS_SUCCESS : STATUS_ACCESS_DENIED);
     }
@@ -954,7 +1246,8 @@ static NTSTATUS HandleCleanup(PDEVICE_OBJECT device, PIRP irp)
     DEVICE *dev;
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
 
-    if (device == cursorEndpoint) return FinishCursorRequest(irp, STATUS_SUCCESS);
+    if (device == cursorEndpoint || device == nptKernelEndpoint)
+        return FinishCursorRequest(irp, STATUS_SUCCESS);
     if (!*isCtrl) return Forward(device, irp);
     dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
@@ -1096,6 +1389,7 @@ static NTSTATUS HandleDeviceControl(PDEVICE_OBJECT device, PIRP irp)
     ULONG_PTR info = 0;
 
     if (device == cursorEndpoint) return DispatchCursor(irp, stack);
+    if (device == nptKernelEndpoint) return DispatchKernelNpt(irp, stack);
     if (!*isCtrl) return Forward(device, irp);
     dev = ((CTRL_DEVICE *)device->DeviceExtension)->owner;
 
@@ -1473,6 +1767,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
 static VOID Unload(PDRIVER_OBJECT driver)
 {
     UNREFERENCED_PARAMETER(driver);
+    if (nptKernelEndpoint) IoDeleteDevice(nptKernelEndpoint);
     if (cursorEndpoint) IoDeleteDevice(cursorEndpoint);
 }
 
@@ -1492,12 +1787,20 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path)
     driver->DriverExtension->AddDevice = AddDevice;
     driver->DriverUnload = Unload;
     KeInitializeMutex(&cursorEndpointLock, 0);
+    KeInitializeMutex(&nptKernelEndpointLock, 0);
     RtlInitUnicodeString(&name, VAG_CURSOR_DEVICE);
     if (NT_SUCCESS(IoCreateDevice(driver, sizeof(BOOLEAN), &name, FILE_DEVICE_UNKNOWN,
                                   FILE_DEVICE_SECURE_OPEN, FALSE, &cursorEndpoint))) {
         *(BOOLEAN *)cursorEndpoint->DeviceExtension = TRUE;
         cursorEndpoint->Flags |= DO_BUFFERED_IO;
         cursorEndpoint->Flags &= ~DO_DEVICE_INITIALIZING;
+    }
+    RtlInitUnicodeString(&name, VAG_NPT_DEVICE);
+    if (NT_SUCCESS(IoCreateDevice(driver, sizeof(BOOLEAN), &name, FILE_DEVICE_UNKNOWN,
+                                  FILE_DEVICE_SECURE_OPEN, FALSE, &nptKernelEndpoint))) {
+        *(BOOLEAN *)nptKernelEndpoint->DeviceExtension = TRUE;
+        nptKernelEndpoint->Flags |= DO_BUFFERED_IO;
+        nptKernelEndpoint->Flags &= ~DO_DEVICE_INITIALIZING;
     }
     return STATUS_SUCCESS;
 }

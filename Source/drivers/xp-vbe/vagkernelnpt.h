@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: MIT
+ * Kernel-mode Neptune bridge between vagdisp.dll -> vagvbe.sys -> xpnpt.sys.
+ * Strict C89, WDK 7.1 compatible.
+ */
+#ifndef VAG_KERNEL_NPT_H
+#define VAG_KERNEL_NPT_H
+
+#define VAG_NPT_DEVICE L"\\Device\\VagXpNeptune"
+#define VAG_NPT_VIDEO_IOCTL  CTL_CODE(FILE_DEVICE_VIDEO,   0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define VAG_NPT_KERNEL_IOCTL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define VAG_NPT_MAX_SUBMIT_BYTES 3584UL
+#define VAG_NPT_MAX_KBLOBS       8UL
+
+#define VAG_NPT_OP_PING          1UL
+#define VAG_NPT_OP_CTX_CREATE    2UL
+#define VAG_NPT_OP_CTX_DESTROY   3UL
+#define VAG_NPT_OP_SUBMIT_3D     4UL
+#define VAG_NPT_OP_KBLOB_CREATE  5UL
+#define VAG_NPT_OP_KBLOB_DESTROY 6UL
+
+typedef struct _VAG_NPT_REQ {
+    ULONG op;
+    ULONG ctxId;
+    ULONG resId;
+    ULONG size;
+    ULONG wire;
+    ULONG caps;
+    ULONG hostmemSize;
+    ULONG kvaLo;
+    ULONG kvaHi;
+    ULONG status;
+    char  name[32];
+} VAG_NPT_REQ;
+
+typedef struct _VAG_NPT_SUBMIT_REQ {
+    ULONG op;      /* VAG_NPT_OP_SUBMIT_3D */
+    ULONG ctxId;
+    ULONG bytes;
+    ULONG pad;
+    UCHAR data[VAG_NPT_MAX_SUBMIT_BYTES];
+} VAG_NPT_SUBMIT_REQ;
+
+#endif /* VAG_KERNEL_NPT_H */

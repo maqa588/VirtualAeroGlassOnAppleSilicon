@@ -4,7 +4,9 @@
 
 XP SP3 x86 单 GPU 隔离测试机使用 `vagdisp.dll`。系统 DirectDraw 返回硬件 HAL 和 AGP 非本地内存，系统 Direct3D 7 枚举出 HAL。系统 Direct3D 8 和 9 的 `GetDeviceCaps(HAL)` 均返回 `S_OK`，Direct3D 9 的 32 位窗口模式 `CheckDeviceType` 也通过。`dxdiag /t` 显示 DDI 9，DirectDraw、Direct3D 和 AGP 均为 Enabled。系统 OpenGL ICD 探针通过 4/4。
 
-系统 `C:\WINDOWS\System32\d3d9.dll` 的 `CreateDevice(HAL)` 已返回 `S_OK`。通过 `CreateSurfaceEx` 表面句柄表（`EngAllocUserMem` 分配真实后备内存）、`ContextCreate`/`ContextDestroy`、`ValidateTextureStageState` 及零 CRT 的 DP2 命令解析器（支持 `CLEAR`、`SETSTREAMSOURCE`/`SETSTREAMSOURCE2`、`DRAWPRIMITIVE`/`DRAWPRIMITIVE2` 及顶点着色器声明/函数创建），隔离测试机实测 `Clear(10,10)=0xff0080ff`、`Tri(160,120)=0xffff0000`、`LockRect` 与 `Present` 均返回 `S_OK`。下一步是将 surface 句柄与 DP2 命令经 `vagvbe.sys` → `xpnpt.sys` 桥接到 Neptune/DXMT（复用 `vagcursor-miniport.c` 的内核 `ZwDeviceIoControlFile` 模式），实现硬件 shader/纹理渲染。应用局部运行库的渲染结果记录在下文。 [XPDM HAL 源码](../../drivers/xp-vbe/vagdd.c)
+系统 `C:\WINDOWS\System32\d3d9.dll` 的 `CreateDevice(HAL)` 已返回 `S_OK`。通过 `CreateSurfaceEx` 表面句柄表（`EngAllocUserMem` 分配真实后备内存）、`ContextCreate`/`ContextDestroy`、`ValidateTextureStageState` 及零 CRT 的 DP2 命令解析器（支持 `CLEAR`、`SETSTREAMSOURCE`/`SETSTREAMSOURCE2`、`DRAWPRIMITIVE`/`DRAWPRIMITIVE2` 及顶点着色器声明/函数创建），隔离测试机实测 `Clear(10,10)=0xff0080ff`、`Tri(160,120)=0xffff0000`、`LockRect` 与 `Present` 均返回 `S_OK`。
+
+`vagdd.c` → `vagvbe.sys` → `xpnpt.sys`（独立内核端点 `\Device\VagXpNeptune` 与 `kblobs[8]`）的 Neptune 内核桥接已打通。`VagD3D_ContextCreate` 经 `EngDeviceIoControl(VAG_NPT_VIDEO_IOCTL)` 成功创建并销毁远端 Neptune 上下文，宿主机 `virgl_render_server` 实测打印 `npt: created Neptune context 1 (vagdd)`（`libdxmt-native.dylib`）。下一步是在内核桥上建立 Neptune 命令环与 D3D11 设备，将 surface、`Clear` 与绘制/回读切到 DXMT/Metal。 [XPDM HAL 源码](../../drivers/xp-vbe/vagdd.c) · [内核桥协议](../../drivers/xp-vbe/vagkernelnpt.h)
 
 ## 历史对照环境
 

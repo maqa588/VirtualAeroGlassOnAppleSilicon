@@ -18,6 +18,10 @@ copy /y "%DISPLAY_SOURCE%vagcursor.h" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
 copy /y "%DISPLAY_SOURCE%vagcursor-miniport.c" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%vagkernelnpt.h" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%vagkernelnpt-miniport.c" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
 if exist "%~dp0..\..\drivers\xp-vbe\vagvbe.c" copy /y "%~dp0..\..\drivers\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
 if exist "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" copy /y "%~dp0..\..\drivers\xp-vbe\videoprt_min.h" C:\xpnpt\ >nul
 if exist "%~dp0..\xp-vbe\vagvbe.c" copy /y "%~dp0..\xp-vbe\vagvbe.c" C:\xpnpt\ >nul
@@ -57,7 +61,9 @@ if exist vagvbe.c (
     if errorlevel 1 exit /b 1
     cl /nologo /c /W3 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 /DWINVER=0x0501 /D_WIN32_WINNT=0x0501 /DNTDDI_VERSION=0x05010000 /I"%KIT%\inc\ddk" /I"%KIT%\inc\api" /I"%KIT%\inc\crt" vagcursor-miniport.c
     if errorlevel 1 exit /b 1
-    link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:vagvbe.sys vagvbe.obj vagcursor-miniport.obj /libpath:"%KIT%\lib\wxp\i386" videoprt.lib ntoskrnl.lib hal.lib
+    cl /nologo /c /W3 /O1 /Zl /Gz /GS- /D_X86_=1 /Di386=1 /DWINVER=0x0501 /D_WIN32_WINNT=0x0501 /DNTDDI_VERSION=0x05010000 /I"%KIT%\inc\ddk" /I"%KIT%\inc\api" /I"%KIT%\inc\crt" vagkernelnpt-miniport.c
+    if errorlevel 1 exit /b 1
+    link /nologo /driver /subsystem:native,5.01 /osversion:5.01 /entry:DriverEntry@8 /nodefaultlib /machine:x86 /release /out:vagvbe.sys vagvbe.obj vagcursor-miniport.obj vagkernelnpt-miniport.obj /libpath:"%KIT%\lib\wxp\i386" videoprt.lib ntoskrnl.lib hal.lib
     if errorlevel 1 exit /b 1
 )
 cl /nologo /W3 /O1 /MT /I"%KIT%\inc\crt" /D_WIN32_WINNT=0x0501 lab.c /link /subsystem:console,5.01 /libpath:"%KIT%\lib\wxp\i386" /libpath:"%KIT%\lib\Crt\i386" setupapi.lib newdev.lib advapi32.lib user32.lib

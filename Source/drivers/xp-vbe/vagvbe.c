@@ -12,9 +12,12 @@
 
 #include "videoprt_min.h"
 #ifdef VAG_XP_CURSOR
+#define FILE_READ_ACCESS  1U
 #define FILE_WRITE_ACCESS 2U
 #include "vagcursor.h"
+#include "vagkernelnpt.h"
 LONG VagForwardCursor(ULONG adapter, PVOID buffer, ULONG bytes);
+LONG VagForwardNeptune(PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen, PULONG outInfo);
 #endif
 
 /* QEMU standard VGA PCI IDs (-vga std) and VirtIO-VGA-GL single-GPU IDs */
@@ -509,6 +512,14 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
                                       RequestPacket->InputBufferLength);
         }
         break;
+    case VAG_NPT_VIDEO_IOCTL: {
+        ULONG outInfo = 0;
+        Status = VagForwardNeptune(RequestPacket->InputBuffer, RequestPacket->InputBufferLength,
+                                    RequestPacket->OutputBuffer, RequestPacket->OutputBufferLength,
+                                    &outInfo);
+        Info = outInfo;
+        break;
+    }
 #endif
     case IOCTL_VIDEO_QUERY_NUM_AVAIL_MODES:
         if (RequestPacket->OutputBufferLength < sizeof(VIDEO_NUM_MODES)) {

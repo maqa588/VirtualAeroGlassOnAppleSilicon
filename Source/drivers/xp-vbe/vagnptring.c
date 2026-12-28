@@ -78,12 +78,20 @@ static const UCHAR kVagDxbcPs4Color[280] = {
 };
 
 /* Wait loop limit (avoid hanging win32k if host dies; DXMT first init takes ~0.5s) */
-#define VAG_RING_MAX_WAIT_LOOPS 50000000UL
+#define VAG_RING_MAX_WAIT_LOOPS 150000000UL
 #define VAG_RING_NOTIFY_EVERY   64UL
 
 static VOID RingZero(PVOID dst, ULONG len)
 {
     volatile UCHAR *p = (volatile UCHAR *)dst;
+    if (((ULONG_PTR)dst & 3UL) == 0) {
+        volatile ULONG *p32 = (volatile ULONG *)dst;
+        while (len >= 4UL) {
+            *p32++ = 0UL;
+            len -= 4UL;
+        }
+        p = (volatile UCHAR *)p32;
+    }
     while (len--) *p++ = 0;
 }
 
@@ -91,6 +99,16 @@ static VOID RingCopy(PVOID dst, const VOID *src, ULONG len)
 {
     volatile UCHAR *d = (volatile UCHAR *)dst;
     const UCHAR *s = (const UCHAR *)src;
+    if ((((ULONG_PTR)dst | (ULONG_PTR)src) & 3UL) == 0) {
+        volatile ULONG *d32 = (volatile ULONG *)dst;
+        const ULONG *s32 = (const ULONG *)src;
+        while (len >= 4UL) {
+            *d32++ = *s32++;
+            len -= 4UL;
+        }
+        d = (volatile UCHAR *)d32;
+        s = (const UCHAR *)s32;
+    }
     while (len--) *d++ = *s++;
 }
 
@@ -535,6 +553,7 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
     if (r->open && r->miniport && r->ctxId) {
         UCHAR drBuf[32];
         VAG_NPT_WRITER w;
+        ULONG i;
         if (r->rtvId)    VagNptCmdRelease(r, r->rtvId);
         if (r->stgTexId) VagNptCmdRelease(r, r->stgTexId);
         if (r->rtTexId)  VagNptCmdRelease(r, r->rtTexId);
@@ -543,6 +562,14 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
         if (r->psId)     VagNptCmdRelease(r, r->psId);
         if (r->ilId)     VagNptCmdRelease(r, r->ilId);
         if (r->rsId)     VagNptCmdRelease(r, r->rsId);
+        for (i = 0; i < 8UL; ++i) {
+            if (r->blendId[i]) VagNptCmdRelease(r, r->blendId[i]);
+            r->blendId[i] = 0;
+        }
+        for (i = 0; i < 4UL; ++i) {
+            if (r->rsStateId[i]) VagNptCmdRelease(r, r->rsStateId[i]);
+            r->rsStateId[i] = 0;
+        }
         if (r->devReady) {
             VagNptCmdRelease(r, r->ctxObjId);
             VagNptCmdRelease(r, r->devId);
@@ -584,11 +611,17 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
     r->stgTexId = 0;
     r->pipelineReady = FALSE;
     r->rtValid = FALSE;
+    r->rtDirty = FALSE;
+    r->rtFpVidMem = 0;
     r->vbId = 0;
     r->vsId = 0;
     r->psId = 0;
     r->ilId = 0;
     r->rsId = 0;
+    r->blendNext = 0;
+    r->blendCount = 0;
+    r->rsNext = 0;
+    r->rsCount = 0;
     r->dead = TRUE;
 }
 
@@ -1080,5 +1113,151 @@ BOOL VagNptCmdDraw(VAG_NPT_RING *r, ULONG vertexCount, ULONG startVertex)
           0, r->ctxObjId);
     WU32(&w, vertexCount);
     WU32(&w, startVertex);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdReadback(VAG_NPT_RING *r, PUCHAR dstBase, LONG dstPitch)
+{
+    if (!r || !r->open || !r->rtTexId || !r->stgTexId ||
+        !dstBase || !r->rtW || !r->rtH) {
+        return FALSE;
+    }
+    if (!VagNptCmdCopyResource(r, r->stgTexId, r->rtTexId)) return FALSE;
+    if (!VagNptCmdFlush(r)) return FALSE;
+    return VagNptCmdMapReadTex2d(r, r->stgTexId, r->rtW, r->rtH, dstBase, dstPitch);
+}
+
+BOOL VagNptCmdUpdateTex2d(VAG_NPT_RING *r, ULONGLONG texId, ULONG w_px, ULONG h_px,
+                          const UCHAR *src, LONG pitch)
+{
+    static const UCHAR zeros[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    ULONG y = 0, rowPitch, maxRows;
+    if (!r || !r->open || !texId || !w_px || !h_px || !src ||
+        pitch < (LONG)(w_px * 4UL)) {
+        return FALSE;
+    }
+    rowPitch = (ULONG)pitch;
+    maxRows = 32768UL / rowPitch;
+    if (!maxRows) maxRows = 1UL;
+    while (y < h_px) {
+        UCHAR hdr[80];
+        VAG_NPT_WRITER wr;
+        ULONG yEnd = y + maxRows;
+        ULONG strip, aligned;
+        if (yEnd > h_px) yEnd = h_px;
+        strip = (yEnd - y) * rowPitch;
+        aligned = (strip + 7UL) & ~7UL;
+        if (!RingReserve(r, 80UL + aligned)) return FALSE;
+        WInit(&wr, hdr, sizeof(hdr), VAG_NPT_CMD_RESOURCE_UPDATE, 0, texId);
+        WU32(&wr, 0UL);                 /* subresource */
+        WU32(&wr, rowPitch);            /* row_pitch */
+        WU32(&wr, strip);               /* depth_pitch */
+        WU32(&wr, strip);               /* byte_size */
+        WU32(&wr, (y || yEnd < h_px) ? 1UL : 0UL); /* has_box */
+        WU32(&wr, 0UL);                 /* box_left */
+        WU32(&wr, y);                   /* box_top */
+        WU32(&wr, 0UL);                 /* box_front */
+        WU32(&wr, w_px);                /* box_right */
+        WU32(&wr, yEnd);                /* box_bottom */
+        WU32(&wr, 1UL);                 /* box_back */
+        WU32(&wr, 0UL);                 /* copy_flags */
+        WU64(&wr, r->ctxObjId);         /* context_id */
+        WFinish(&wr);
+        if (wr.oom || wr.pos != 80UL) return FALSE;
+        WriteU32LE(hdr + 16, 80UL + aligned);
+        if (!RingWrite(r, hdr, 80UL)) return FALSE;
+        if (!RingWrite(r, src + y * rowPitch, strip)) return FALSE;
+        if (aligned > strip) {
+            if (!RingWrite(r, zeros, aligned - strip)) return FALSE;
+        }
+        y = yEnd;
+    }
+    return TRUE;
+}
+
+BOOL VagNptCmdCreateBlendState(VAG_NPT_RING *r, ULONG enable, ULONG srcBlend,
+                               ULONG destBlend, ULONG blendOp, ULONG writeMask,
+                               ULONGLONG *outId)
+{
+    UCHAR buf[384];
+    VAG_NPT_WRITER w;
+    ULONGLONG id;
+    ULONG i;
+    if (!r || !r->open || !r->devReady) return FALSE;
+    id = AllocObjId(r);
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_DEV, 17),
+          VAG_NPT_CMD_FLAG_REPLY, r->devId);
+    WPtr(&w, 1);
+    WU32(&w, 0UL); /* AlphaToCoverageEnable */
+    WU32(&w, 0UL); /* IndependentBlendEnable */
+    WCount(&w, 8UL);
+    for (i = 0; i < 8UL; ++i) {
+        WU32(&w, enable);
+        WU32(&w, srcBlend);
+        WU32(&w, destBlend);
+        WU32(&w, blendOp);
+        WU32(&w, srcBlend);
+        WU32(&w, destBlend);
+        WU32(&w, blendOp);
+        WU32(&w, writeMask);
+    }
+    WU64(&w, id);
+    if (!RingSyncHr(r, &w)) return FALSE;
+    *outId = id;
+    return TRUE;
+}
+
+BOOL VagNptCmdOmSetBlend(VAG_NPT_RING *r, ULONGLONG blendId, ULONG sampleMask)
+{
+    UCHAR buf[64];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 28),
+          0, r->ctxObjId);
+    WU64(&w, blendId);
+    WCount(&w, 0UL);
+    WU32(&w, sampleMask);
+    return RingAsync(r, &w);
+}
+
+BOOL VagNptCmdCreateRasterizerState(VAG_NPT_RING *r, ULONG fillMode, ULONG cullMode,
+                                    ULONG scissorEnable, ULONGLONG *outId)
+{
+    UCHAR buf[128];
+    VAG_NPT_WRITER w;
+    ULONGLONG id;
+    if (!r || !r->open || !r->devReady) return FALSE;
+    id = AllocObjId(r);
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_DEV, 19),
+          VAG_NPT_CMD_FLAG_REPLY, r->devId);
+    WPtr(&w, 1);
+    WU32(&w, fillMode);
+    WU32(&w, cullMode);
+    WU32(&w, 0UL); /* FrontCounterClockwise */
+    WU32(&w, 0UL); /* DepthBias */
+    WU32(&w, 0UL); /* DepthBiasClamp (0.0f bits) */
+    WU32(&w, 0UL); /* SlopeScaledDepthBias (0.0f bits) */
+    WU32(&w, 1UL); /* DepthClipEnable */
+    WU32(&w, scissorEnable ? 1UL : 0UL);
+    WU32(&w, 0UL); /* MultisampleEnable */
+    WU32(&w, 0UL); /* AntialiasedLineEnable */
+    WU64(&w, id);
+    if (!RingSyncHr(r, &w)) return FALSE;
+    *outId = id;
+    return TRUE;
+}
+
+BOOL VagNptCmdRsSetScissor(VAG_NPT_RING *r, LONG left, LONG top,
+                           LONG right, LONG bottom)
+{
+    UCHAR buf[96];
+    VAG_NPT_WRITER w;
+    WInit(&w, buf, sizeof(buf), VAG_NPT_COM(VAG_NPT_IFACE_D3D11_CTX, 38),
+          0, r->ctxObjId);
+    WU32(&w, 1UL);
+    WCount(&w, 1UL);
+    WU32(&w, (ULONG)left);
+    WU32(&w, (ULONG)top);
+    WU32(&w, (ULONG)right);
+    WU32(&w, (ULONG)bottom);
     return RingAsync(r, &w);
 }

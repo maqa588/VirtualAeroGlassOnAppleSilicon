@@ -106,12 +106,24 @@ typedef struct _VAG_NPT_RING {
 
     /* Minimal triangle pipeline (fixed DXBC + dynamic VB) */
     BOOL      pipelineReady;
-    BOOL      rtValid;          /* Metal RT texture mirrors rt->fpVidMem */
+    BOOL      rtValid;          /* Metal RT texture is authoritative */
+    BOOL      rtDirty;          /* fpVidMem stale; sync before CPU access */
+    ULONG     rtFpVidMem;       /* backing surface pointer for sync lookup */
     ULONGLONG vbId;
     ULONGLONG vsId;
     ULONGLONG psId;
     ULONGLONG ilId;
     ULONGLONG rsId;
+
+    /* Cached D3D11 state objects keyed by packed D3D9 state tuple */
+    ULONG     blendNext;
+    ULONG     blendCount;
+    ULONGLONG blendId[8];
+    ULONG     blendKey[8];
+    ULONG     rsNext;
+    ULONG     rsCount;
+    ULONGLONG rsStateId[4];
+    ULONG     rsKey[4];
 
     ULONG     metalClearOk;
     ULONG     metalFallback;
@@ -146,6 +158,17 @@ BOOL VagNptCmdCopyResource(VAG_NPT_RING *r, ULONGLONG dstId, ULONGLONG srcId);
 BOOL VagNptCmdFlush(VAG_NPT_RING *r);
 BOOL VagNptCmdMapReadTex2d(VAG_NPT_RING *r, ULONGLONG stgTexId,
                           ULONG w, ULONG h, PUCHAR dstBase, LONG dstPitch);
+BOOL VagNptCmdReadback(VAG_NPT_RING *r, PUCHAR dstBase, LONG dstPitch);
+BOOL VagNptCmdUpdateTex2d(VAG_NPT_RING *r, ULONGLONG texId, ULONG w, ULONG h,
+                          const UCHAR *src, LONG pitch);
+BOOL VagNptCmdCreateBlendState(VAG_NPT_RING *r, ULONG enable, ULONG srcBlend,
+                               ULONG destBlend, ULONG blendOp, ULONG writeMask,
+                               ULONGLONG *outId);
+BOOL VagNptCmdOmSetBlend(VAG_NPT_RING *r, ULONGLONG blendId, ULONG sampleMask);
+BOOL VagNptCmdCreateRasterizerState(VAG_NPT_RING *r, ULONG fillMode, ULONG cullMode,
+                                    ULONG scissorEnable, ULONGLONG *outId);
+BOOL VagNptCmdRsSetScissor(VAG_NPT_RING *r, LONG left, LONG top,
+                           LONG right, LONG bottom);
 
 /* Minimal triangle pipeline */
 BOOL VagNptCmdCreatePipeline(VAG_NPT_RING *r);

@@ -21,6 +21,11 @@ XP SP3 x86 单 GPU 隔离测试机使用 `vagdisp.dll`。系统 DirectDraw 返�
 
 若后续确认瓶颈在 ring 写入，建议拆分为“小 UC 控制/回执区 + 独立 WC 批量负载 blob”：在 `VAG_NPT_REQ` 增加映射标志并由 `xpnpt.c` 传递，批量 blob 用 `MmWriteCombined` 映射；这会涉及 host 侧 D3D11 命令格式引用 blob 偏移，需同步修改传输协议，并在发布/消费边界加入 `sfence`/`mfence` 后做一致性压力测试。当前保持 `MmNonCached` 更简单且已实测稳定。
 
+### 当前两条图形路径
+
+- **系统 XPDM HAL 路径**：`vagdisp.dll` 提供系统 `d3d9.dll` 的 HAL/DDI，当前覆盖 Clear、DrawPrimitive/UP、strip/fan、纹理上传与采样、索引绘制、16/32bpp RT、alpha test、混合与 scissor 等固定功能子集；shader DDI、深度/模板、MRT 等仍待扩展。
+- **应用局部 DLL 路径**：`d3d9.dll`、`d3d8.dll`、`ddraw.dll`、`opengl32.dll` 随包部署到应用目录，只对加载它们的进程生效。D3D9（[xpd3d9.cpp](xpd3d9.cpp)）、D3D8（[xpd3d8.cpp](xpd3d8.cpp)）和 DirectDraw/D3D7（[xpddraw.cpp](xpddraw.cpp)）已实现，隔离测试机上 3DMark2000、2001 SE、03、06 均可运行且渲染正常；OpenGL 当前由应用局部 `opengl32.dll`/`vaggl.dll` 临时集成，后续再替换为更合适的方案。
+
 ## 历史对照环境
 
 下文的系统软件路径对照使用 XP SP3 x86、单卡 VirtIO-VGA、`vagvbe.sys`、系统 `framebuf.dll` 和 `xpnpt.sys`，以及部署在应用目录中的 Neptune 运行库。 [构建和安装](README.md)
@@ -37,18 +42,18 @@ XP 桌面由 `vagvbe.sys` 和系统自带的 `framebuf.dll` 驱动。INF 将 xpn
 | `d3d9test --caps-only` | `C:\xpnpt\d3d9.dll` | `S_OK`，报告 VS 3.0、PS 3.0 |
 | `d3d9test` | `C:\xpnpt\d3d9.dll` | 创建设备，八项渲染与像素测试全部通过 |
 
-系统对照复现了 3DMark06 截图上的同一个错误码。3DMark06 进程实际装载的模块尚未采样。3DMark2000 和 2001 SE 的截图显示的是其 3D 设备或功能检测失败。两个程序所需的 DirectDraw/D3D7 和 D3D8 入口目前没有接入 Neptune。
+早期系统对照曾复现 3DMark06 的错误码，当时 3DMark2000/2001 SE 因缺少 DirectDraw/D3D7 和 D3D8 入口而失败。此后已加入应用局部 `d3d8.dll` 与 `ddraw.dll`（D3D7 接口）；隔离测试机上 3DMark2000、2001 SE、03、06 通过应用局部 Neptune DLL 运行，渲染正常。
 
 ## 对照环境的支持矩阵
 
 | 图形 API | 当时支持 | 已验证的边界 |
 | --- | --- | --- |
 | GDI | XP 桌面工作 | XPDM miniport 和系统 framebuffer，1280×800×32 实测 |
-| DirectDraw | 系统加速 HAL 未接入，无局部 `ddraw.dll` | XP 可有系统软件路径。未验证游戏所需的调色板、ColorKey、Blt、Flip 和独占模式 |
-| Direct3D 7 | 未接入 | 缺少 DirectDraw surface 到 D3D7 device 的桥接和应用入口 |
-| Direct3D 8/8.1 | 未接入 | 无 `d3d8.dll` 转译入口。D3D9 子集的测试不覆盖 D3D8 对象、顶点声明和 SM1.x |
-| Direct3D 9 / 9.0c | 应用局部 D3D9 子集 | 通过固定功能预变换顶点、WVP/顶点缓冲与深度遮挡、SM2.0 VS/PS、二维纹理与 triangle fan、alpha 混合/测试与 scissor、从描述符创建的纹理 render target 与索引绘制、固定功能光照、SM3.0 VS/PS 与纹理采样/常量乘法 |
-| OpenGL 1.1–2.1 | 1.1 软件路径实测，2.1 硬件路径未接入 | XP 副本的双缓冲窗口 WGL 探针返回 Microsoft Corporation、GDI Generic、1.1.0，像素格式为 PFD_GENERIC_FORMAT，PFD_GENERIC_ACCELERATED 未置位。未来的硬件路径须同时验证像素格式、渲染器、版本及宿主 GPU 活动。参见 [Microsoft OpenGL](https://learn.microsoft.com/en-us/windows/win32/opengl/opengl)和 [像素格式标志](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-pixelformatdescriptor)。 |
+| DirectDraw | 应用局部 `ddraw.dll` 已实现（含 D3D7 接口）；系统加速 HAL 未接入 | 隔离测试机 3DMark2000 渲染正常；系统级 DirectDraw HAL 仍走软件/未接入。 |
+| Direct3D 7 | 应用局部 `ddraw.dll` 提供 D3D7 接口 | 3DMark2000 实测渲染正常；系统级 D3D7 DDI 未接入。 |
+| Direct3D 8/8.1 | 应用局部 `d3d8.dll` 已实现（[xpd3d8.cpp](xpd3d8.cpp)） | 3DMark2001 SE 实测渲染正常；应用目录 DLL 仅对加载它的进程生效。 |
+| Direct3D 9 / 9.0c | 应用局部 `d3d9.dll` 已实现（[xpd3d9.cpp](xpd3d9.cpp)）；系统 XPDM HAL 为固定功能子集 | 应用局部路径通过 3DMark03/06 实机运行、渲染正常；固定功能预变换顶点、WVP/顶点缓冲与深度遮挡、SM2.0 VS/PS、二维纹理与 triangle fan、alpha 混合/测试与 scissor、纹理 render target 与索引绘制、固定功能光照、SM3.0 VS/PS 与纹理采样/常量乘法。 |
+| OpenGL 1.1–2.1 | 应用局部 `opengl32.dll`/`vaggl.dll` 临时集成 | 探针 4/4 通过；当前作为临时方案随包分发，后续替换为更合适的实现。 |
 
 八项渲染测试覆盖特定状态、资源和 shader。现有 `GetDeviceCaps` 返回静态声明。源码中的多个 `CheckDevice*` 接口无条件返回成功，volume 纹理、cube render target、独立 render target 创建、`GetRenderTargetData`、query、额外交换链和多种 surface 拷贝缺实现，MSAA 查询只接受 NONE，Reset 仅重置状态。现阶段不能据此宣称完整的 SM3.0、D3D9.0c 或实游戏兼容。优先让 caps 与格式检查反映真实能力，再用用例逐项扩展。参见 [应用局部 D3D9 实现](xpd3d9.cpp)。
 
@@ -65,14 +70,14 @@ DirectX 9.0c 是 runtime 版本。同一个 runtime 可以服务不同能力等�
 
 3DMark03 启动日志确认 `Direct3DCreate9` 来自应用目录中的 Neptune DLL。程序查询 DXT1 和 DXT3 立方体纹理格式，弹出缺少立方体纹理的警告，随后四项游戏测试均显示不支持。该次启动日志没有 `CreateDevice` 调用。
 
-现已加入可采样立方体纹理，支持 A8R8G8B8、X8R8G8B8、DXT1 和 DXT3。通过 Neptune 创建带六个切片的 D3D11 Texture2D，按面和 mip 上传，使用 cube SRV 采样。XP SP3 / DXMT 副本新增用例验证了 A8R8G8B8、DXT1、DXT3 的六个方向及 mip 1，原八项回归通过，总计 9/9。Cube render target、自动生成 mip 和 3DMark03 场景仍待验证。
+现已加入可采样立方体纹理，支持 A8R8G8B8、X8R8G8B8、DXT1 和 DXT3。通过 Neptune 创建带六个切片的 D3D11 Texture2D，按面和 mip 上传，使用 cube SRV 采样。XP SP3 / DXMT 副本新增用例验证了 A8R8G8B8、DXT1、DXT3 的六个方向及 mip 1，原八项回归通过，总计 9/9。后续 3DMark03/06 场景已在隔离测试机上运行，渲染正常；cube render target 与自动生成 mip 仍按需补齐。
 
 再试 3DMark03 时，从同一个命令提示符将 `VAG_XPD3D9_TRACE` 设置为可写的本地日志绝对路径。重新编译的应用局部 DLL 会记录模块路径、适配器和设备创建查询，便于定位后续退出位置。
 
-四项游戏测试变为可选后，3DMark03 能创建设备并开始上传纹理。实际运行暴露了两个首帧问题。压缩纹理最小 mip 的数据需要完整压缩块，上传区域仍受逻辑尺寸限制。整 mip 上传现在省略区域结构。1280×800 的 BGRA8 帧需要至少 4,096,000 字节，超过旧回读缓冲的 2 MiB。现在按 backbuffer 尺寸和行对齐分配。XP / DXMT 副本实测 1×1 cube mip 回归及 `d3d9test --present-1280x800` 的 Present 和末端像素均通过。3DMark03 场景仍需复测。
+四项游戏测试变为可选后，3DMark03 能创建设备并开始上传纹理。实际运行暴露了两个首帧问题。压缩纹理最小 mip 的数据需要完整压缩块，上传区域仍受逻辑尺寸限制。整 mip 上传现在省略区域结构。1280×800 的 BGRA8 帧需要至少 4,096,000 字节，超过旧回读缓冲的 2 MiB。现在按 backbuffer 尺寸和行对齐分配。XP / DXMT 副本实测 1×1 cube mip 回归及 `d3d9test --present-1280x800` 的 Present 和末端像素均通过。后续 3DMark03 场景已实机运行并正常渲染。
 
 ## 开源复用范围
 
-- **D3D8/8.1** 可先评估 BSD-2-Clause 的 d3d8to9，复用 COM 接口和 shader/声明映射。其入口调用 `Direct3DCreate9`，还涉及 D3DX。固定版本后核对 x86 XP 构建与导入表，确认调用实际落在 Neptune 的应用局部路径。参见 [d3d8to9](https://github.com/crosire/d3d8to9)。
-- **DirectDraw/D3D7** 可先评估 DxWrapper 的 Dd7to9，重点看 surface、调色板、ColorKey、翻转及 D3D7 固定功能映射。上游曾提供 XP 实验构建，仍需按文件核对许可证、构建条件与实际 D3D9 依赖。现代 DDrawCompat 主要处理已有系统图形接口的兼容行为。参见 [DxWrapper](https://github.com/elishacloud/dxwrapper)、[XP 讨论](https://github.com/elishacloud/dxwrapper/discussions/232)和 [DDrawCompat](https://github.com/narzoul/DDrawCompat)。
-- **系统级接入** 继续走独立 XPDM HAL/DDI 方案，复用 Neptune 传输和已测渲染逻辑。应用局部实验使用测试副本和每个程序的安装目录，保留系统 DLL。基准报告注明实际加载的模块和渲染路径。
+- **D3D8/8.1** 已实现应用局部 `d3d8.dll`（[xpd3d8.cpp](xpd3d8.cpp)）；后续补全可参考 BSD-2-Clause 的 d3d8to9 的 COM 与 shader/声明映射。参见 [d3d8to9](https://github.com/crosire/d3d8to9)。
+- **DirectDraw/D3D7** 已实现应用局部 `ddraw.dll`（[xpddraw.cpp](xpddraw.cpp)）；后续补全可参考 DxWrapper 的 Dd7to9（surface、调色板、ColorKey、翻转及 D3D7 固定功能映射）。参见 [DxWrapper](https://github.com/elishacloud/dxwrapper)、[XP 讨论](https://github.com/elishacloud/dxwrapper/discussions/232)和 [DDrawCompat](https://github.com/narzoul/DDrawCompat)。
+- **系统级接入** 继续走独立 XPDM HAL/DDI 方案，复用 Neptune 传输和已测渲染逻辑；应用局部 DLL 继续按程序目录部署，保留系统 DLL。基准报告注明实际加载的模块和渲染路径。

@@ -422,17 +422,24 @@ static ULONG APIENTRY VagEscape(SURFOBJ *surface, ULONG escape, ULONG inBytes, P
     return 0;
 }
 
+extern BOOL APIENTRY VagGetDirectDrawInfo(DHPDEV, DD_HALINFO *, DWORD *, VIDEOMEMORY *, DWORD *, DWORD *);
+extern BOOL APIENTRY VagEnableDirectDraw(DHPDEV, DD_CALLBACKS *, DD_SURFACECALLBACKS *, DD_PALETTECALLBACKS *);
+extern VOID APIENTRY VagDisableDirectDraw(DHPDEV);
+
 static DRVFN functions[] = {
-    { INDEX_DrvEnablePDEV,     (PFN)EnablePDEV },
-    { INDEX_DrvCompletePDEV,   (PFN)CompletePDEV },
-    { INDEX_DrvDisablePDEV,    (PFN)DisablePDEV },
-    { INDEX_DrvEnableSurface,  (PFN)EnableSurface },
-    { INDEX_DrvDisableSurface, (PFN)DisableSurface },
-    { INDEX_DrvAssertMode,     (PFN)AssertMode },
-    { INDEX_DrvGetModes,       (PFN)GetModes },
-    { INDEX_DrvSetPointerShape, (PFN)SetPointerShape },
-    { INDEX_DrvMovePointer,    (PFN)MovePointer },
-    { INDEX_DrvEscape,         (PFN)VagEscape }
+    { INDEX_DrvEnablePDEV,          (PFN)EnablePDEV },
+    { INDEX_DrvCompletePDEV,        (PFN)CompletePDEV },
+    { INDEX_DrvDisablePDEV,         (PFN)DisablePDEV },
+    { INDEX_DrvEnableSurface,       (PFN)EnableSurface },
+    { INDEX_DrvDisableSurface,      (PFN)DisableSurface },
+    { INDEX_DrvAssertMode,          (PFN)AssertMode },
+    { INDEX_DrvGetModes,            (PFN)GetModes },
+    { INDEX_DrvSetPointerShape,     (PFN)SetPointerShape },
+    { INDEX_DrvMovePointer,         (PFN)MovePointer },
+    { INDEX_DrvEscape,              (PFN)VagEscape },
+    { INDEX_DrvGetDirectDrawInfo,   (PFN)VagGetDirectDrawInfo },
+    { INDEX_DrvEnableDirectDraw,    (PFN)VagEnableDirectDraw },
+    { INDEX_DrvDisableDirectDraw,   (PFN)VagDisableDirectDraw }
 };
 
 BOOL APIENTRY DrvEnableDriver(ULONG version, ULONG bytes, DRVENABLEDATA *data)

@@ -10,6 +10,8 @@ if exist "%~dp0..\xp-vbe\build-display.cmd" set "DISPLAY_SOURCE=%~dp0..\xp-vbe\"
 if exist "%~dp0build-display.cmd" set "DISPLAY_SOURCE=%~dp0"
 copy /y "%DISPLAY_SOURCE%vagdisp.c" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
+copy /y "%DISPLAY_SOURCE%vagdd.c" C:\xpnpt\ >nul
+if errorlevel 1 exit /b 1
 copy /y "%DISPLAY_SOURCE%build-display.cmd" C:\xpnpt\ >nul
 if errorlevel 1 exit /b 1
 copy /y "%DISPLAY_SOURCE%vagcursor.h" C:\xpnpt\ >nul

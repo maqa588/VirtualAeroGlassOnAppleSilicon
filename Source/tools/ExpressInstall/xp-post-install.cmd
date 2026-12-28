@@ -145,10 +145,12 @@ attrib -R "%TOOLS_DIR%\*" /S >nul 2>&1
 
 set "HARNESS_FLAG="
 if "%VAG_WITH_HARNESS%"=="1" set "HARNESS_FLAG=/enable-dev-harness"
+set "DRIVER_FLAG="
+if /I "%VAG_GUEST_TOOLS%"=="nodriver" set "DRIVER_FLAG=/nodriver"
 
 if exist "%TOOLS_DIR%\Setup.exe" (
-    call :log "Running staged Setup.exe /quiet /norestart /nodriver %HARNESS_FLAG%"
-    "%TOOLS_DIR%\Setup.exe" /quiet /norestart /nodriver %HARNESS_FLAG% >>"%LOG%" 2>&1
+    call :log "Running staged Setup.exe /quiet /norestart %DRIVER_FLAG% %HARNESS_FLAG%"
+    "%TOOLS_DIR%\Setup.exe" /quiet /norestart %DRIVER_FLAG% %HARNESS_FLAG% >>"%LOG%" 2>&1
     set "TOOLS_RC=!ERRORLEVEL!"
     call :log "Setup.exe exited with rc=!TOOLS_RC!"
     if "!TOOLS_RC!"=="3010" set "NEEDS_REBOOT=1"

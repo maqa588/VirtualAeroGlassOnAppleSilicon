@@ -61,6 +61,20 @@ REQUIRED_DRIVER_FILES_XP_X86 = (
     'vagvbe.sys',
     'viogpu_xp.inf',
 )
+REQUIRED_DRIVER_FILES_XP_X86_UNIFIED = (
+    'vagvbe.sys',
+    'vagdisp.dll',
+    'xpnpt.sys',
+    'xpnpt.inf',
+    'vaggl.dll',
+    'vagd3d9.dll',
+)
+REQUIRED_APP_LOCAL_FILES_XP_X86 = (
+    'd3d9.dll',
+    'd3d8.dll',
+    'ddraw.dll',
+    'opengl32.dll',
+)
 
 REQUIRED_VIOFS_FILES = (
     'viofs.sys',
@@ -480,6 +494,32 @@ def _verify_required_files(pkg_dir: Path, required_files: tuple[str, ...], label
             raise FileNotFoundError(f'Missing required {label} driver file: {p}')
 
 
+def verify_xp_x86_package(pkg_dir: Path, label: str = 'XP x86') -> str:
+    """Accept either the unified XP Neptune 2D/3D package or the legacy 2D-only package."""
+    unified_missing = [n for n in REQUIRED_DRIVER_FILES_XP_X86_UNIFIED if not (pkg_dir / n).is_file()]
+    legacy_missing = [n for n in REQUIRED_DRIVER_FILES_XP_X86 if not (pkg_dir / n).is_file()]
+    if not unified_missing:
+        app_local = pkg_dir / 'app-local'
+        app_missing = [n for n in REQUIRED_APP_LOCAL_FILES_XP_X86 if not (app_local / n).is_file()]
+        if app_missing:
+            raise FileNotFoundError(
+                f'Missing required {label} app-local file(s): '
+                + ', '.join(str(app_local / n) for n in app_missing)
+            )
+        return 'unified'
+    if not legacy_missing:
+        return 'legacy'
+    raise FileNotFoundError(
+        f'Incomplete {label} driver package: unified missing={unified_missing}, '
+        f'legacy missing={legacy_missing}'
+    )
+
+
+def xp_x86_inf_path(pkg_dir: Path) -> Path:
+    unified_inf = pkg_dir / 'xpnpt.inf'
+    return unified_inf if unified_inf.is_file() else (pkg_dir / 'viogpu_xp.inf')
+
+
 def verify_no_proprietary_updates(stage: Path) -> None:
     """Fail-closed check ensuring ZERO proprietary .msu/.cab archives enter VirtualAeroGlassTools.iso."""
     forbidden_updates = [
@@ -603,16 +643,21 @@ def main(argv: list[str] | None = None) -> int:
     driver_dir_modern_x86 = resolve_optional_track(args.drivers_modern_x86, 'modern_x86', '-modern-x86', REQUIRED_DRIVER_FILES_X86, 'Modern x86')
 
     driver_dir_xp_x86: Path | None = None
+    xp_x86_mode = ''
     if args.drivers_xp_x86 is not None:
         driver_dir_xp_x86 = args.drivers_xp_x86.resolve()
-        _verify_required_files(driver_dir_xp_x86, REQUIRED_DRIVER_FILES_XP_X86, 'XP x86')
+        xp_x86_mode = verify_xp_x86_package(driver_dir_xp_x86, 'XP x86')
     elif 'xp_x86' in manifest_drivers:
         driver_dir_xp_x86 = manifest_drivers['xp_x86']
-        _verify_required_files(driver_dir_xp_x86, REQUIRED_DRIVER_FILES_XP_X86, 'XP x86')
+        xp_x86_mode = verify_xp_x86_package(driver_dir_xp_x86, 'XP x86')
     elif auto_discover_siblings:
         default_xp_dir = win7_dir / 'xp-x86'
-        if default_xp_dir.is_dir() and all((default_xp_dir / f).is_file() for f in REQUIRED_DRIVER_FILES_XP_X86):
-            driver_dir_xp_x86 = default_xp_dir.resolve()
+        if default_xp_dir.is_dir():
+            try:
+                xp_x86_mode = verify_xp_x86_package(default_xp_dir, 'XP x86')
+                driver_dir_xp_x86 = default_xp_dir.resolve()
+            except FileNotFoundError:
+                driver_dir_xp_x86 = None
 
     def resolve_optional_viofs(explicit: Path | None, key: str, default_subdir: str, label: str) -> Path | None:
         if explicit is not None:
@@ -828,8 +873,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if driver_dir_xp_x86 is not None:
             for entry in sorted(driver_dir_xp_x86.iterdir()):
-                if entry.is_file() and entry.suffix.lower() in ('.sys', '.inf', '.cat', '.txt'):
+                if entry.is_file() and entry.suffix.lower() in ('.sys', '.inf', '.cat', '.txt', '.dll'):
                     shutil.copy2(entry, stage / 'drivers/xp-x86' / entry.name)
+            app_local_src = driver_dir_xp_x86 / 'app-local'
+            if app_local_src.is_dir():
+                app_local_dst = stage / 'drivers/xp-x86/app-local'
+                app_local_dst.mkdir(parents=True, exist_ok=True)
+                for entry in sorted(app_local_src.iterdir()):
+                    if entry.is_file() and entry.suffix.lower() in ('.dll', '.txt'):
+                        shutil.copy2(entry, app_local_dst / entry.name)
 
         for viofs_dir, rel_dst in (
             (viofs_win7_x64, 'drivers/viofs-win7-x64'),
@@ -888,8 +940,10 @@ def main(argv: list[str] | None = None) -> int:
             extra_cats.append(('modern_x64', driver_dir_modern / 'viogpu3d.cat', 'sha256'))
         if driver_dir_modern_x86 is not None:
             extra_cats.append(('modern_x86', driver_dir_modern_x86 / 'viogpu3d.cat', 'sha256'))
-        if driver_dir_xp_x86 is not None and (driver_dir_xp_x86 / 'viogpu_xp.cat').is_file():
-            extra_cats.append(('xp_x86', driver_dir_xp_x86 / 'viogpu_xp.cat', 'sha1'))
+        if driver_dir_xp_x86 is not None:
+            xp_cat = driver_dir_xp_x86 / ('xpnpt.cat' if xp_x86_mode == 'unified' else 'viogpu_xp.cat')
+            if xp_cat.is_file():
+                extra_cats.append(('xp_x86', xp_cat, 'sha1'))
         if viofs_win7_x64 is not None:
             extra_cats.append(('viofs_win7_x64', viofs_win7_x64 / 'viofs.cat', 'sha1'))
         if viofs_win7_x86 is not None:
@@ -995,10 +1049,11 @@ def main(argv: list[str] | None = None) -> int:
                 f'DriverVerModernX86={driver_ver_mod_x86}',
             ])
         if driver_dir_xp_x86 is not None:
-            driver_ver_xp = parse_driver_version(driver_dir_xp_x86 / 'viogpu_xp.inf')
+            driver_ver_xp = parse_driver_version(xp_x86_inf_path(driver_dir_xp_x86))
             version_lines.extend([
                 'DriverPackageXpX86=xp-x86',
                 f'DriverVerXpX86={driver_ver_xp}',
+                f'DriverModeXpX86={xp_x86_mode}',
             ])
         if agent_exe_x86 is not None:
             version_lines.append('AgentX86=vag-agent-x86.exe')

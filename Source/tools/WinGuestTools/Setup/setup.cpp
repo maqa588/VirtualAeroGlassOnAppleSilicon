@@ -466,6 +466,10 @@ std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVe
             : (isoRoot + L"\\drivers\\viogpu3d-x86\\viogpu3d.inf");
     }
     if (nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 5000)) {
+        if (!is64) {
+            std::wstring xpUnified = isoRoot + L"\\drivers\\xp-x86\\xpnpt.inf";
+            if (FileExists(xpUnified)) return xpUnified;
+        }
         std::wstring xpInf = isoRoot + (is64 ? L"\\drivers\\xp-x64\\viogpu_xp.inf" : L"\\drivers\\xp-x86\\viogpu_xp.inf");
         return FileExists(xpInf) ? xpInf : L"";
     }
@@ -1256,6 +1260,7 @@ struct InstallOptions {
     bool enableTlsFix = true;
     bool scheduleWinSat = true;
     bool noDriver = false;
+    bool xpDriverOnly = false;
     bool enableDevHarness = false;
 };
 
@@ -1895,6 +1900,14 @@ bool ApplyWellKnownProgramDataAcl(const std::wstring& dirPath) {
     return ok;
 }
 
+bool IsXpNeptuneUnifiedInf(const std::wstring& infPath);
+bool FilesIdenticalBytes(const std::wstring& a, const std::wstring& b);
+bool EnsureSystemFileUpdated(const std::wstring& src, const std::wstring& dst,
+                             bool required, bool& needsReboot, std::wstring& detailLog);
+std::vector<std::wstring> CollectXpDisplayHardwareIds();
+bool InstallXpNeptuneUnifiedPostInstall(const std::wstring& infPath, bool& needsReboot,
+                                        std::wstring& detailLog);
+
 bool InstallLegacyPnPDisplayDriver(const std::wstring& infPath, bool& needsReboot, std::wstring& detailLog) {
     // Dynamic load so Setup.exe maintains minimal XP-compatible imports (5.1.2600).
     typedef BOOL(WINAPI* PFN_SetupCopyOEMInfW)(
@@ -1931,30 +1944,37 @@ bool InstallLegacyPnPDisplayDriver(const std::wstring& infPath, bool& needsReboo
         return false;
     }
 
-    // Standard QEMU Bochs VBE (-vga std) and VirtIO GPU hardware IDs.
-    static const LPCWSTR kLegacyHwIds[] = {
-        L"PCI\\VEN_1234&DEV_1111",
-        L"PCI\\VEN_1AF4&DEV_1050",
-    };
+    const bool unified = IsXpNeptuneUnifiedInf(infPath);
+    std::vector<std::wstring> hwIds;
+    if (unified) {
+        hwIds = CollectXpDisplayHardwareIds();
+    } else {
+        // Standard QEMU Bochs VBE (-vga std) and VirtIO GPU hardware IDs.
+        hwIds.push_back(L"PCI\\VEN_1234&DEV_1111");
+        hwIds.push_back(L"PCI\\VEN_1AF4&DEV_1050");
+    }
     const DWORD kInstallFlagForce = 0x00000001;
     const DWORD kErrNoSuchDevInst = 0xE000020B;
     bool anyNoDevInst = false;
-    DWORD lastErr = ERROR_SUCCESS;
-    for (LPCWSTR hwId : kLegacyHwIds) {
+    bool hadError = false;
+    bool bound = false;
+    for (const auto& hwId : hwIds) {
         BOOL rebootReq = FALSE;
-        if (pUpdateDrv(nullptr, hwId, infPath.c_str(), kInstallFlagForce, &rebootReq)) {
-            FreeLibrary(hNewDev);
+        if (pUpdateDrv(nullptr, hwId.c_str(), infPath.c_str(), kInstallFlagForce, &rebootReq)) {
+            bound = true;
             needsReboot = true;
             detailLog += L"UpdateDriverForPlugAndPlayDevicesW bound ";
             detailLog += hwId;
             if (rebootReq) detailLog += L" (reboot requested)";
-            return true;
+            detailLog += L"; ";
+            break;
         }
-        lastErr = GetLastError();
+        DWORD lastErr = GetLastError();
         if (lastErr == kErrNoSuchDevInst) {
             anyNoDevInst = true;
             continue;
         }
+        hadError = true;
         WCHAR hexBuf[32] = {};
         swprintf(hexBuf, 32, L"0x%08lX", static_cast<unsigned long>(lastErr));
         detailLog += L"UpdateDriverForPlugAndPlayDevicesW(";
@@ -1964,11 +1984,19 @@ bool InstallLegacyPnPDisplayDriver(const std::wstring& infPath, bool& needsReboo
         detailLog += L"; ";
     }
     FreeLibrary(hNewDev);
-    if (anyNoDevInst && lastErr == kErrNoSuchDevInst) {
-        detailLog += L"no matching PCI display device present (INF staged)";
-        return true;
+    if (!bound && (hadError || !anyNoDevInst)) {
+        return false;
     }
-    return false;
+    if (!bound) {
+        detailLog += L"no matching PCI display device present (INF staged); ";
+    }
+    if (unified) {
+        if (!InstallXpNeptuneUnifiedPostInstall(infPath, needsReboot, detailLog)) {
+            return false;
+        }
+    }
+    needsReboot = true;
+    return true;
 }
 
 bool CopyFileOverwriteWritable(const std::wstring& src, const std::wstring& dst) {
@@ -1982,6 +2010,218 @@ bool CopyFileOverwriteWritable(const std::wstring& src, const std::wstring& dst)
     }
     // ISO-9660 source files carry FILE_ATTRIBUTE_READONLY; clear it on the installed copy so future upgrades can overwrite.
     SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return true;
+}
+
+bool IsXpNeptuneUnifiedInf(const std::wstring& infPath) {
+    std::wstring name = PathFileNameOnly(infPath);
+    return _wcsicmp(name.c_str(), L"xpnpt.inf") == 0;
+}
+
+bool FilesIdenticalBytes(const std::wstring& a, const std::wstring& b) {
+    WIN32_FILE_ATTRIBUTE_DATA fa = {}, fb = {};
+    if (!GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa)) return false;
+    if (!GetFileAttributesExW(b.c_str(), GetFileExInfoStandard, &fb)) return false;
+    if (fa.nFileSizeLow != fb.nFileSizeLow || fa.nFileSizeHigh != fb.nFileSizeHigh) return false;
+    HANDLE ha = CreateFileW(a.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (ha == INVALID_HANDLE_VALUE) return false;
+    HANDLE hb = CreateFileW(b.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hb == INVALID_HANDLE_VALUE) {
+        CloseHandle(ha);
+        return false;
+    }
+    bool same = true;
+    BYTE ba[8192], bb[8192];
+    for (;;) {
+        DWORD ra = 0, rb = 0;
+        BOOL oka = ReadFile(ha, ba, sizeof(ba), &ra, nullptr);
+        BOOL okb = ReadFile(hb, bb, sizeof(bb), &rb, nullptr);
+        if (!oka || !okb || ra != rb) {
+            same = false;
+            break;
+        }
+        if (ra == 0) break;
+        if (memcmp(ba, bb, ra) != 0) {
+            same = false;
+            break;
+        }
+    }
+    CloseHandle(ha);
+    CloseHandle(hb);
+    return same;
+}
+
+bool EnsureSystemFileUpdated(const std::wstring& src, const std::wstring& dst,
+                             bool required, bool& needsReboot, std::wstring& detailLog) {
+    if (!FileExists(src)) {
+        if (required) {
+            detailLog += L"missing " + PathFileNameOnly(src) + L"; ";
+            return false;
+        }
+        return true;
+    }
+    if (FileExists(dst) && FilesIdenticalBytes(src, dst)) {
+        detailLog += PathFileNameOnly(dst) + L" up to date; ";
+        return true;
+    }
+    if (CopyFileOverwriteWritable(src, dst)) {
+        detailLog += PathFileNameOnly(dst) + L" copied; ";
+        return true;
+    }
+    DWORD err = GetLastError();
+    std::wstring newPath = dst + L".new";
+    DeleteFileW(newPath.c_str());
+    if (!CopyFileOverwriteWritable(src, newPath)) {
+        WCHAR hexBuf[32] = {};
+        swprintf(hexBuf, 32, L"0x%08lX", static_cast<unsigned long>(err));
+        detailLog += L"copy " + PathFileNameOnly(dst) + L" failed err=" + hexBuf + L"; ";
+        return false;
+    }
+    if (!MoveFileExW(newPath.c_str(), dst.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT)) {
+        detailLog += L"stage " + PathFileNameOnly(dst) + L" failed; ";
+        return false;
+    }
+    needsReboot = true;
+    detailLog += PathFileNameOnly(dst) + L" staged for reboot; ";
+    return true;
+}
+
+std::vector<std::wstring> CollectXpDisplayHardwareIds() {
+    static const LPCWSTR kPreferred[] = {
+        L"PCI\\VEN_1AF4&DEV_1050&CC_0300",
+        L"PCI\\VEN_1AF4&DEV_1050&CC_0380",
+        L"PCI\\VEN_1AF4&DEV_1050",
+    };
+    std::vector<std::wstring> out;
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (hDevInfo != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA devData = {};
+        devData.cbSize = sizeof(devData);
+        for (DWORD idx = 0; SetupDiEnumDeviceInfo(hDevInfo, idx, &devData); ++idx) {
+            auto hwIds = GetDevRegistryMultiSzProperty(hDevInfo, &devData, SPDRP_HARDWAREID);
+            bool isVirtioGpu = false;
+            for (const auto& id : hwIds) {
+                if (ContainsInsensitive(id, L"ven_1af4&dev_1050")) {
+                    isVirtioGpu = true;
+                    break;
+                }
+            }
+            if (!isVirtioGpu) continue;
+            for (LPCWSTR pref : kPreferred) {
+                for (const auto& id : hwIds) {
+                    if (_wcsicmp(id.c_str(), pref) != 0) continue;
+                    bool dup = false;
+                    for (const auto& existing : out) {
+                        if (_wcsicmp(existing.c_str(), pref) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) out.push_back(pref);
+                }
+            }
+        }
+        SetupDiDestroyDeviceInfoList(hDevInfo);
+    }
+    if (out.empty()) {
+        for (LPCWSTR pref : kPreferred) out.push_back(pref);
+    }
+    return out;
+}
+
+void WriteInstalledDisplayDriversReg(const wchar_t* subKey, int& written, std::wstring& detailLog) {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey, 0, KEY_SET_VALUE | Native64RegFlag(), &hk) != ERROR_SUCCESS) {
+        return;
+    }
+    static const wchar_t kMultiSz[] = L"vagdisp\0";
+    if (RegSetValueExW(hk, L"InstalledDisplayDrivers", 0, REG_MULTI_SZ,
+                       reinterpret_cast<const BYTE*>(kMultiSz), sizeof(kMultiSz)) == ERROR_SUCCESS) {
+        ++written;
+    }
+    RegCloseKey(hk);
+}
+
+bool ApplyXpNeptuneDisplaySelection(std::wstring& detailLog) {
+    int written = 0;
+    for (DWORD i = 0; ; ++i) {
+        DISPLAY_DEVICEW dd = {};
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (_wcsnicmp(dd.DeviceID, L"PCI\\VEN_1AF4&DEV_1050", 21) != 0) continue;
+        std::wstring regPath = dd.DeviceKey;
+        if (_wcsnicmp(regPath.c_str(), L"\\Registry\\Machine\\", 18) == 0) {
+            regPath = regPath.substr(18);
+        }
+        if (!regPath.empty()) {
+            WriteInstalledDisplayDriversReg(regPath.c_str(), written, detailLog);
+        }
+    }
+    for (const auto& dev : InspectVirtioGpuDevices()) {
+        if (dev.driverKey.empty()) continue;
+        std::wstring base = L"SYSTEM\\CurrentControlSet\\Control\\Class\\" + dev.driverKey;
+        WriteInstalledDisplayDriversReg(base.c_str(), written, detailLog);
+        std::wstring settings = base + L"\\Settings";
+        WriteInstalledDisplayDriversReg(settings.c_str(), written, detailLog);
+    }
+    WriteInstalledDisplayDriversReg(L"SYSTEM\\CurrentControlSet\\Services\\vagvbe\\Device0", written, detailLog);
+    detailLog += L"InstalledDisplayDrivers entries=";
+    WCHAR numBuf[32] = {};
+    swprintf(numBuf, 32, L"%d", written);
+    detailLog += numBuf;
+    detailLog += L"; ";
+    return written > 0;
+}
+
+bool InstallXpNeptuneUnifiedPostInstall(const std::wstring& infPath, bool& needsReboot,
+                                        std::wstring& detailLog) {
+    size_t slash = infPath.find_last_of(L"\\/");
+    std::wstring infDir = (slash == std::wstring::npos) ? L"." : infPath.substr(0, slash);
+    std::wstring sysDir = NativeSystemDir();
+    std::wstring drvDir = sysDir + L"\\drivers";
+
+    if (!EnsureSystemFileUpdated(infDir + L"\\vagdisp.dll", sysDir + L"\\vagdisp.dll",
+                                 true, needsReboot, detailLog)) return false;
+    if (!EnsureSystemFileUpdated(infDir + L"\\vagvbe.sys", drvDir + L"\\vagvbe.sys",
+                                 true, needsReboot, detailLog)) return false;
+    if (!EnsureSystemFileUpdated(infDir + L"\\xpnpt.sys", drvDir + L"\\xpnpt.sys",
+                                 true, needsReboot, detailLog)) return false;
+    EnsureSystemFileUpdated(infDir + L"\\vaggl.dll", sysDir + L"\\vaggl.dll",
+                            false, needsReboot, detailLog);
+    EnsureSystemFileUpdated(infDir + L"\\vagd3d9.dll", sysDir + L"\\vagd3d9.dll",
+                            false, needsReboot, detailLog);
+
+    std::wstring appSrc = infDir + L"\\app-local";
+    if (DirExists(appSrc)) {
+        std::wstring vgDir = NativeProgramFiles() + L"\\Virtual Aero Glass";
+        std::wstring appDst = vgDir + L"\\app-local";
+        if (!DirExists(vgDir)) CreateDirectoryW(vgDir.c_str(), nullptr);
+        if (!DirExists(appDst)) CreateDirectoryW(appDst.c_str(), nullptr);
+        static const LPCWSTR kAppLocal[] = {L"d3d9.dll", L"d3d8.dll", L"ddraw.dll", L"opengl32.dll"};
+        int copied = 0;
+        for (LPCWSTR name : kAppLocal) {
+            std::wstring src = appSrc + L"\\" + name;
+            if (!FileExists(src)) continue;
+            std::wstring dst = appDst + L"\\" + name;
+            if (!FileExists(dst) || !FilesIdenticalBytes(src, dst)) {
+                if (CopyFileOverwriteWritable(src, dst)) ++copied;
+            }
+        }
+        WCHAR numBuf[32] = {};
+        swprintf(numBuf, 32, L"%d", copied);
+        detailLog += L"app-local copied=" + std::wstring(numBuf) + L" -> " + appDst + L"; ";
+    }
+
+    if (!ApplyXpNeptuneDisplaySelection(detailLog)) {
+        detailLog += L"warning: no active display registry key updated; ";
+    }
+    needsReboot = true;
     return true;
 }
 
@@ -2100,12 +2340,17 @@ void RunInstallationWorker() {
 
     bool skipDriver = g_opts.noDriver || drvInf.empty();
     g_outcome.driverSkipped = skipDriver;
+    if (g_opts.xpDriverOnly && skipDriver) {
+        failWith(L"XP driver-only mode requires an XP display driver INF (xpnpt.inf/viogpu_xp.inf).",
+                 L"XP 驱动单独安装模式需要可用的 XP 显卡驱动 INF（xpnpt.inf/viogpu_xp.inf）。");
+        return;
+    }
     if (!skipDriver && !FileExists(drvInf)) {
         failWith(L"Driver INF not found for " + arch + L": " + drvInf,
                  L"未找到适用于 " + arch + L" 的驱动 INF 文件: " + drvInf);
         return;
     }
-    if (!FileExists(agentSrc)) {
+    if (!g_opts.xpDriverOnly && !FileExists(agentSrc)) {
         failWith(L"Guest Agent binary not found for " + arch + L": " + agentSrc,
                  L"未找到适用于 " + arch + L" 的客户机代理程序: " + agentSrc);
         return;
@@ -2212,6 +2457,11 @@ void RunInstallationWorker() {
         if (InstallLegacyPnPDisplayDriver(drvInf, legacyReboot, legacyDetail)) {
             LogLine(L"  [legacy-pnp] " + legacyDetail);
             if (legacyReboot) g_outcome.needsReboot = true;
+        } else if (IsXpNeptuneUnifiedInf(drvInf)) {
+            LogLine(L"  [legacy-pnp] failed (" + legacyDetail + L")");
+            failWith(L"XP Neptune display driver install failed (" + legacyDetail + L").",
+                     L"XP Neptune 显卡驱动安装失败（" + legacyDetail + L"）。");
+            return;
         } else {
             LogLine(L"  [legacy-pnp] fallback to InstallHinfSection (" + legacyDetail + L")");
             DWORD rc = 1;
@@ -2384,6 +2634,14 @@ void RunInstallationWorker() {
 
         // Install Khronos Vulkan Loader (vulkan-1.dll x64 + x86) with version guard on Win7+.
         InstallBundledVulkanLoader(g_isoRoot, nt, is64);
+    }
+
+    if (g_opts.xpDriverOnly) {
+        g_outcome.succeeded = true;
+        LogLine(L"  XP driver-only install complete.");
+        CloseInstallLog();
+        if (g_mainHwnd) PostMessageW(g_mainHwnd, WM_APP_INSTALL_DONE, 0, 0);
+        return;
     }
 
     // Step 4: Configure WebClient for Shared Folders
@@ -3291,6 +3549,8 @@ void ParseCommandLine() {
             explicitNoWinSat = true;
         } else if (arg == L"/nodriver" || arg == L"-nodriver") {
             g_opts.noDriver = true;
+        } else if (arg == L"/xpdriveronly" || arg == L"-xpdriveronly") {
+            g_opts.xpDriverOnly = true;
         } else if (arg == L"/enable-dev-harness" || arg == L"-enable-dev-harness") {
             g_opts.enableDevHarness = true;
         }

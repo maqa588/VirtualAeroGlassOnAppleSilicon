@@ -10,6 +10,7 @@
 #define VAG_NPT_KERNEL_IOCTL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define VAG_NPT_MAX_SUBMIT_BYTES 3584UL
+#define VAG_NPT_RING_CTL_MAX     128UL
 #define VAG_NPT_MAX_KBLOBS       8UL
 
 #define VAG_NPT_OP_PING          1UL
@@ -40,5 +41,17 @@ typedef struct _VAG_NPT_SUBMIT_REQ {
     ULONG pad;
     UCHAR data[VAG_NPT_MAX_SUBMIT_BYTES];
 } VAG_NPT_SUBMIT_REQ;
+
+#ifndef VAG_NPT_SUBMIT_RING_DEFINED
+#define VAG_NPT_SUBMIT_RING_DEFINED
+/* First 16 bytes match VAG_NPT_SUBMIT_REQ for small ring control commands. */
+typedef struct _VAG_NPT_SUBMIT_RING {
+    ULONG op;      /* VAG_NPT_OP_SUBMIT_3D */
+    ULONG ctxId;
+    ULONG bytes;
+    ULONG pad;
+    UCHAR data[VAG_NPT_RING_CTL_MAX];
+} VAG_NPT_SUBMIT_RING;
+#endif
 
 #endif /* VAG_KERNEL_NPT_H */

@@ -9,6 +9,11 @@
 #include <d3dnthal.h>
 #include <ntddvdeo.h>
 #include "vagkernelnpt.h"
+#include "vagnptring.h"
+
+#ifndef VAG_METAL_CLEAR
+#define VAG_METAL_CLEAR 1
+#endif
 
 
 typedef struct {
@@ -97,6 +102,7 @@ typedef struct {
     DWORD fvf;
     ULONG neptuneCtxId;
     HANDLE miniport;
+    VAG_NPT_RING nptRing;
 } VAG_D3D_CTX;
 
 static BOOL VagNptCall(HANDLE miniport, VAG_NPT_REQ *req)
@@ -145,6 +151,25 @@ static VAG_SURF_ENTRY *AllocSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
     return NULL;
 }
 
+static VOID ZeroBytes(PVOID buf, SIZE_T len);
+
+static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
+{
+    if (!ctx) return;
+    if (ctx->nptRing.open || ctx->nptRing.ringResId || ctx->nptRing.readResId) {
+        VagNptRingClose(&ctx->nptRing);
+    }
+    if (ctx->neptuneCtxId && ctx->miniport) {
+        VAG_NPT_REQ req;
+        ZeroBytes(&req, sizeof(req));
+        req.op = VAG_NPT_OP_CTX_DESTROY;
+        req.ctxId = ctx->neptuneCtxId;
+        (VOID)VagNptCall(ctx->miniport, &req);
+    }
+    ctx->neptuneCtxId = 0;
+    ctx->miniport = NULL;
+}
+
 #pragma optimize("", off)
 static VOID FreeSurfacesForLocal(PDD_DIRECTDRAW_LOCAL ddlcl)
 {
@@ -161,8 +186,8 @@ static VOID FreeSurfacesForLocal(PDD_DIRECTDRAW_LOCAL ddlcl)
     for (i = 0; i < VAG_MAX_D3D_CTX; ++i) {
         VAG_D3D_CTX *c = &g_contexts[i];
         if (c->active && c->ddlcl == ddlcl) {
+            VagMetalShutdown(c);
             c->active = FALSE;
-            c->neptuneCtxId = 0;
         }
     }
 }
@@ -287,7 +312,16 @@ static VOID ClearSurfaceColor(VAG_SURF_ENTRY *rt, DWORD color, const RECT *rects
 {
     ULONG r, y, x;
     UCHAR *base;
+    RECT full;
     if (!rt || rt->fpVidMem < 0x10000UL || (rt->bpp != 32 && rt->bpp != 16)) return;
+    if (count == 0 || !rects) {
+        full.left = 0;
+        full.top = 0;
+        full.right = (LONG)rt->width;
+        full.bottom = (LONG)rt->height;
+        rects = &full;
+        count = 1;
+    }
     base = (UCHAR *)rt->fpVidMem;
     for (r = 0; r < count; ++r) {
         LONG x0 = rects[r].left;
@@ -430,11 +464,25 @@ static DWORD APIENTRY VagDD_CreateSurface(PDD_CREATESURFACEDATA d)
 
 static DWORD APIENTRY VagDD_DestroySurface(PDD_DESTROYSURFACEDATA d)
 {
+    ULONG i;
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
-    if (d->lpDDSurface && d->lpDDSurface->lpGbl && d->lpDDSurface->lpGbl->dwReserved1) {
-        EngFreeUserMem((PVOID)d->lpDDSurface->lpGbl->dwReserved1);
-        d->lpDDSurface->lpGbl->dwReserved1 = 0;
-        d->lpDDSurface->lpGbl->fpVidMem = 0;
+    if (d->lpDDSurface) {
+        DD_SURFACE_GLOBAL *gbl = d->lpDDSurface->lpGbl;
+        for (i = 0; i < VAG_MAX_SURFACES; ++i) {
+            if (g_surfaces[i].active &&
+                (g_surfaces[i].lcl == d->lpDDSurface || (gbl && g_surfaces[i].gbl == gbl))) {
+                g_surfaces[i].active = FALSE;
+                g_surfaces[i].lcl = NULL;
+                g_surfaces[i].gbl = NULL;
+                g_surfaces[i].fpVidMem = 0;
+                g_surfaces[i].neptuneResId = 0;
+            }
+        }
+        if (gbl && gbl->dwReserved1) {
+            EngFreeUserMem((PVOID)gbl->dwReserved1);
+            gbl->dwReserved1 = 0;
+            gbl->fpVidMem = 0;
+        }
     }
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -695,22 +743,141 @@ static DWORD APIENTRY VagD3D_ContextDestroy(LPD3DNTHAL_CONTEXTDESTROYDATA d)
     if (!d) return DDHAL_DRIVER_NOTHANDLED;
     if (d->dwhContext >= 1 && d->dwhContext <= VAG_MAX_D3D_CTX) {
         VAG_D3D_CTX *ctx = &g_contexts[d->dwhContext - 1];
-        if (ctx->neptuneCtxId && ctx->miniport) {
-            VAG_NPT_REQ req;
-            ZeroBytes(&req, sizeof(req));
-            req.op = VAG_NPT_OP_CTX_DESTROY;
-            req.ctxId = ctx->neptuneCtxId;
-            (VOID)VagNptCall(ctx->miniport, &req);
-        }
+        VagMetalShutdown(ctx);
         ctx->active = FALSE;
-        ctx->neptuneCtxId = 0;
-        ctx->miniport = NULL;
         d->ddrval = DD_OK;
     } else {
         d->ddrval = DDERR_INVALIDPARAMS;
     }
     return DDHAL_DRIVER_HANDLED;
 }
+
+#if VAG_METAL_CLEAR
+static ULONG VagComputeReadBlobSize(ULONG w, ULONG h)
+{
+    ULONG pitch = (w * 4UL + 255UL) & ~255UL;
+    ULONG raw;
+    if (!w || !h || w > 8192UL || h > 8192UL) return 0;
+    raw = pitch * h;
+    if (raw < pitch || raw > VAG_NPT_MAX_BLOB_BYTES - 4095UL) return 0;
+    return (raw + 4095UL) & ~4095UL;
+}
+
+static BOOL VagMetalEnsureDevice(VAG_D3D_CTX *ctx, ULONG w, ULONG h)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    ULONG fl = 0;
+    ULONG readBytes;
+
+    if (r->dead || !ctx->neptuneCtxId || !ctx->miniport) return FALSE;
+    if (r->devReady) return TRUE;
+
+    readBytes = VagComputeReadBlobSize(w, h);
+    if (!readBytes) return FALSE;
+
+    if (!r->open) {
+        if (!VagNptRingOpen(r, ctx->miniport, ctx->neptuneCtxId, readBytes)) {
+            return FALSE;
+        }
+    }
+    if (!VagNptCmdCreateDevice(r, &fl)) {
+        VagNptRingClose(r);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL VagMetalEnsureTarget(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    ULONG needed;
+    if (!r->devReady || !rt || !rt->width || !rt->height) return FALSE;
+    needed = VagComputeReadBlobSize(rt->width, rt->height);
+    if (!needed || needed > r->readSize) return FALSE;
+
+    if (r->rtHandle == rt->handle &&
+        r->rtW == rt->width &&
+        r->rtH == rt->height &&
+        r->rtTexId && r->rtvId && r->stgTexId) {
+        return TRUE;
+    }
+
+    if (r->rtvId)    { VagNptCmdRelease(r, r->rtvId);    r->rtvId = 0; }
+    if (r->stgTexId) { VagNptCmdRelease(r, r->stgTexId); r->stgTexId = 0; }
+    if (r->rtTexId)  { VagNptCmdRelease(r, r->rtTexId);  r->rtTexId = 0; }
+
+    if (!VagNptCmdCreateTex2d(r, rt->width, rt->height, VAG_DXGI_FORMAT_B8G8R8A8_UNORM,
+                              VAG_D3D11_USAGE_DEFAULT, VAG_D3D11_BIND_RENDER_TARGET,
+                              0UL, &r->rtTexId)) {
+        return FALSE;
+    }
+    if (!VagNptCmdCreateTex2d(r, rt->width, rt->height, VAG_DXGI_FORMAT_B8G8R8A8_UNORM,
+                              VAG_D3D11_USAGE_STAGING, 0UL,
+                              VAG_D3D11_CPU_ACCESS_READ, &r->stgTexId)) {
+        return FALSE;
+    }
+    if (!VagNptCmdCreateRtv(r, r->rtTexId, &r->rtvId)) {
+        return FALSE;
+    }
+    r->rtHandle = rt->handle;
+    r->rtW = rt->width;
+    r->rtH = rt->height;
+    return TRUE;
+}
+
+static BOOL VagMetalClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
+                          DWORD color, const RECT *rects, ULONG count)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    ULONG rgba[4];
+    DWORD useColor = color;
+
+    if (!rt || rt->bpp != 32 || rt->fpVidMem < 0x10000UL ||
+        !rt->width || !rt->height || rt->pitch < (LONG)(rt->width * 4UL)) {
+        return FALSE;
+    }
+    /* Only full-target clear uses ClearRenderTargetView directly. */
+    if (count > 0 && rects) {
+        if (count != 1 ||
+            rects[0].left > 0 || rects[0].top > 0 ||
+            rects[0].right < (LONG)rt->width || rects[0].bottom < (LONG)rt->height) {
+            return FALSE;
+        }
+    }
+
+    if (!VagMetalEnsureDevice(ctx, rt->width, rt->height)) {
+        ++r->metalFallback;
+        return FALSE;
+    }
+    if (!VagMetalEnsureTarget(ctx, rt)) {
+        VagNptRingClose(r);
+        ++r->metalFallback;
+        return FALSE;
+    }
+
+#ifdef VAG_METAL_SMOKING_GUN_COLOR
+    useColor = VAG_METAL_SMOKING_GUN_COLOR;
+#endif
+    rgba[0] = VagByteToFloatBits((useColor >> 16) & 0xFFUL); /* R */
+    rgba[1] = VagByteToFloatBits((useColor >> 8)  & 0xFFUL); /* G */
+    rgba[2] = VagByteToFloatBits( useColor        & 0xFFUL); /* B */
+    rgba[3] = VagByteToFloatBits((useColor >> 24) & 0xFFUL); /* A */
+
+    if (!VagNptCmdOmSetRt(r, r->rtvId, 0) ||
+        !VagNptCmdClearRtv(r, r->rtvId, rgba) ||
+        !VagNptCmdCopyResource(r, r->stgTexId, r->rtTexId) ||
+        !VagNptCmdFlush(r) ||
+        !VagNptCmdMapReadTex2d(r, r->stgTexId, rt->width, rt->height,
+                               (PUCHAR)rt->fpVidMem, rt->pitch)) {
+        VagNptRingClose(r);
+        ++r->metalFallback;
+        return FALSE;
+    }
+
+    ++r->metalClearOk;
+    return TRUE;
+}
+#endif
 
 static DWORD APIENTRY VagD3D_ValidateTextureStageState(LPD3DNTHAL_VALIDATETEXTURESTAGESTATEDATA d)
 {
@@ -830,7 +997,12 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                 advance = 16 + cnt * sizeof(RECT);
                 if (pos + advance <= end && (cl->dwFlags & 1 /* D3DCLEAR_TARGET */)) {
                     VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->rtHandle);
-                    ClearSurfaceColor(rt, cl->dwColor, cl->Rects, cnt);
+#if VAG_METAL_CLEAR
+                    if (!VagMetalClear(ctx, rt, cl->dwColor, cl->Rects, cnt))
+#endif
+                    {
+                        ClearSurfaceColor(rt, cl->dwColor, cl->Rects, cnt);
+                    }
                 }
             }
             break;
@@ -1553,6 +1725,13 @@ BOOL APIENTRY VagEnableDirectDraw(DHPDEV dhpdev,
 
 VOID APIENTRY VagDisableDirectDraw(DHPDEV dhpdev)
 {
+    ULONG i;
     UNREFERENCED_PARAMETER(dhpdev);
+    for (i = 0; i < VAG_MAX_D3D_CTX; ++i) {
+        if (g_contexts[i].active || g_contexts[i].neptuneCtxId) {
+            VagMetalShutdown(&g_contexts[i]);
+            g_contexts[i].active = FALSE;
+        }
+    }
     g_ddMiniport = NULL;
 }

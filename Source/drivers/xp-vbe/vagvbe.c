@@ -613,6 +613,56 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
         }
         break;
 
+    case IOCTL_VIDEO_SHARE_VIDEO_MEMORY:
+        if (RequestPacket->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY) ||
+            RequestPacket->OutputBufferLength < sizeof(VIDEO_SHARE_MEMORY_INFORMATION)) {
+            Status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            PVIDEO_SHARE_MEMORY vsm = (PVIDEO_SHARE_MEMORY)RequestPacket->InputBuffer;
+            PVIDEO_SHARE_MEMORY_INFORMATION vsmi = (PVIDEO_SHARE_MEMORY_INFORMATION)RequestPacket->OutputBuffer;
+            if (vsm->ViewOffset >= Ext->VramSize) {
+                Status = ERROR_INVALID_PARAMETER;
+            } else {
+                ULONG maxLen = Ext->VramSize - vsm->ViewOffset;
+                ULONG mapLen = vsm->ViewSize ? vsm->ViewSize : maxLen;
+                if (mapLen > maxLen) {
+                    Status = ERROR_INVALID_PARAMETER;
+                } else {
+                    PHYSICAL_ADDRESS phys = Ext->FbPhysAddr;
+                    ULONG inIoSpace = VIDEO_MEMORY_SPACE_MEMORY |
+                                      VIDEO_MEMORY_SPACE_USER_MODE |
+                                      VIDEO_MEMORY_SPACE_P6CACHE;
+                    /* VideoPortMapMemory reads the target process handle from *VirtualAddress. */
+                    PVOID virtAddr = vsm->ProcessHandle;
+                    phys.QuadPart += (LONGLONG)vsm->ViewOffset;
+                    Status = VideoPortMapMemory(Ext, phys, &mapLen, &inIoSpace, &virtAddr);
+                    if (Status != NO_ERROR) {
+                        mapLen = vsm->ViewSize ? vsm->ViewSize : maxLen;
+                        inIoSpace = VIDEO_MEMORY_SPACE_MEMORY |
+                                    VIDEO_MEMORY_SPACE_USER_MODE;
+                        virtAddr = vsm->ProcessHandle;
+                        Status = VideoPortMapMemory(Ext, phys, &mapLen, &inIoSpace, &virtAddr);
+                    }
+                    if (Status == NO_ERROR) {
+                        vsmi->SharedViewOffset = vsm->ViewOffset;
+                        vsmi->SharedViewSize = mapLen;
+                        vsmi->VirtualAddress = virtAddr;
+                        Info = sizeof(VIDEO_SHARE_MEMORY_INFORMATION);
+                    }
+                }
+            }
+        }
+        break;
+
+    case IOCTL_VIDEO_UNSHARE_VIDEO_MEMORY:
+        if (RequestPacket->InputBufferLength < sizeof(VIDEO_SHARE_MEMORY)) {
+            Status = ERROR_INSUFFICIENT_BUFFER;
+        } else {
+            PVIDEO_SHARE_MEMORY vsm = (PVIDEO_SHARE_MEMORY)RequestPacket->InputBuffer;
+            Status = VideoPortUnmapMemory(Ext, vsm->RequestedVirtualAddress, vsm->ProcessHandle);
+        }
+        break;
+
     case IOCTL_VIDEO_RESET_DEVICE:
         VagVbeWriteReg(Ext, VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         Ext->ModeSet = FALSE;

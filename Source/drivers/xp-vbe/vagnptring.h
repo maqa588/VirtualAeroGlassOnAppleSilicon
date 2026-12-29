@@ -41,17 +41,34 @@
 #define VAG_NPT_IFACE_D3D11_CTX       76UL
 #define VAG_NPT_COM(iface, method)    (0xFF000000UL | ((ULONG)(iface) << 8) | (ULONG)(method))
 
-#define VAG_DXGI_FORMAT_B8G8R8A8_UNORM 87UL
-#define VAG_DXGI_FORMAT_B5G6R5_UNORM   85UL
+#define VAG_DXGI_FORMAT_R16G16B16A16_FLOAT 10UL
+#define VAG_DXGI_FORMAT_R16G16B16A16_UNORM 11UL
+#define VAG_DXGI_FORMAT_R8G8B8A8_SNORM     31UL
+#define VAG_DXGI_FORMAT_R16G16_FLOAT       34UL
+#define VAG_DXGI_FORMAT_R16G16_UNORM       35UL
+#define VAG_DXGI_FORMAT_R32_FLOAT          41UL
+#define VAG_DXGI_FORMAT_D24_UNORM_S8_UINT  45UL
+#define VAG_DXGI_FORMAT_R8G8_SNORM         51UL
+#define VAG_DXGI_FORMAT_R16_FLOAT          54UL
+#define VAG_DXGI_FORMAT_D16_UNORM          55UL
+#define VAG_DXGI_FORMAT_R16_UNORM          56UL
+#define VAG_DXGI_FORMAT_B5G6R5_UNORM       85UL
+#define VAG_DXGI_FORMAT_B5G5R5A1_UNORM     86UL
+#define VAG_DXGI_FORMAT_B8G8R8A8_UNORM     87UL
+#define VAG_DXGI_FORMAT_B4G4R4A4_UNORM     115UL
 #define VAG_DXGI_FORMAT_R32G32B32A32_FLOAT 2UL
 #define VAG_DXGI_FORMAT_R32G32B32_FLOAT    6UL
 #define VAG_DXGI_FORMAT_R32G32_FLOAT       16UL
+#define VAG_DXGI_FORMAT_R32_UINT           42UL
+#define VAG_DXGI_FORMAT_R16_UINT           57UL
 #define VAG_D3D11_USAGE_DEFAULT        0UL
 #define VAG_D3D11_USAGE_STAGING        3UL
 #define VAG_D3D11_BIND_VERTEX_BUFFER   1UL
+#define VAG_D3D11_BIND_INDEX_BUFFER    2UL
 #define VAG_D3D11_BIND_CONSTANT_BUFFER 4UL
 #define VAG_D3D11_BIND_SHADER_RESOURCE 8UL
 #define VAG_D3D11_BIND_RENDER_TARGET   0x20UL
+#define VAG_D3D11_BIND_DEPTH_STENCIL   0x40UL
 #define VAG_D3D11_CPU_ACCESS_READ      0x20000UL
 #define VAG_D3D11_FILL_SOLID           3UL
 #define VAG_D3D11_CULL_NONE            1UL
@@ -73,17 +90,79 @@ typedef struct _VAG_NPT_SUBMIT_RING {
 } VAG_NPT_SUBMIT_RING;
 #endif
 
-#define VAG_NPT_TEX_CACHE 4
+#define VAG_NPT_TEX_CACHE 256 /* bounded FIFO, power of two */
 typedef struct _VAG_NPT_TEX_ENTRY {
     ULONG     gen;
     ULONG     handle;
     ULONG     w;
     ULONG     h;
     ULONG     bppBytes;
-    ULONG     version;
+    ULONG     dxgiFmt;
+    ULONG     versions[6];
+    ULONG     faceGen[6];
+    ULONG     texHash;
     ULONGLONG texId;
     ULONGLONG srvId;
 } VAG_NPT_TEX_ENTRY;
+
+#define VAG_NPT_BUF_CACHE 512 /* bounded FIFO, power of two */
+typedef struct _VAG_NPT_BUF_ENTRY {
+    ULONG     gen;
+    ULONG     version;
+    ULONG     size;
+    ULONG     bindFlags;
+    ULONG     sampleHash;
+    ULONGLONG bufId;
+} VAG_NPT_BUF_ENTRY;
+
+#define VAG_NPT_DS_CACHE 8 /* bounded FIFO, power of two */
+typedef struct _VAG_NPT_DS_ENTRY {
+    ULONG     gen;
+    ULONG     handle;
+    ULONG     w;
+    ULONG     h;
+    ULONG     dxgiFmt;
+    ULONGLONG texId;
+    ULONGLONG dsvId;
+} VAG_NPT_DS_ENTRY;
+
+#define VAG_NPT_DS_STATE_CACHE 16 /* bounded FIFO, power of two */
+typedef struct _VAG_NPT_DS_DESC {
+    ULONG depthEnable;
+    ULONG depthWriteMask;
+    ULONG depthFunc;
+    ULONG stencilEnable;
+    ULONG stencilReadMask;
+    ULONG stencilWriteMask;
+    ULONG frontFail;
+    ULONG frontDepthFail;
+    ULONG frontPass;
+    ULONG frontFunc;
+    ULONG backFail;
+    ULONG backDepthFail;
+    ULONG backPass;
+    ULONG backFunc;
+} VAG_NPT_DS_DESC;
+
+#define VAG_NPT_RT_POOL 15 /* 1 active + 15 pooled = 16 cached RTs */
+#define VAG_NPT_BLEND_CACHE 32 /* power of two */
+
+typedef struct _VAG_NPT_RT_SLOT {
+    ULONG     rtHandle;
+    ULONG     rtGen;
+    ULONG     rtW;
+    ULONG     rtH;
+    ULONG     rtBpp;
+    ULONG     rtDxgiFmt;
+    ULONGLONG rtTexId;
+    ULONGLONG rtvId;
+    ULONGLONG rtSrvId;
+    ULONGLONG stgTexId;
+    BOOL      rtValid;
+    BOOL      rtDirty;
+    ULONG     rtFpVidMem;
+    ULONG     rtLastUse;
+} VAG_NPT_RT_SLOT;
 
 typedef struct _VAG_NPT_RING {
     BOOL      open;
@@ -113,11 +192,14 @@ typedef struct _VAG_NPT_RING {
     ULONG     workaroundFlags;
 
     ULONG     rtHandle;
+    ULONG     rtGen;
     ULONG     rtW;
     ULONG     rtH;
-    ULONG     rtBpp;            /* bytes per pixel: 2 or 4 */
+    ULONG     rtBpp;            /* bytes per pixel: 2, 4, or 8 */
+    ULONG     rtDxgiFmt;
     ULONGLONG rtTexId;
     ULONGLONG rtvId;
+    ULONGLONG rtSrvId;          /* non-zero for zero-copy 2D RTT textures */
     ULONGLONG stgTexId;
 
     /* Minimal triangle pipeline (fixed DXBC + dynamic VB) */
@@ -125,6 +207,9 @@ typedef struct _VAG_NPT_RING {
     BOOL      rtValid;          /* Metal RT texture is authoritative */
     BOOL      rtDirty;          /* fpVidMem stale; sync before CPU access */
     ULONG     rtFpVidMem;       /* backing surface pointer for sync lookup */
+    ULONG     rtLastUse;
+    ULONG     rtUseSeq;
+    VAG_NPT_RT_SLOT rtPool[VAG_NPT_RT_POOL]; /* pooled inactive RTs */
     ULONGLONG vbId;
     ULONGLONG vsId;
     ULONGLONG psId;
@@ -134,8 +219,9 @@ typedef struct _VAG_NPT_RING {
     /* Cached D3D11 state objects keyed by packed D3D9 state tuple */
     ULONG     blendNext;
     ULONG     blendCount;
-    ULONGLONG blendId[8];
-    ULONG     blendKey[8];
+    ULONGLONG blendId[VAG_NPT_BLEND_CACHE];
+    ULONG     blendKey[VAG_NPT_BLEND_CACHE];
+    ULONG     blendKey1[VAG_NPT_BLEND_CACHE];
     ULONG     rsNext;
     ULONG     rsCount;
     ULONGLONG rsStateId[4];
@@ -148,11 +234,65 @@ typedef struct _VAG_NPT_RING {
     BOOL      psCbValid;
     VAG_NPT_TEX_ENTRY texCache[VAG_NPT_TEX_CACHE];
     ULONG     texNext;
+    VAG_NPT_BUF_ENTRY bufCache[VAG_NPT_BUF_CACHE];
+    ULONG     bufNext;
+    VAG_NPT_DS_ENTRY dsCache[VAG_NPT_DS_CACHE];
+    ULONG     dsNext;
+    ULONGLONG dsStateId[VAG_NPT_DS_STATE_CACHE];
+    ULONG     dsStateKey0[VAG_NPT_DS_STATE_CACHE];
+    ULONG     dsStateKey1[VAG_NPT_DS_STATE_CACHE];
+    ULONG     dsStateNext;
     ULONGLONG lastSrvId;
     ULONGLONG lastSampId;
-    ULONGLONG sampId[8];
-    ULONG     sampKey[8];
+    ULONGLONG sampId[16];
+    ULONG     sampKey[16];
     ULONG     sampNext;
+    ULONGLONG syncSrcId;
+    ULONGLONG syncDstId;
+    ULONG     pendingDraws;
+    ULONGLONG pendingBytes;
+
+    /* Per-context D3D11 bound state cache (dedup redundant ring commands). */
+    BOOL      boundRtvValid;
+    ULONGLONG boundRtvId;
+    ULONGLONG boundDsvId;
+    BOOL      boundBlendValid;
+    ULONGLONG boundBlendId;
+    ULONG     boundBlendFactor;
+    ULONG     boundBlendMask;
+    BOOL      boundDsValid;
+    ULONGLONG boundDsId;
+    ULONG     boundStencilRef;
+    BOOL      boundRsValid;
+    ULONGLONG boundRsId;
+    BOOL      boundScissorValid;
+    LONG      boundScissor[4];
+    BOOL      boundVpValid;
+    ULONG     boundVp[4];
+    BOOL      boundIlValid;
+    ULONGLONG boundIlId;
+    BOOL      boundTopoValid;
+    ULONG     boundTopo;
+    BOOL      boundVsValid;
+    ULONGLONG boundVsId;
+    BOOL      boundPsValid;
+    ULONGLONG boundPsId;
+    ULONGLONG boundVsCb[3];
+    ULONGLONG boundPsCb[3];
+    BOOL      boundVsCbValid[3];
+    BOOL      boundPsCbValid[3];
+    ULONGLONG boundSrv[16];
+    BOOL      boundSrvValid[16];
+    ULONGLONG boundSamp[16];
+    BOOL      boundSampValid[16];
+    BOOL      boundVbValid;
+    ULONGLONG boundVbId;
+    ULONG     boundVbStride;
+    ULONG     boundVbOffset;
+    BOOL      boundIbValid;
+    ULONGLONG boundIbId;
+    ULONG     boundIbFmt;
+    ULONG     boundIbOffset;
 
     ULONG     metalClearOk;
     ULONG     metalFallback;
@@ -160,6 +300,68 @@ typedef struct _VAG_NPT_RING {
     ULONG     metalTriFallback;
     ULONG     ringWaitLoops;
 } VAG_NPT_RING;
+
+typedef struct _VAG_PERF {
+    /* 0..15: geometry cache & rejection */
+    ULONG cachedDraw, cachedIndexed, streamDraw, swvpDraw, ffDraw;
+    ULONG rejNotListStrip, rejNoVb, rejNoBufBytes, rejNoFp, rejVbRange;
+    ULONG rejNoIb, rejIbRange, rejBase, rejEnsureVb, rejEnsureIb;
+    ULONG drawCmds;
+    /* 16..27: upload traffic */
+    ULONG bufCreate, bufUpdate, bufUpdateKiB;
+    ULONG cbUpdate, cbUpdateKiB;
+    ULONG texCreate, texUpdate, texUpdateKiB;
+    ULONG streamUpload, streamUploadKiB;
+    ULONG flushCalls, ringWaitOk;
+    /* 28..35: sync & wait */
+    ULONG syncOk, syncFail, flushWaitTimeout, ringWaitLoopsK;
+    ULONG ringCloseCount, lastCloseReason, firstFailCode, firstFailArg;
+    /* 36..47: lifecycle */
+    ULONG rtCreate, rtRelease, rtSameHit;
+    ULONG vsCreate, psCreate, ilCreate, blendCreate, rsCreate, sampCreate;
+    ULONG comRelease, flipSameRt, flipDiffRt;
+    /* 48..55: first failure context & state snapshot */
+    ULONG firstFailRingStatus, firstFailAtDraw, firstFailAtFlip, flipReadFail;
+    ULONG lightingRs, scEnRs, psCodeBytes, psTok0;
+    /* 56..63: sync detail & buffer sizes */
+    ULONG syncSrcFail, syncDstFail, syncMapFail, syncUnmapFail;
+    ULONG syncRepType, syncRepRet, vbBufBytesSample, ibBufBytesSample;
+} VAG_PERF;
+
+typedef struct _VAG_PERF2 {
+    ULONG rejLocked;
+    ULONG rejNeverUnlocked;
+    ULONG rejBadAddress;
+    ULONG d3dBufLock;
+    ULONG d3dBufUnlock;
+    ULONG d3dBufDestroy;
+    ULONG ffGpuCached;
+    ULONG ffGpuStream;
+    ULONG ffFallbackCpu;
+    ULONG ffBatches;
+    ULONG swvpBatches;
+    ULONG streamBatches;
+    ULONG bufCacheEvict;
+    ULONG bufCacheReupload;
+    ULONG stateSent;
+    ULONG stateSkipped;
+    ULONG syncFf;
+    ULONG syncSwvp;
+    ULONG syncStream;
+    ULONG syncCached;
+    ULONG waitSpaceLoopsK;
+    ULONG waitSpaceTimeout;
+    ULONG flushWaitTimeout;
+    ULONG teardownTimeout;
+    ULONGLONG ffBytes;
+    ULONGLONG swvpBytes;
+    ULONGLONG streamBytes;
+    ULONGLONG cacheUploadBytes;
+} VAG_PERF2;
+
+extern VAG_PERF g_perf;
+extern VAG_PERF2 g_perf2;
+VOID VagPerfFirstFail(ULONG code, ULONG arg, ULONG ringStatus);
 
 /* Zero-float IEEE-754 bit encoders */
 ULONG VagByteToFloatBits(ULONG b);
@@ -179,18 +381,29 @@ BOOL VagNptRingFlushWait(VAG_NPT_RING *r, ULONG maxLoops);
 VOID VagNptCmdRelease(VAG_NPT_RING *r, ULONGLONG objId);
 BOOL VagNptCmdCreateDevice(VAG_NPT_RING *r, ULONG *outFl);
 BOOL VagNptCmdCreateTex2d(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG dxgiFmt,
-                          ULONG usage, ULONG bindFlags, ULONG cpuAccess, ULONGLONG *outId);
+                          ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId);
 BOOL VagNptCmdCreateRtv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
+BOOL VagNptCmdCreateDsv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
+BOOL VagNptCmdCreateDsState(VAG_NPT_RING *r, const VAG_NPT_DS_DESC *desc, ULONGLONG *outId);
+BOOL VagNptCmdOmSetDs(VAG_NPT_RING *r, ULONGLONG dsId, ULONG stencilRef);
+BOOL VagNptCmdClearDsv(VAG_NPT_RING *r, ULONGLONG dsvId, ULONG flags,
+                       ULONG depthBits, ULONG stencil);
 BOOL VagNptCmdOmSetRt(VAG_NPT_RING *r, ULONGLONG rtvId, ULONGLONG dsvId);
 BOOL VagNptCmdClearRtv(VAG_NPT_RING *r, ULONGLONG rtvId, const ULONG rgbaBits[4]);
 BOOL VagNptCmdCopyResource(VAG_NPT_RING *r, ULONGLONG dstId, ULONGLONG srcId);
 BOOL VagNptCmdFlush(VAG_NPT_RING *r);
+BOOL VagNptCmdSyncGpu(VAG_NPT_RING *r);
 BOOL VagNptCmdMapReadTex2d(VAG_NPT_RING *r, ULONGLONG stgTexId,
                           ULONG w, ULONG h, ULONG bppBytes,
                           PUCHAR dstBase, LONG dstPitch);
 BOOL VagNptCmdReadback(VAG_NPT_RING *r, PUCHAR dstBase, LONG dstPitch);
+#define VAG_UPLOAD_RAW 0UL
+#define VAG_UPLOAD_XRGB 1UL
+#define VAG_UPLOAD_LUMINANCE 2UL
+#define VAG_UPLOAD_BC 3UL
 BOOL VagNptCmdUpdateTex2d(VAG_NPT_RING *r, ULONGLONG texId, ULONG w, ULONG h,
-                          ULONG bppBytes, const UCHAR *src, LONG pitch);
+                          ULONG bppBytes, const UCHAR *src, LONG pitch,
+                          ULONG slice, ULONG encoding);
 BOOL VagNptCmdCreateSrv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
 BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
                             ULONG addrV, ULONG maxAniso, ULONG borderColor,
@@ -204,16 +417,39 @@ BOOL VagNptCmdCreatePs(VAG_NPT_RING *r, const UCHAR *dxbc, ULONG len, ULONGLONG 
 BOOL VagNptCmdCreatePsVariant(VAG_NPT_RING *r, ULONG mode, ULONG func, ULONGLONG *outId);
 BOOL VagNptCmdCreateCbBuffer(VAG_NPT_RING *r, ULONG bytes, ULONGLONG *outId);
 BOOL VagNptCmdCreateBlendState(VAG_NPT_RING *r, ULONG enable, ULONG srcBlend,
-                               ULONG destBlend, ULONG blendOp, ULONG writeMask,
+                               ULONG destBlend, ULONG blendOp,
+                               ULONG srcBlendAlpha, ULONG destBlendAlpha,
+                               ULONG blendOpAlpha, ULONG writeMask,
                                ULONGLONG *outId);
-BOOL VagNptCmdOmSetBlend(VAG_NPT_RING *r, ULONGLONG blendId, ULONG sampleMask);
+BOOL VagNptCmdOmSetBlend(VAG_NPT_RING *r, ULONGLONG blendId,
+                         ULONG blendFactorArgb, ULONG sampleMask);
 BOOL VagNptCmdCreateRasterizerState(VAG_NPT_RING *r, ULONG fillMode, ULONG cullMode,
                                     ULONG scissorEnable, ULONGLONG *outId);
 BOOL VagNptCmdRsSetScissor(VAG_NPT_RING *r, LONG left, LONG top,
                            LONG right, LONG bottom);
 
+typedef struct _VAG_NPT_INPUT_ELEM {
+    const char *semanticName;
+    ULONG       semanticIndex;
+    ULONG       format;
+    ULONG       inputSlot;
+    ULONG       alignedByteOffset;
+    ULONG       inputSlotClass;
+    ULONG       instanceDataStepRate;
+} VAG_NPT_INPUT_ELEM;
+
 /* Minimal triangle pipeline */
 BOOL VagNptCmdCreatePipeline(VAG_NPT_RING *r);
+BOOL VagNptCmdCreateBufferPublic(VAG_NPT_RING *r, ULONG bytes, ULONG usage,
+                                 ULONG bindFlags, ULONG cpuAccess, ULONGLONG *outId);
+BOOL VagNptCmdCreateVs(VAG_NPT_RING *r, const UCHAR *dxbc, ULONG len, ULONGLONG *outId);
+BOOL VagNptCmdCreateIl(VAG_NPT_RING *r, const VAG_NPT_INPUT_ELEM *elems,
+                       ULONG count, const VOID *sigDxbc, ULONG sigLen,
+                       ULONGLONG *outId);
+BOOL VagNptCmdVsSetCb(VAG_NPT_RING *r, ULONG slot, ULONGLONG cbId);
+BOOL VagNptCmdIaSetIb(VAG_NPT_RING *r, ULONGLONG ibId, ULONG dxgiFmt, ULONG offset);
+BOOL VagNptCmdDrawIndexed(VAG_NPT_RING *r, ULONG indexCount,
+                          ULONG startIndex, LONG baseVertex);
 BOOL VagNptCmdUpdateBuffer(VAG_NPT_RING *r, ULONGLONG resId, ULONG dstOff,
                            const VOID *data, ULONG bytes);
 BOOL VagNptCmdIaSetIl(VAG_NPT_RING *r, ULONGLONG ilId);

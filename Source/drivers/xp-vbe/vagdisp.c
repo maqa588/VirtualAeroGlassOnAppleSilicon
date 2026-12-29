@@ -416,6 +416,53 @@ static ULONG APIENTRY VagEscape(SURFOBJ *surface, ULONG escape, ULONG inBytes, P
         }
         return 0;
     }
+    if (escape == 0x56414703UL) {
+        extern ULONG VagGetStats(PVOID, ULONG);
+        return VagGetStats(out, outBytes);
+    }
+    if (escape == 0x56414707UL) {
+        extern ULONG VagGetPerf(PVOID, ULONG, PVOID, ULONG);
+        return VagGetPerf(out, outBytes, in, inBytes);
+    }
+    if (escape == 0x56414709UL) {
+        extern ULONG VagGetPerf2(PVOID, ULONG);
+        return VagGetPerf2(out, outBytes);
+    }
+    if (escape == 0x5641470AUL && out && outBytes >= 32UL) {
+        extern ULONG g_ffSkip[8];
+        CopyBytes(out, g_ffSkip, 32UL);
+        return 1;
+    }
+    if (escape == 0x5641470BUL && out && outBytes >= 32UL) {
+        extern ULONG g_hudDiag[8];
+        CopyBytes(out, g_hudDiag, 32UL);
+        return 1;
+    }
+    if (escape == 0x56414708UL && out && outBytes >= 128UL) {
+        extern ULONG g_snapEx[32];
+        CopyBytes(out, g_snapEx, 128UL);
+        return 1;
+    }
+    if (escape == 0x56414706UL && out && outBytes >= 48UL) {
+        extern ULONG g_snap2[12];
+        CopyBytes(out, g_snap2, 48UL);
+        return 1;
+    }
+    if (escape == 0x56414705UL && out && outBytes >= 32UL) {
+        extern ULONG g_batchDiag[8];
+        CopyBytes(out, g_batchDiag, 32UL);
+        return 1;
+    }
+    if (escape == 0x56414704UL && out && outBytes >= 32UL) {
+        extern ULONG g_bcDiag[8];
+        CopyBytes(out, g_bcDiag, 32UL);
+        return 1;
+    }
+    if (escape == 0x56414702UL && out && outBytes >= 32UL) {
+        extern ULONG g_sm2Diag[8];
+        CopyBytes(out, g_sm2Diag, 32UL);
+        return 1;
+    }
     if (escape == OPENGL_CMD) {
         return 0;
     }

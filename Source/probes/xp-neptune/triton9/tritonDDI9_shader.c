@@ -900,6 +900,18 @@ static void emit_cmp_to_temp(TR9_SH_CTX *c, UINT cmpCode, UINT rOut,
 
 /* ---------- First Pass: Scan Declarations, Defs, Register Usage ---------- */
 
+static UINT d9_matrix_rows(UINT op)
+{
+    switch (op) {
+    case D3DSIO_M4x4:
+    case D3DSIO_M3x4: return 4;
+    case D3DSIO_M4x3:
+    case D3DSIO_M3x3: return 3;
+    case D3DSIO_M3x2: return 2;
+    default: return 0;
+    }
+}
+
 static void tr9_prescan_shader(TR9_SH_CTX *c)
 {
     const UINT *tok = c->sh->pTokens;
@@ -1011,6 +1023,7 @@ static void tr9_prescan_shader(TR9_SH_CTX *c)
             UINT end = idx + len;
             if (end > c->sh->cTokens) end = c->sh->cTokens;
             BOOL first = TRUE;
+            UINT sourceIndex = 0;
             /* Check if opcode writes dst */
             BOOL hasDst = (op != D3DSIO_NOP && op != D3DSIO_IF && op != D3DSIO_IFC &&
                            op != D3DSIO_ELSE && op != D3DSIO_ENDIF && op != D3DSIO_LOOP &&
@@ -1074,6 +1087,7 @@ static void tr9_prescan_shader(TR9_SH_CTX *c)
                     }
                 } else {
                     TR9_D9_SRC s;
+                    UINT rows = sourceIndex++ == 1 ? d9_matrix_rows(op) : 0;
                     d9_decode_src(tok, &p, verMajor, &s);
                     first = FALSE;
                     if (s.regType == D3DSPR_CONST) {
@@ -1081,10 +1095,16 @@ static void tr9_prescan_shader(TR9_SH_CTX *c)
                             c->usesConstCB = TRUE;
                             c->usesConstRel = TRUE;
                             c->maxConstFUsed = c->isPS ? TR9_MAX_PS_CONST_F : TR9_MAX_VS_CONST_F;
-                        } else if (!find_def_f(c, s.reg)) {
-                            c->usesConstCB = TRUE;
-                            if (s.reg + 1 > c->maxConstFUsed)
-                                c->maxConstFUsed = s.reg + 1;
+                        } else {
+                            if (!rows) rows = 1;
+                            for (UINT row = 0; row < rows; ++row) {
+                                UINT reg = s.reg + row;
+                                if (!find_def_f(c, reg)) {
+                                    c->usesConstCB = TRUE;
+                                    if (reg + 1 > c->maxConstFUsed)
+                                        c->maxConstFUsed = reg + 1;
+                                }
+                            }
                         }
                     } else if (s.regType == D3DSPR_CONSTINT || s.regType == D3DSPR_CONSTBOOL) {
                         c->usesIntBoolCB = TRUE;
@@ -2268,8 +2288,7 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             d9_decode_dst_pred(tok, &pIdx, verMajor, opTok, &d, &pred, &hasPred);
             d9_decode_src(tok, &pIdx, verMajor, &s0);
             d9_decode_src(tok, &pIdx, verMajor, &s1);
-            UINT rows = (op == D3DSIO_M4x4 || op == D3DSIO_M3x4) ? 4u
-                      : (op == D3DSIO_M3x2) ? 2u : 3u;
+            UINT rows = d9_matrix_rows(op);
             UINT dpOp = (op == D3DSIO_M4x4 || op == D3DSIO_M4x3)
                             ? D3D10_SB_OPCODE_DP4 : D3D10_SB_OPCODE_DP3;
             UINT dT, dR, dM, dFl;

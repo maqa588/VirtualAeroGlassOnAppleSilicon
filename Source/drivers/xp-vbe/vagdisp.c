@@ -424,6 +424,18 @@ static ULONG APIENTRY VagEscape(SURFOBJ *surface, ULONG escape, ULONG inBytes, P
         extern ULONG VagGetPerf(PVOID, ULONG, PVOID, ULONG);
         return VagGetPerf(out, outBytes, in, inBytes);
     }
+    if (escape == 0x5641470CUL) {
+        extern ULONG VagGetTransferStats(PVOID, ULONG);
+        return VagGetTransferStats(out, outBytes);
+    }
+    if (escape == 0x5641470DUL) {
+        extern ULONG VagGetWaitStats(PVOID, ULONG);
+        return VagGetWaitStats(out, outBytes);
+    }
+    if (escape == 0x5641470EUL) {
+        extern ULONG VagSetOptFlags(PVOID, ULONG, PVOID, ULONG);
+        return VagSetOptFlags(out, outBytes, in, inBytes);
+    }
     if (escape == 0x56414709UL) {
         extern ULONG VagGetPerf2(PVOID, ULONG);
         return VagGetPerf2(out, outBytes);

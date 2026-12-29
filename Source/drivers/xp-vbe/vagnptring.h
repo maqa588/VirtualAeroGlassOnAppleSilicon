@@ -162,7 +162,25 @@ typedef struct _VAG_NPT_RT_SLOT {
     BOOL      rtDirty;
     ULONG     rtFpVidMem;
     ULONG     rtLastUse;
+    BOOL      rtIsCubeView;
+    UCHAR     rtCubeFace;
 } VAG_NPT_RT_SLOT;
+
+typedef struct _VAG_FLIP_SLOT {
+    ULONGLONG stgTexId;
+    ULONG     w;
+    ULONG     h;
+    ULONG     bpp;
+    ULONG     dxgiFmt;
+    ULONG     readResId;
+    PUCHAR    readKva;
+    ULONG     readSize;
+    BOOL      inFlight;
+    PUCHAR    dstFb;
+    LONG      dstPitch;
+} VAG_FLIP_SLOT;
+
+#define VAG_FLIP_SLOTS 2UL
 
 typedef struct _VAG_NPT_RING {
     BOOL      open;
@@ -201,6 +219,8 @@ typedef struct _VAG_NPT_RING {
     ULONGLONG rtvId;
     ULONGLONG rtSrvId;          /* non-zero for zero-copy 2D RTT textures */
     ULONGLONG stgTexId;
+    BOOL      rtIsCubeView;     /* owned by ctx->cubeRts; do not release in ring */
+    UCHAR     rtCubeFace;       /* 0..5 slice when rtIsCubeView */
 
     /* Minimal triangle pipeline (fixed DXBC + dynamic VB) */
     BOOL      pipelineReady;
@@ -250,7 +270,14 @@ typedef struct _VAG_NPT_RING {
     ULONGLONG syncSrcId;
     ULONGLONG syncDstId;
     ULONG     pendingDraws;
+    ULONG     pendingSwvpDraws;
+    ULONG     pendingFfDraws;
     ULONGLONG pendingBytes;
+    ULONG     lastPubTail;
+    ULONG     curSyncTag;
+    BOOL      inFlipRead;
+    VAG_FLIP_SLOT flipSlots[VAG_FLIP_SLOTS];
+    ULONG     flipSlotNext;
 
     /* Per-context D3D11 bound state cache (dedup redundant ring commands). */
     BOOL      boundRtvValid;
@@ -293,6 +320,12 @@ typedef struct _VAG_NPT_RING {
     ULONGLONG boundIbId;
     ULONG     boundIbFmt;
     ULONG     boundIbOffset;
+    BOOL      appliedRsValid;
+    ULONG     appliedRsGen;
+    BOOL      appliedHasDsv;
+    ULONG     appliedScissorOn;
+    ULONG     appliedRtW;
+    ULONG     appliedRtH;
 
     ULONG     metalClearOk;
     ULONG     metalFallback;
@@ -359,9 +392,73 @@ typedef struct _VAG_PERF2 {
     ULONGLONG cacheUploadBytes;
 } VAG_PERF2;
 
+typedef enum _VAG_WAIT_KIND {
+    VAG_WAIT_OTHER = 0,
+    VAG_WAIT_CREATE_VS,
+    VAG_WAIT_CREATE_PS,
+    VAG_WAIT_CREATE_IL,
+    VAG_WAIT_CREATE_BUF,
+    VAG_WAIT_CREATE_TEX,
+    VAG_WAIT_CREATE_STATE,
+    VAG_WAIT_SYNC_MAP,
+    VAG_WAIT_SYNC_UNMAP,
+    VAG_WAIT_FLIP_MAP,
+    VAG_WAIT_FLIP_UNMAP,
+    VAG_WAIT_OTHER_MAP,
+    VAG_WAIT_OTHER_UNMAP,
+    VAG_WAIT_SPACE,
+    VAG_WAIT_NOTIFY,
+    VAG_WAIT_COMPILE_PS,
+    VAG_WAIT_COMPILE_VS,
+    VAG_WAIT_IL_PREP,
+    VAG_WAIT_PUBLISH_ONLY,
+    VAG_WAIT_READ_COPY,
+    VAG_WAIT_COUNT
+} VAG_WAIT_KIND;
+
+typedef struct _VAG_WAIT_STATS {
+    ULONGLONG count;
+    ULONGLONG ticks;
+} VAG_WAIT_STATS;
+
+typedef struct _VAG_CACHE_STATS {
+    ULONG psHit;
+    ULONG psMiss;
+    ULONG psEvict;
+    ULONG vsHit;
+    ULONG vsMiss;
+    ULONG vsEvict;
+    ULONG vsReuseSig;
+    ULONG ilHit;
+    ULONG ilMiss;
+    ULONG ilEvict;
+    ULONG ffSyncOwn;
+    ULONG ffSyncGlobal;
+    ULONG ffSyncBytes;
+    ULONG pubCount;
+    ULONG pubNotify;
+    ULONG surfHashHit;
+} VAG_CACHE_STATS;
+
+#define VAG_OPT_SHADER_CACHE 0x01UL
+#define VAG_OPT_RING_PUBLISH 0x02UL
+#define VAG_OPT_DECOUPLE_FF  0x04UL
+#define VAG_OPT_SURF_HASH    0x08UL
+#define VAG_OPT_PUBLISH_AGGR 0x10UL
+#define VAG_OPT_DIRECT_FLIP  0x20UL
+#define VAG_OPT_BIG_SYNC_CAP 0x40UL
+#define VAG_OPT_ASYNC_FLIP   0x80UL
+#define VAG_OPT_CUBE_RT      0x100UL
+#define VAG_OPT_DEFAULT      0x1FFUL
+
 extern VAG_PERF g_perf;
 extern VAG_PERF2 g_perf2;
+extern VAG_WAIT_STATS g_waits[VAG_WAIT_COUNT];
+extern VAG_CACHE_STATS g_cacheStats;
+extern ULONG g_optFlags;
+extern BOOL g_timeTransfers;
 VOID VagPerfFirstFail(ULONG code, ULONG arg, ULONG ringStatus);
+VOID VagNptRecordWait(ULONG tag, LONGLONG start);
 
 /* Zero-float IEEE-754 bit encoders */
 ULONG VagByteToFloatBits(ULONG b);
@@ -375,6 +472,7 @@ BOOL VagNptRingSubmitCtl(HANDLE mp, ULONG ctxId, const UCHAR *data, ULONG len);
 /* Ring lifecycle */
 BOOL VagNptRingOpen(VAG_NPT_RING *r, HANDLE mp, ULONG ctxId, ULONG readBytes);
 VOID VagNptRingClose(VAG_NPT_RING *r);
+BOOL VagNptRingPublish(VAG_NPT_RING *r);
 BOOL VagNptRingFlushWait(VAG_NPT_RING *r, ULONG maxLoops);
 
 /* D3D11 backend commands over Neptune v2 ring */
@@ -383,6 +481,8 @@ BOOL VagNptCmdCreateDevice(VAG_NPT_RING *r, ULONG *outFl);
 BOOL VagNptCmdCreateTex2d(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG dxgiFmt,
                           ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId);
 BOOL VagNptCmdCreateRtv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
+BOOL VagNptCmdCreateRtvCubeFace(VAG_NPT_RING *r, ULONGLONG texId, ULONG dxgiFmt,
+                                ULONG mipSlice, ULONG face, ULONGLONG *outId);
 BOOL VagNptCmdCreateDsv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
 BOOL VagNptCmdCreateDsState(VAG_NPT_RING *r, const VAG_NPT_DS_DESC *desc, ULONGLONG *outId);
 BOOL VagNptCmdOmSetDs(VAG_NPT_RING *r, ULONGLONG dsId, ULONG stencilRef);
@@ -391,11 +491,17 @@ BOOL VagNptCmdClearDsv(VAG_NPT_RING *r, ULONGLONG dsvId, ULONG flags,
 BOOL VagNptCmdOmSetRt(VAG_NPT_RING *r, ULONGLONG rtvId, ULONGLONG dsvId);
 BOOL VagNptCmdClearRtv(VAG_NPT_RING *r, ULONGLONG rtvId, const ULONG rgbaBits[4]);
 BOOL VagNptCmdCopyResource(VAG_NPT_RING *r, ULONGLONG dstId, ULONGLONG srcId);
+BOOL VagNptCmdCopyCubeFace(VAG_NPT_RING *r, ULONGLONG cubeId, ULONG face, ULONGLONG srcId);
+BOOL VagNptCmdCopyCubeFaceToTex2d(VAG_NPT_RING *r, ULONGLONG dstTexId, ULONGLONG cubeId, ULONG face);
 BOOL VagNptCmdFlush(VAG_NPT_RING *r);
 BOOL VagNptCmdSyncGpu(VAG_NPT_RING *r);
 BOOL VagNptCmdMapReadTex2d(VAG_NPT_RING *r, ULONGLONG stgTexId,
                           ULONG w, ULONG h, ULONG bppBytes,
                           PUCHAR dstBase, LONG dstPitch);
+BOOL VagNptCmdMapReadTex2dEx(VAG_NPT_RING *r, ULONGLONG stgTexId,
+                            ULONG readResId, PUCHAR readKva, ULONG readSize,
+                            ULONG w, ULONG h, ULONG bppBytes,
+                            PUCHAR dstBase, LONG dstPitch);
 BOOL VagNptCmdReadback(VAG_NPT_RING *r, PUCHAR dstBase, LONG dstPitch);
 #define VAG_UPLOAD_RAW 0UL
 #define VAG_UPLOAD_XRGB 1UL

@@ -13,6 +13,7 @@
 #include <d3d9.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 typedef IDirect3D9 *(WINAPI *PFN_Direct3DCreate9)(UINT SDKVersion);
 
@@ -71,6 +72,84 @@ static bool sample_bb(IDirect3DDevice9 *dev, int x, int y, int *r, int *g, int *
     bb->UnlockRect();
     bb->Release();
     return true;
+}
+
+static bool sampleCubeTargets(IDirect3DDevice9 *dev, IDirect3DVertexDeclaration9 *vd,
+                              IDirect3DVertexShader9 *vs)
+{
+    if (!vd || !vs) return false;
+    static const DWORD code[] = {
+        0xFFFF0200u,
+        0x0200001Fu, 0x98000000u, 0xA00F0800u, /* dcl_cube s0 */
+        0x02000001u, 0x800F0001u, 0xA0E40000u, /* mov r1, c0 */
+        0x03000042u, 0x800F0000u, 0x80E40001u, 0xA0E40800u, /* texld r0, r1, s0 */
+        0x02000001u, 0x800F0800u, 0x80E40000u,
+        0x0000FFFFu
+    };
+    static const float directions[6][4] = {
+        {1,0,0,0}, {-1,0,0,0}, {0,1,0,0}, {0,-1,0,0}, {0,0,1,0}, {0,0,-1,0}
+    };
+    static const VtxClip tri[3] = {
+        {0, 0.8f, 0.5f, 1, 0xFFFFFFFFu},
+        {0.8f, -0.8f, 0.5f, 1, 0xFFFFFFFFu},
+        {-0.8f, -0.8f, 0.5f, 1, 0xFFFFFFFFu}
+    };
+    IDirect3DSurface9 *back = NULL;
+    IDirect3DSurface9 *faces[6] = {};
+    IDirect3DCubeTexture9 *cube = NULL;
+    IDirect3DPixelShader9 *ps = NULL;
+    HRESULT hr = dev->GetRenderTarget(0, &back);
+    if (SUCCEEDED(hr)) hr = dev->SetDepthStencilSurface(NULL);
+    if (SUCCEEDED(hr)) hr = dev->CreateCubeTexture(32, 1, D3DUSAGE_RENDERTARGET,
+                                                    D3DFMT_R32F, D3DPOOL_DEFAULT, &cube, NULL);
+    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader(code, &ps);
+    for (unsigned i = 0; SUCCEEDED(hr) && i < 6; ++i) {
+        hr = cube->GetCubeMapSurface((D3DCUBEMAP_FACES)i, 0, &faces[i]);
+        if (SUCCEEDED(hr)) hr = dev->SetRenderTarget(0, faces[i]);
+        if (SUCCEEDED(hr)) hr = dev->Clear(0, NULL, D3DCLEAR_TARGET, (i + 1) * 32u << 16, 1, 0);
+    }
+    if (SUCCEEDED(hr)) hr = dev->SetRenderTarget(0, back);
+    if (SUCCEEDED(hr)) hr = dev->SetVertexDeclaration(vd);
+    if (SUCCEEDED(hr)) hr = dev->SetVertexShader(vs);
+    if (SUCCEEDED(hr)) hr = dev->SetPixelShader(ps);
+    if (SUCCEEDED(hr)) hr = dev->SetTexture(0, cube);
+    bool ok = SUCCEEDED(hr);
+    for (unsigned i = 0; ok && i < 8; ++i) {
+        unsigned face = i < 6 ? i : i - 6;
+        if (i == 6) {
+            hr = dev->SetTexture(0, NULL);
+            if (SUCCEEDED(hr)) hr = dev->SetRenderTarget(0, faces[0]);
+            if (SUCCEEDED(hr)) hr = dev->Clear(0, NULL, D3DCLEAR_TARGET, 224u << 16, 1, 0);
+            if (SUCCEEDED(hr)) hr = dev->SetRenderTarget(0, back);
+            if (SUCCEEDED(hr)) hr = dev->SetTexture(0, cube);
+        }
+        if (SUCCEEDED(hr)) hr = dev->SetPixelShaderConstantF(0, directions[face], 1);
+        if (SUCCEEDED(hr)) hr = dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1, 0);
+        if (SUCCEEDED(hr)) hr = dev->BeginScene();
+        if (SUCCEEDED(hr)) {
+            hr = dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, sizeof(VtxClip));
+            HRESULT end = dev->EndScene();
+            if (SUCCEEDED(hr)) hr = end;
+        }
+        int r = -1, g, b;
+        int expected = i == 6 ? 224 : (int)(face + 1) * 32;
+        ok = SUCCEEDED(hr) && sample_bb(dev, 160, 120, &r, &g, &b)
+           && r >= expected - 1 && r <= expected + 1;
+        printf("     cube face %u expected=%d got=%d hr=0x%08lx\n",
+               face, expected, r, (unsigned long)hr);
+    }
+    dev->SetTexture(0, NULL);
+    dev->SetPixelShader(NULL);
+    if (back) {
+        dev->SetRenderTarget(0, back);
+        back->Release();
+    }
+    if (ps) ps->Release();
+    for (unsigned i = 0; i < 6; ++i)
+        if (faces[i]) faces[i]->Release();
+    if (cube) cube->Release();
+    if (FAILED(hr)) printf("     cube test hr=0x%08lx\n", (unsigned long)hr);
+    return ok;
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -175,6 +254,72 @@ int main(int argc, char **argv)
     if (!n || n >= MAX_PATH - 10) return 5;
     strcat(sys, "\\d3d9.dll");
     if (lstrcmpiA(path, sys)) { printf("Expected %s\n", sys); return 5; }
+    if (argc == 2 && !strcmp(argv[1], "--transfer")) {
+        static const char *const names[] = {
+            "flip-direct", "flip-backed", "cube-sample", "2d-sample", "lock", "blt",
+            "rt-evict", "destroy", "fallback", "flip-copy", "ps-float-cb", "vs-float-cb",
+            "cube-gpu-copy"
+        };
+        unsigned __int64 data[1 + 3 * (sizeof(names) / sizeof(names[0]))] = {};
+        HDC dc = GetDC(NULL);
+        int ok = ExtEscape(dc, 0x5641470C, 0, NULL, sizeof(data), (LPSTR)data);
+        ReleaseDC(NULL, dc);
+        if (ok <= 0) return 6;
+        printf("Transfer timing Hz=%I64u (enabled by --perf-reset)\n", data[0]);
+        for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+            printf("%-12s count=%I64u bytes=%I64u ticks=%I64u\n",
+                   names[i], data[1 + i * 3], data[2 + i * 3], data[3 + i * 3]);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--waits")) {
+        static const char *const wnames[] = {
+            "other", "create-vs", "create-ps", "create-il", "create-buf",
+            "create-tex", "create-state", "sync-map", "sync-unmap",
+            "flip-map", "flip-unmap", "other-map", "other-unmap",
+            "wait-space", "notify", "compile-ps", "compile-vs",
+            "il-prep", "publish-only", "read-copy"
+        };
+        unsigned __int64 freq = 0;
+        DWORD opt = 0;
+        DWORD cs[16] = {};
+        unsigned __int64 wt[20 * 2] = {};
+        unsigned char buf[sizeof(freq) + sizeof(opt) + sizeof(cs) + sizeof(wt)] = {};
+        HDC dc = GetDC(NULL);
+        int ok = ExtEscape(dc, 0x5641470D, 0, NULL, sizeof(buf), (LPSTR)buf);
+        ReleaseDC(NULL, dc);
+        if (ok <= 0) return 7;
+        unsigned char *p = buf;
+        memcpy(&freq, p, sizeof(freq)); p += sizeof(freq);
+        memcpy(&opt, p, sizeof(opt)); p += sizeof(opt);
+        memcpy(cs, p, sizeof(cs)); p += sizeof(cs);
+        memcpy(wt, p, sizeof(wt));
+        printf("Wait timing Hz=%I64u opt=0x%02lx\n", freq, (unsigned long)opt);
+        printf("cache: ps=%lu/%lu(ev%lu) vs=%lu/%lu(ev%lu,sig%lu) il=%lu/%lu(ev%lu)\n",
+               (unsigned long)cs[0], (unsigned long)cs[1], (unsigned long)cs[2],
+               (unsigned long)cs[3], (unsigned long)cs[4], (unsigned long)cs[5],
+               (unsigned long)cs[6], (unsigned long)cs[7], (unsigned long)cs[8],
+               (unsigned long)cs[9]);
+        printf("ffSync: own=%lu glob=%lu bytes=%lu  pub=%lu notify=%lu surfHit=%lu\n",
+               (unsigned long)cs[10], (unsigned long)cs[11], (unsigned long)cs[12],
+               (unsigned long)cs[13], (unsigned long)cs[14], (unsigned long)cs[15]);
+        for (unsigned i = 0; i < 20; ++i) {
+            unsigned __int64 cnt = wt[i * 2];
+            unsigned __int64 tks = wt[i * 2 + 1];
+            double ms = freq ? (1000.0 * (double)tks / (double)freq) : 0.0;
+            if (cnt || tks)
+                printf("%-13s count=%I64u ms=%.2f\n", wnames[i], cnt, ms);
+        }
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--opt")) {
+        DWORD val = (DWORD)strtoul(argv[2], NULL, 16);
+        DWORD got = 0;
+        HDC dc = GetDC(NULL);
+        int ok = ExtEscape(dc, 0x5641470E, sizeof(val), (LPCSTR)&val, sizeof(got), (LPSTR)&got);
+        ReleaseDC(NULL, dc);
+        printf("opt set ok=%d flags=0x%02lx\n", ok, (unsigned long)got);
+        return ok > 0 ? 0 : 8;
+    }
     if (argc == 2 && (!strcmp(argv[1], "--perf") || !strcmp(argv[1], "--perf-reset"))) {
         DWORD p[64] = {0};
         DWORD ex[32] = {0};
@@ -989,6 +1134,63 @@ int main(int argc, char **argv)
         dev->SetRenderState(D3DRS_BLENDFACTOR, 0xFFFFFFFFu);
     }
 
+    /* Read c15..c18 through a matrix instruction, then switch buffer sizes
+     * without rewriting the constants for the small shader. */
+    bool matrixOk = vd && ps;
+    if (matrixOk) {
+        IDirect3DVertexShader9 *smallVs = NULL, *largeVs = NULL;
+        static const float identity[16] = {
+            1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+        };
+        static const VtxClip red[3] = {
+            {0, 0.8f, 0.5f, 1, 0xFFFF0000u},
+            {0.8f, -0.8f, 0.5f, 1, 0xFFFF0000u},
+            {-0.8f, -0.8f, 0.5f, 1, 0xFFFF0000u}
+        };
+        // Replace the first mov with m4x4 oPos, v0, c0 (or c15).
+        DWORD matrixCode[sizeof(kVs20) / sizeof(kVs20[0]) + 1];
+        memcpy(matrixCode, kVs20, 7 * sizeof(DWORD));
+        matrixCode[7] = 0x03000014u;
+        matrixCode[8] = 0xC00F0000u;
+        matrixCode[9] = 0x90E40000u;
+        matrixCode[10] = 0xA0E40000u;
+        memcpy(matrixCode + 11, kVs20 + 10, 4 * sizeof(DWORD));
+        hr = dev->CreateVertexShader(matrixCode, &smallVs);
+        matrixCode[10] = 0xA0E4000Fu;
+        if (SUCCEEDED(hr)) hr = dev->CreateVertexShader(matrixCode, &largeVs);
+        if (SUCCEEDED(hr)) hr = dev->SetVertexDeclaration(vd);
+        if (SUCCEEDED(hr)) hr = dev->SetPixelShader(ps);
+        if (SUCCEEDED(hr)) hr = dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+        if (SUCCEEDED(hr)) hr = dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        if (SUCCEEDED(hr)) hr = dev->SetVertexShaderConstantF(0, identity, 4);
+        if (SUCCEEDED(hr)) hr = dev->SetVertexShaderConstantF(15, identity, 4);
+        matrixOk = SUCCEEDED(hr);
+        for (unsigned pass = 0; matrixOk && pass < 4; ++pass) {
+            if (pass == 2) {
+                const float translatedRow[4] = {1, 0, 0, 3};
+                hr = dev->SetVertexShaderConstantF(15, translatedRow, 1);
+            }
+            if (SUCCEEDED(hr)) hr = dev->SetVertexShader(pass == 0 || pass == 3 ? smallVs : largeVs);
+            if (SUCCEEDED(hr)) hr = dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1, 0);
+            if (SUCCEEDED(hr)) hr = dev->BeginScene();
+            if (SUCCEEDED(hr)) {
+                hr = dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, red, sizeof(VtxClip));
+                HRESULT end = dev->EndScene();
+                if (SUCCEEDED(hr)) hr = end;
+            }
+            matrixOk = SUCCEEDED(hr) && sample_bb(dev, 160, 120, &r, &g, &b)
+                     && r == (pass == 2 ? 0 : 255) && g == 0 && b == 0;
+            printf("     matrix pass %u hr=0x%08lx rgb=(%d,%d,%d)\n",
+                   pass, (unsigned long)hr, r, g, b);
+        }
+        dev->SetVertexShader(NULL);
+        if (smallVs) smallVs->Release();
+        if (largeVs) largeVs->Release();
+    }
+    printf("[18] Matrix constant buffers %s\n", matrixOk ? "PASS" : "FAIL");
+    bool cubeOk = sampleCubeTargets(dev, vd, vs);
+    printf("[19] R32F cube render and sample %s\n", cubeOk ? "PASS" : "FAIL");
+
     if (ps) ps->Release();
     if (vs) vs->Release();
     if (vd) vd->Release();
@@ -996,5 +1198,5 @@ int main(int argc, char **argv)
     d3d->Release();
     stats();
     printf("DONE\n");
-    return 0;
+    return matrixOk && cubeOk ? 0 : 9;
 }

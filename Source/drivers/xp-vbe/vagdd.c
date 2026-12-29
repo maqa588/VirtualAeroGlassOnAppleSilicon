@@ -172,6 +172,14 @@ static ULONG g_agpTotal = VAG_AGP_HEAP_SIZE;
 #define VAG_SHADER_CONST_I   16
 #define VAG_SHADER_CONST_B   16
 
+static const ULONG g_floatCbRegisters[] = { 8, 16, 32, 64, 128 };
+#define VAG_FLOAT_CB_FULL (sizeof(g_floatCbRegisters) / sizeof(g_floatCbRegisters[0]))
+
+typedef struct {
+    ULONGLONG ids[VAG_FLOAT_CB_FULL + 1];
+    ULONG validMask;
+} VAG_FLOAT_CBS;
+
 typedef struct {
     WORD stream;
     WORD offset;
@@ -181,9 +189,56 @@ typedef struct {
     BYTE usageIndex;
 } VAG_VTXELEM;
 
+#define VAG_PS_VAR_CAP 256UL
+#define VAG_VS_VAR_CAP 256UL
+#define VAG_IL_VAR_CAP 512UL
+
+typedef struct {
+    BOOL      used;
+    DWORD     handle;
+    ULONG     gen;
+    UCHAR     alphaFunc;
+    ULONG     boundTexMask;
+    ULONGLONG nptPsId;
+    ULONG     usesTexMask;
+    ULONG     maxConstF;
+    USHORT    psInMask;
+    ULONG     lastUse;
+} VAG_PS_VAR;
+
+typedef struct {
+    BOOL      used;
+    DWORD     handle;
+    ULONG     gen;
+    USHORT    wantMask;
+    UCHAR     inputCompType[16];
+    ULONGLONG nptVsId;
+    PVOID     sigDxbc;
+    ULONG     sigBytes;
+    ULONG     maxConstF;
+    ULONG     inMask;
+    UCHAR     inUsage[16];
+    UCHAR     inUsageIdx[16];
+    ULONG     lastUse;
+} VAG_VS_VAR;
+
+typedef struct {
+    BOOL      used;
+    ULONGLONG vsId;
+    DWORD     vsHandle;
+    ULONG     vsGen;
+    USHORT    wantMask;
+    ULONG     maxConstF;
+    DWORD     declHandle;
+    ULONG     declGen;
+    ULONGLONG nptIlId;
+    ULONG     lastUse;
+} VAG_IL_VAR;
+
 typedef struct {
     BOOL  active;
     DWORD handle;
+    ULONG gen;
     UINT  codeBytes;
     UINT *tokens;
     PVOID parsed;      /* optional parsed shader handle (Triton), owned */
@@ -195,11 +250,13 @@ typedef struct {
     USHORT compiledPsInMask;
     UCHAR  compiledAlphaFunc;
     ULONG usesTexMask;
+    ULONG maxConstF;
 } VAG_SHADER_BLOB;
 
 typedef struct {
     BOOL  active;
     DWORD handle;
+    ULONG gen;
     DWORD count;
     VAG_VTXELEM elems[VAG_MAX_DECL_ELEMS];
 } VAG_VS_DECL_BLOB;
@@ -222,8 +279,15 @@ typedef struct {
     DWORD caps2;
     DWORD faceHandle[5]; /* attached level-zero faces -X through -Z */
     ULONG faceGen[5];
+    DWORD cubeRootHandle;
+    ULONG cubeRootGen;
+    UCHAR cubeFaceIdx;
     ULONG bc; /* DXGI BC1/2/3 or zero */
     ULONG dxgiFmt; /* resolved DXGI format or zero */
+    SHORT hashNext; /* intrusive index into g_surfHash chain (-1 = end) */
+    SHORT bufCacheIdx; /* MRU hint into r->bufCache */
+    SHORT texCacheIdx; /* MRU hint into r->texCache */
+    BOOL  everUsedAsRt; /* TRUE once bound as a render target */
     ULONG bufBytes; /* byte size for DDSCAPS_EXECUTEBUFFER */
     BOOL  locked;   /* non-readonly Lock held (e.g. d3d9 DrawPrimitiveUP ring) */
     BOOL  everUnlocked; /* completed a non-readonly Lock->Unlock cycle */
@@ -248,6 +312,18 @@ typedef struct {
 } VAG_FF_COMPACT_ENTRY;
 
 #define VAG_MAX_FF_VS_CACHE 4UL
+
+#define VAG_MAX_CUBE_RTS 8UL
+typedef struct {
+    BOOL      used;
+    DWORD     rootHandle;
+    ULONG     rootGen;
+    ULONG     size;
+    ULONG     dxgiFmt;
+    ULONGLONG texId;
+    ULONGLONG srvId;
+    ULONGLONG rtvId[6];
+} VAG_CUBE_RT;
 
 typedef struct {
     BOOL active;
@@ -288,8 +364,8 @@ typedef struct {
     ULONGLONG sm2VsId;
     ULONGLONG sm2IlId;
     ULONGLONG sm2VbId;
-    ULONGLONG sm2PsCbId;
-    ULONGLONG sm2VsCbId;
+    VAG_FLOAT_CBS sm2PsFloatCbs;
+    VAG_FLOAT_CBS sm2VsFloatCbs;
     ULONGLONG sm2VsCb1Id;
     ULONGLONG sm2PsCb1Id;
     ULONGLONG sm2VsCb2Id;
@@ -302,10 +378,8 @@ typedef struct {
     ULONG ffVsNext;
     VAG_FF_COMPACT_ENTRY ffCompactCache[VAG_MAX_FF_VS_CACHE];
     ULONG ffCompactNext;
-    BOOL psConstFDirty;
     BOOL psConstIBDirty;
     BOOL psMiscDirty;
-    BOOL vsConstFDirty;
     BOOL vsConstIBDirty;
     ULONG sm2PendingDraws;
     /* Reusable per-context scratch buffers (avoid per-draw EngAllocMem). */
@@ -317,6 +391,20 @@ typedef struct {
     ULONG  swvpConvCap;
     UCHAR *swvpRawBuf;
     ULONG  swvpRawCap;
+    /* Dynamic multi-variant shader & input-layout caches */
+    VAG_PS_VAR *psVars;
+    VAG_VS_VAR *vsVars;
+    VAG_IL_VAR *ilVars;
+    ULONG nextShaderGen;
+    ULONG nextDeclGen;
+    ULONG varClock;
+    ULONG lastPsVarIdx;
+    ULONG lastIlVarIdx;
+    ULONG lastPsBlobIdx;
+    VAG_CUBE_RT cubeRts[VAG_MAX_CUBE_RTS];
+    ULONG lastVsBlobIdx;
+    ULONG lastDeclBlobIdx;
+    ULONG rsGen;
 } VAG_D3D_CTX;
 
 static BOOL VagNptCall(HANDLE miniport, VAG_NPT_REQ *req)
@@ -343,10 +431,38 @@ typedef struct {
     ULONG attached, sysDrop, owned, ownedKiB, peakKiB, allocFail;
     ULONG tokens, ctxLive, destroyFail, shaderReleases, liveSurfaces;
 } VAG_DETAIL;
-static VAG_DETAIL g_detail = { 0x11413UL };
+static VAG_DETAIL g_detail = { 0x1141DUL };
 ULONG g_snapEx[32] = {0};
 ULONG g_ffSkip[8] = {0};
 ULONG g_hudDiag[8] = {0};
+
+typedef enum {
+    VAG_READ_FLIP_DIRECT, VAG_READ_FLIP_BACKED, VAG_READ_CUBE, VAG_READ_TEX2D,
+    VAG_READ_LOCK, VAG_READ_BLT, VAG_READ_EVICT, VAG_READ_DESTROY,
+    VAG_READ_FALLBACK, VAG_COPY_FLIP, VAG_UPLOAD_PS_FLOAT, VAG_UPLOAD_VS_FLOAT,
+    VAG_COPY_CUBE_GPU, VAG_TRANSFER_COUNT
+} VAG_TRANSFER_KIND;
+
+typedef struct {
+    ULONGLONG count;
+    ULONGLONG bytes;
+    ULONGLONG ticks;
+} VAG_TRANSFER_STATS;
+
+static VAG_TRANSFER_STATS g_transfers[VAG_TRANSFER_COUNT];
+
+static VOID VagRecordTransfer(VAG_TRANSFER_KIND kind, ULONGLONG bytes, LONGLONG start)
+{
+    VAG_TRANSFER_STATS *stats = &g_transfers[kind];
+    if (g_timeTransfers) {
+        LONGLONG end;
+        EngQueryPerformanceCounter(&end);
+        if (end > start) stats->ticks += (ULONGLONG)(end - start);
+    }
+    ++stats->count;
+    stats->bytes += bytes;
+}
+
 static VOID ZeroBytes(PVOID buf, SIZE_T len);
 static VOID CopyBytesDD(PVOID dst, const VOID *src, SIZE_T len);
 
@@ -361,6 +477,10 @@ ULONG VagGetPerf(PVOID out, ULONG bytes, PVOID inBuf, ULONG inBytes)
         ZeroBytes(g_snapEx, sizeof(g_snapEx));
         ZeroBytes(g_ffSkip, sizeof(g_ffSkip));
         ZeroBytes(g_hudDiag, sizeof(g_hudDiag));
+        ZeroBytes(g_transfers, sizeof(g_transfers));
+        ZeroBytes(g_waits, sizeof(g_waits));
+        ZeroBytes(&g_cacheStats, sizeof(g_cacheStats));
+        g_timeTransfers = TRUE;
         return 1;
     }
     if (!out || bytes < sizeof(g_perf)) return 0;
@@ -372,6 +492,45 @@ ULONG VagGetPerf2(PVOID out, ULONG bytes)
 {
     if (!out || bytes < sizeof(g_perf2)) return 0;
     CopyBytesDD(out, &g_perf2, sizeof(g_perf2));
+    return 1;
+}
+
+ULONG VagGetTransferStats(PVOID out, ULONG bytes)
+{
+    LONGLONG frequency;
+    if (!out || bytes < sizeof(frequency) + sizeof(g_transfers)) return 0;
+    EngQueryPerformanceFrequency(&frequency);
+    CopyBytesDD(out, &frequency, sizeof(frequency));
+    CopyBytesDD((PUCHAR)out + sizeof(frequency), g_transfers, sizeof(g_transfers));
+    return 1;
+}
+
+ULONG VagGetWaitStats(PVOID out, ULONG bytes)
+{
+    LONGLONG frequency;
+    ULONG need = sizeof(frequency) + sizeof(g_optFlags) + sizeof(g_cacheStats) + sizeof(g_waits);
+    PUCHAR dst;
+    if (!out || bytes < need) return 0;
+    EngQueryPerformanceFrequency(&frequency);
+    dst = (PUCHAR)out;
+    CopyBytesDD(dst, &frequency, sizeof(frequency));
+    dst += sizeof(frequency);
+    CopyBytesDD(dst, &g_optFlags, sizeof(g_optFlags));
+    dst += sizeof(g_optFlags);
+    CopyBytesDD(dst, &g_cacheStats, sizeof(g_cacheStats));
+    dst += sizeof(g_cacheStats);
+    CopyBytesDD(dst, g_waits, sizeof(g_waits));
+    return 1;
+}
+
+ULONG VagSetOptFlags(PVOID out, ULONG outBytes, PVOID inBuf, ULONG inBytes)
+{
+    if (inBuf && inBytes >= sizeof(ULONG)) {
+        g_optFlags = *(const ULONG *)inBuf;
+    }
+    if (out && outBytes >= sizeof(ULONG)) {
+        *(ULONG *)out = g_optFlags;
+    }
     return 1;
 }
 
@@ -399,10 +558,68 @@ static ULONG g_nextSurfGen = 1;
 static ULONG g_dbgDrawCount = 0;
 static ULONG g_dbgPsConstCount = 0;
 
+#define VAG_SURF_HASH_SIZE 1024UL
+static SHORT g_surfHash[VAG_SURF_HASH_SIZE];
+static BOOL g_surfHashReady = FALSE;
+
+static ULONG SurfHashBucket(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
+{
+    ULONG h = (ULONG)((ULONG_PTR)ddlcl >> 3) ^ (handle * 2654435761UL);
+    return (h ^ (h >> 10)) & (VAG_SURF_HASH_SIZE - 1UL);
+}
+
+static VOID SurfHashInit(VOID)
+{
+    ULONG i;
+    if (g_surfHashReady) return;
+    for (i = 0; i < VAG_SURF_HASH_SIZE; ++i) g_surfHash[i] = -1;
+    g_surfHashReady = TRUE;
+}
+
+static VOID SurfHashInsert(ULONG idx)
+{
+    ULONG b;
+    SurfHashInit();
+    b = SurfHashBucket(g_surfaces[idx].ddlcl, g_surfaces[idx].handle);
+    g_surfaces[idx].hashNext = g_surfHash[b];
+    g_surfHash[b] = (SHORT)idx;
+}
+
+static VOID SurfHashRemove(ULONG idx)
+{
+    ULONG b;
+    SHORT cur, prev = -1;
+    if (!g_surfHashReady) return;
+    b = SurfHashBucket(g_surfaces[idx].ddlcl, g_surfaces[idx].handle);
+    cur = g_surfHash[b];
+    while (cur >= 0 && cur < VAG_MAX_SURFACES) {
+        if ((ULONG)cur == idx) {
+            if (prev < 0) g_surfHash[b] = g_surfaces[cur].hashNext;
+            else g_surfaces[prev].hashNext = g_surfaces[cur].hashNext;
+            g_surfaces[cur].hashNext = -1;
+            return;
+        }
+        prev = cur;
+        cur = g_surfaces[cur].hashNext;
+    }
+}
+
 static VAG_SURF_ENTRY *FindSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
 {
     ULONG i;
     if (!handle) return NULL;
+    if ((g_optFlags & VAG_OPT_SURF_HASH) && g_surfHashReady) {
+        SHORT cur = g_surfHash[SurfHashBucket(ddlcl, handle)];
+        while (cur >= 0 && cur < VAG_MAX_SURFACES) {
+            VAG_SURF_ENTRY *s = &g_surfaces[cur];
+            if (s->active && s->ddlcl == ddlcl && s->handle == handle) {
+                ++g_cacheStats.surfHashHit;
+                return s;
+            }
+            cur = s->hashNext;
+        }
+        return NULL;
+    }
     for (i = 0; i < VAG_MAX_SURFACES; ++i) {
         if (g_surfaces[i].active &&
             g_surfaces[i].ddlcl == ddlcl &&
@@ -443,6 +660,11 @@ static VAG_SURF_ENTRY *AllocSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
             s->gen = g_nextSurfGen++;
             if (!s->gen) s->gen = g_nextSurfGen++;
             s->version = 1;
+            s->hashNext = -1;
+            s->bufCacheIdx = -1;
+            s->texCacheIdx = -1;
+            s->everUsedAsRt = FALSE;
+            SurfHashInsert(i);
             return s;
         }
     }
@@ -450,7 +672,8 @@ static VAG_SURF_ENTRY *AllocSurface(PDD_DIRECTDRAW_LOCAL ddlcl, DWORD handle)
 }
 
 static VOID ZeroBytes(PVOID buf, SIZE_T len);
-static BOOL VagMetalSyncToPtr(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch);
+static BOOL VagMetalSyncToPtr(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch,
+                             VAG_TRANSFER_KIND kind);
 
 static ULONG VagComputeReadBlobSize(ULONG w, ULONG h, ULONG bppBytes);
 
@@ -472,6 +695,8 @@ static VOID VagSwapRtPool(VAG_NPT_RING *r, ULONG idx)
     tmp.rtDirty = r->rtDirty;
     tmp.rtFpVidMem = r->rtFpVidMem;
     tmp.rtLastUse = r->rtLastUse;
+    tmp.rtIsCubeView = r->rtIsCubeView;
+    tmp.rtCubeFace = r->rtCubeFace;
 
     r->rtHandle = r->rtPool[idx].rtHandle;
     r->rtGen = r->rtPool[idx].rtGen;
@@ -487,6 +712,8 @@ static VOID VagSwapRtPool(VAG_NPT_RING *r, ULONG idx)
     r->rtDirty = r->rtPool[idx].rtDirty;
     r->rtFpVidMem = r->rtPool[idx].rtFpVidMem;
     r->rtLastUse = r->rtPool[idx].rtLastUse;
+    r->rtIsCubeView = r->rtPool[idx].rtIsCubeView;
+    r->rtCubeFace = r->rtPool[idx].rtCubeFace;
 
     r->rtPool[idx] = tmp;
 }
@@ -514,10 +741,12 @@ static VAG_D3D_CTX *VagFindCtxForRt(DWORD handle, ULONG fpVidMem)
     return NULL;
 }
 
-static BOOL VagMetalSyncToPtr(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch)
+static BOOL VagMetalSyncToPtrEx(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch,
+                                VAG_TRANSFER_KIND kind, BOOL keepDirty)
 {
     VAG_NPT_RING *r;
     ULONG needed;
+    LONGLONG start = 0;
     if (!ctx) return TRUE;
     r = &ctx->nptRing;
     if (!r->open || !r->rtValid || !r->rtDirty) return TRUE;
@@ -548,7 +777,10 @@ static BOOL VagMetalSyncToPtr(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch)
             return FALSE;
         }
     }
+    if (g_timeTransfers) EngQueryPerformanceCounter(&start);
+    r->inFlipRead = (kind == VAG_READ_FLIP_DIRECT || kind == VAG_READ_FLIP_BACKED);
     if (!VagNptCmdReadback(r, base, pitch)) {
+        r->inFlipRead = FALSE;
         ++g_stats.readFail;
         ++g_perf.flipReadFail;
         VagPerfFirstFail(0x201UL, (r->rtW << 16) | (r->rtH & 0xFFFFUL),
@@ -556,13 +788,22 @@ static BOOL VagMetalSyncToPtr(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch)
         VagNptRingClose(r);
         return FALSE;
     }
+    r->inFlipRead = FALSE;
+    VagRecordTransfer(kind, (ULONGLONG)r->rtW * r->rtH * r->rtBpp, start);
     ++g_stats.readOk;
-    r->pendingDraws = 0;
-    r->rtDirty = FALSE;
+    if (!keepDirty) r->rtDirty = FALSE;
     return TRUE;
 }
 
+static BOOL VagMetalSyncToPtr(VAG_D3D_CTX *ctx, PUCHAR base, LONG pitch,
+                              VAG_TRANSFER_KIND kind)
+{
+    return VagMetalSyncToPtrEx(ctx, base, pitch, kind, FALSE);
+}
+
 static VOID VagShaderBlobFree(VAG_D3D_CTX *ctx, VAG_SHADER_BLOB *b);
+static VOID VagFreeAllVarCaches(VAG_D3D_CTX *ctx);
+static VOID VagDiscardFlipSlots(VAG_NPT_RING *r);
 
 static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
 {
@@ -579,6 +820,7 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
             }
             ZeroBytes(&ctx->synPsBlobs[si], sizeof(ctx->synPsBlobs[si]));
         }
+        VagFreeAllVarCaches(ctx);
     }
     if (ctx->sm2HwVbId && ctx->nptRing.open)  { VagNptCmdRelease(&ctx->nptRing, ctx->sm2HwVbId); }
     if (ctx->ffVsCbId && ctx->nptRing.open)   { VagNptCmdRelease(&ctx->nptRing, ctx->ffVsCbId); }
@@ -609,8 +851,17 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
     if (ctx->sm2PsCb2Id && ctx->nptRing.open) { VagNptCmdRelease(&ctx->nptRing, ctx->sm2PsCb2Id); }
     if (ctx->sm2VsCb1Id && ctx->nptRing.open) { VagNptCmdRelease(&ctx->nptRing, ctx->sm2VsCb1Id); }
     if (ctx->sm2PsCb1Id && ctx->nptRing.open) { VagNptCmdRelease(&ctx->nptRing, ctx->sm2PsCb1Id); }
-    if (ctx->sm2VsCbId && ctx->nptRing.open)  { VagNptCmdRelease(&ctx->nptRing, ctx->sm2VsCbId); }
-    if (ctx->sm2PsCbId && ctx->nptRing.open)  { VagNptCmdRelease(&ctx->nptRing, ctx->sm2PsCbId); }
+    if (ctx->nptRing.open) {
+        ULONG slot;
+        for (slot = 0; slot <= VAG_FLOAT_CB_FULL; ++slot) {
+            if (ctx->sm2VsFloatCbs.ids[slot])
+                VagNptCmdRelease(&ctx->nptRing, ctx->sm2VsFloatCbs.ids[slot]);
+            if (ctx->sm2PsFloatCbs.ids[slot])
+                VagNptCmdRelease(&ctx->nptRing, ctx->sm2PsFloatCbs.ids[slot]);
+        }
+    }
+    ZeroBytes(&ctx->sm2VsFloatCbs, sizeof(ctx->sm2VsFloatCbs));
+    ZeroBytes(&ctx->sm2PsFloatCbs, sizeof(ctx->sm2PsFloatCbs));
     if (ctx->sm2IlId && ctx->nptRing.open)    { VagNptCmdRelease(&ctx->nptRing, ctx->sm2IlId); }
     if (ctx->sm2VsId && ctx->nptRing.open)    { VagNptCmdRelease(&ctx->nptRing, ctx->sm2VsId); }
     ctx->sm2HwVbId = 0;
@@ -619,8 +870,6 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
     ctx->sm2PsCb2Id = 0;
     ctx->sm2VsCb1Id = 0;
     ctx->sm2PsCb1Id = 0;
-    ctx->sm2VsCbId = 0;
-    ctx->sm2PsCbId = 0;
     ctx->sm2IlId = 0;
     ctx->sm2VsId = 0;
     if (ctx->ffVertsBuf)   { EngFreeMem(ctx->ffVertsBuf);   ctx->ffVertsBuf = NULL;   ctx->ffVertsCap = 0; }
@@ -629,6 +878,19 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
     if (ctx->swvpRawBuf)   { EngFreeMem(ctx->swvpRawBuf);   ctx->swvpRawBuf = NULL;   ctx->swvpRawCap = 0; }
     if (ctx->nptRing.open) {
         ULONG pi;
+        VagDiscardFlipSlots(&ctx->nptRing);
+        for (pi = 0; pi < VAG_MAX_CUBE_RTS; ++pi) {
+            VAG_CUBE_RT *cr = &ctx->cubeRts[pi];
+            if (cr->used) {
+                ULONG fi;
+                for (fi = 0; fi < 6UL; ++fi) {
+                    if (cr->rtvId[fi]) VagNptCmdRelease(&ctx->nptRing, cr->rtvId[fi]);
+                }
+                if (cr->srvId) VagNptCmdRelease(&ctx->nptRing, cr->srvId);
+                if (cr->texId) VagNptCmdRelease(&ctx->nptRing, cr->texId);
+                ZeroBytes(cr, sizeof(*cr));
+            }
+        }
         for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
             if (ctx->nptRing.rtPool[pi].rtValid && ctx->nptRing.rtPool[pi].rtDirty &&
                 ctx->nptRing.rtPool[pi].rtHandle && !ctx->nptRing.rtPool[pi].rtSrvId) {
@@ -636,7 +898,7 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
                 if (rt2 && VagRtCpuPtr(rt2) &&
                     (ULONG_PTR)VagRtCpuPtr(rt2) == ctx->nptRing.rtPool[pi].rtFpVidMem) {
                     VagSwapRtPool(&ctx->nptRing, pi);
-                    (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt2), rt2->pitch);
+                    (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt2), rt2->pitch, VAG_READ_DESTROY);
                 }
             }
         }
@@ -644,7 +906,7 @@ static VOID VagMetalShutdown(VAG_D3D_CTX *ctx)
             ctx->nptRing.rtHandle && !ctx->nptRing.rtSrvId) {
             VAG_SURF_ENTRY *rt = FindSurface(ctx->ddlcl, ctx->nptRing.rtHandle);
             if (rt && VagRtCpuPtr(rt) && (ULONG_PTR)VagRtCpuPtr(rt) == ctx->nptRing.rtFpVidMem) {
-                (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt), rt->pitch);
+                (VOID)VagMetalSyncToPtr(ctx, VagRtCpuPtr(rt), rt->pitch, VAG_READ_DESTROY);
             }
         }
     }
@@ -679,6 +941,7 @@ static VOID FreeSurfacesForLocal(PDD_DIRECTDRAW_LOCAL ddlcl)
     for (i = 0; i < VAG_MAX_SURFACES; ++i) {
         VAG_SURF_ENTRY *s = &g_surfaces[i];
         if (s->active && s->ddlcl == ddlcl) {
+            SurfHashRemove(i);
             --g_detail.liveSurfaces;
             s->active = FALSE;
             s->lcl = NULL;
@@ -1058,15 +1321,38 @@ static BOOL GuidEq(const GUID *a, const GUID *b)
 
 static VOID ZeroBytes(PVOID buf, SIZE_T len)
 {
-    volatile UCHAR *p = (volatile UCHAR *)buf;
-    while (len--) *p++ = 0;
+    ULONG n = (ULONG)len;
+    if (!n) return;
+    __asm {
+        mov edi, buf
+        xor eax, eax
+        mov ecx, n
+        cld
+        mov edx, ecx
+        shr ecx, 2
+        rep stosd
+        mov ecx, edx
+        and ecx, 3
+        rep stosb
+    }
 }
 
 static VOID CopyBytesDD(PVOID dst, const VOID *src, SIZE_T len)
 {
-    volatile UCHAR *d = (volatile UCHAR *)dst;
-    const UCHAR *s = (const UCHAR *)src;
-    while (len--) *d++ = *s++;
+    ULONG n = (ULONG)len;
+    if (!n) return;
+    __asm {
+        mov edi, dst
+        mov esi, src
+        mov ecx, n
+        cld
+        mov eax, ecx
+        shr ecx, 2
+        rep movsd
+        mov ecx, eax
+        and ecx, 3
+        rep movsb
+    }
 }
 
 /* ---- Debug trace via QEMU isa-debugcon port 0xE9 (disabled by default) ---- */
@@ -1108,11 +1394,283 @@ static VOID VagDbgHex(ULONG v)
 #endif
 }
 
-/* ---- Programmable shader bookkeeping ---- */
+/* ---- Programmable shader bookkeeping & multi-variant cache ---- */
+static BOOL VagEnsureVarCaches(VAG_D3D_CTX *ctx)
+{
+    if (!ctx) return FALSE;
+    if (!ctx->psVars) {
+        ctx->psVars = (VAG_PS_VAR *)EngAllocMem(FL_ZERO_MEMORY,
+                                                sizeof(VAG_PS_VAR) * VAG_PS_VAR_CAP,
+                                                'pVgV');
+        if (!ctx->psVars) return FALSE;
+    }
+    if (!ctx->vsVars) {
+        ctx->vsVars = (VAG_VS_VAR *)EngAllocMem(FL_ZERO_MEMORY,
+                                                sizeof(VAG_VS_VAR) * VAG_VS_VAR_CAP,
+                                                'vVgV');
+        if (!ctx->vsVars) return FALSE;
+    }
+    if (!ctx->ilVars) {
+        ctx->ilVars = (VAG_IL_VAR *)EngAllocMem(FL_ZERO_MEMORY,
+                                                sizeof(VAG_IL_VAR) * VAG_IL_VAR_CAP,
+                                                'iVgV');
+        if (!ctx->ilVars) return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID VagReleaseIlsForVs(VAG_D3D_CTX *ctx, ULONGLONG vsId)
+{
+    ULONG i;
+    VAG_NPT_RING *r = &ctx->nptRing;
+    if (!ctx->ilVars || !vsId) return;
+    for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+        VAG_IL_VAR *iv = &ctx->ilVars[i];
+        if (iv->used && iv->vsId == vsId) {
+            if (r->open && iv->nptIlId) {
+                VagNptCmdRelease(r, iv->nptIlId);
+                ++g_detail.shaderReleases;
+            }
+            ZeroBytes(iv, sizeof(*iv));
+        }
+    }
+}
+
+static VOID VagShaderFreeVariants(VAG_D3D_CTX *ctx, DWORD handle, ULONG gen)
+{
+    ULONG i;
+    VAG_NPT_RING *r = &ctx->nptRing;
+    if (!ctx || !handle || !gen) return;
+    if (ctx->psVars) {
+        for (i = 0; i < VAG_PS_VAR_CAP; ++i) {
+            VAG_PS_VAR *pv = &ctx->psVars[i];
+            if (pv->used && pv->handle == handle && pv->gen == gen) {
+                if (r->open && pv->nptPsId) {
+                    VagNptCmdRelease(r, pv->nptPsId);
+                    ++g_detail.shaderReleases;
+                }
+                ZeroBytes(pv, sizeof(*pv));
+            }
+        }
+    }
+    if (ctx->vsVars) {
+        for (i = 0; i < VAG_VS_VAR_CAP; ++i) {
+            VAG_VS_VAR *vv = &ctx->vsVars[i];
+            if (vv->used && vv->handle == handle && vv->gen == gen) {
+                VagReleaseIlsForVs(ctx, vv->nptVsId);
+                if (r->open && vv->nptVsId) {
+                    VagNptCmdRelease(r, vv->nptVsId);
+                    ++g_detail.shaderReleases;
+                }
+                if (vv->sigDxbc) EngFreeMem(vv->sigDxbc);
+                ZeroBytes(vv, sizeof(*vv));
+            }
+        }
+    }
+    if (ctx->ilVars) {
+        for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+            VAG_IL_VAR *iv = &ctx->ilVars[i];
+            if (iv->used && iv->vsHandle == handle && iv->vsGen == gen) {
+                if (r->open && iv->nptIlId) {
+                    VagNptCmdRelease(r, iv->nptIlId);
+                    ++g_detail.shaderReleases;
+                }
+                ZeroBytes(iv, sizeof(*iv));
+            }
+        }
+    }
+}
+
+static VOID VagDeclInvalidateIl(VAG_D3D_CTX *ctx, DWORD declHandle)
+{
+    ULONG i;
+    VAG_NPT_RING *r = &ctx->nptRing;
+    if (!ctx || !ctx->ilVars || !declHandle) return;
+    for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+        VAG_IL_VAR *iv = &ctx->ilVars[i];
+        if (iv->used && iv->declHandle == declHandle) {
+            if (r->open && iv->nptIlId) {
+                VagNptCmdRelease(r, iv->nptIlId);
+                ++g_detail.shaderReleases;
+            }
+            ZeroBytes(iv, sizeof(*iv));
+        }
+    }
+}
+
+static VOID VagFreeAllVarCaches(VAG_D3D_CTX *ctx)
+{
+    ULONG i;
+    VAG_NPT_RING *r = &ctx->nptRing;
+    if (ctx->ilVars) {
+        for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+            if (ctx->ilVars[i].used && r->open && ctx->ilVars[i].nptIlId) {
+                VagNptCmdRelease(r, ctx->ilVars[i].nptIlId);
+                ++g_detail.shaderReleases;
+            }
+        }
+        EngFreeMem(ctx->ilVars);
+        ctx->ilVars = NULL;
+    }
+    if (ctx->vsVars) {
+        for (i = 0; i < VAG_VS_VAR_CAP; ++i) {
+            if (ctx->vsVars[i].used) {
+                if (r->open && ctx->vsVars[i].nptVsId) {
+                    VagNptCmdRelease(r, ctx->vsVars[i].nptVsId);
+                    ++g_detail.shaderReleases;
+                }
+                if (ctx->vsVars[i].sigDxbc) EngFreeMem(ctx->vsVars[i].sigDxbc);
+            }
+        }
+        EngFreeMem(ctx->vsVars);
+        ctx->vsVars = NULL;
+    }
+    if (ctx->psVars) {
+        for (i = 0; i < VAG_PS_VAR_CAP; ++i) {
+            if (ctx->psVars[i].used && r->open && ctx->psVars[i].nptPsId) {
+                VagNptCmdRelease(r, ctx->psVars[i].nptPsId);
+                ++g_detail.shaderReleases;
+            }
+        }
+        EngFreeMem(ctx->psVars);
+        ctx->psVars = NULL;
+    }
+}
+
+static VAG_PS_VAR *VagPsVarLookup(VAG_D3D_CTX *ctx, DWORD handle, ULONG gen,
+                                  UCHAR alphaFunc, ULONG boundTexMask)
+{
+    ULONG i;
+    if (!ctx->psVars) return NULL;
+    if (ctx->lastPsVarIdx < VAG_PS_VAR_CAP) {
+        VAG_PS_VAR *pv = &ctx->psVars[ctx->lastPsVarIdx];
+        if (pv->used && pv->handle == handle && pv->gen == gen &&
+            pv->alphaFunc == alphaFunc && pv->boundTexMask == boundTexMask) {
+            pv->lastUse = ++ctx->varClock;
+            return pv;
+        }
+    }
+    for (i = 0; i < VAG_PS_VAR_CAP; ++i) {
+        VAG_PS_VAR *pv = &ctx->psVars[i];
+        if (pv->used && pv->handle == handle && pv->gen == gen &&
+            pv->alphaFunc == alphaFunc && pv->boundTexMask == boundTexMask) {
+            ctx->lastPsVarIdx = i;
+            pv->lastUse = ++ctx->varClock;
+            return pv;
+        }
+    }
+    return NULL;
+}
+
+static VAG_PS_VAR *VagPsVarAlloc(VAG_D3D_CTX *ctx)
+{
+    ULONG i, victim = 0, oldest = 0xFFFFFFFFUL;
+    VAG_PS_VAR *pv;
+    for (i = 0; i < VAG_PS_VAR_CAP; ++i) {
+        if (!ctx->psVars[i].used) return &ctx->psVars[i];
+        if (ctx->psVars[i].lastUse < oldest) {
+            oldest = ctx->psVars[i].lastUse;
+            victim = i;
+        }
+    }
+    pv = &ctx->psVars[victim];
+    if (ctx->nptRing.open && pv->nptPsId) {
+        VagNptCmdRelease(&ctx->nptRing, pv->nptPsId);
+        ++g_detail.shaderReleases;
+    }
+    ++g_cacheStats.psEvict;
+    ZeroBytes(pv, sizeof(*pv));
+    return pv;
+}
+
+static VAG_VS_VAR *VagVsVarLookup(VAG_D3D_CTX *ctx, DWORD handle, ULONG gen,
+                                  USHORT wantMask, const UCHAR inputCompType[16])
+{
+    ULONG i, k;
+    if (!ctx->vsVars) return NULL;
+    for (i = 0; i < VAG_VS_VAR_CAP; ++i) {
+        VAG_VS_VAR *vv = &ctx->vsVars[i];
+        if (vv->used && vv->handle == handle && vv->gen == gen &&
+            vv->wantMask == wantMask) {
+            BOOL same = TRUE;
+            for (k = 0; k < 16UL; ++k) {
+                if (vv->inputCompType[k] != inputCompType[k]) { same = FALSE; break; }
+            }
+            if (same) {
+                vv->lastUse = ++ctx->varClock;
+                return vv;
+            }
+        }
+    }
+    return NULL;
+}
+
+static VAG_VS_VAR *VagVsVarAlloc(VAG_D3D_CTX *ctx)
+{
+    ULONG i, victim = 0, oldest = 0xFFFFFFFFUL;
+    VAG_VS_VAR *vv;
+    for (i = 0; i < VAG_VS_VAR_CAP; ++i) {
+        if (!ctx->vsVars[i].used) return &ctx->vsVars[i];
+        if (ctx->vsVars[i].lastUse < oldest) {
+            oldest = ctx->vsVars[i].lastUse;
+            victim = i;
+        }
+    }
+    vv = &ctx->vsVars[victim];
+    VagReleaseIlsForVs(ctx, vv->nptVsId);
+    if (ctx->nptRing.open && vv->nptVsId) {
+        VagNptCmdRelease(&ctx->nptRing, vv->nptVsId);
+        ++g_detail.shaderReleases;
+    }
+    if (vv->sigDxbc) EngFreeMem(vv->sigDxbc);
+    ++g_cacheStats.vsEvict;
+    ZeroBytes(vv, sizeof(*vv));
+    return vv;
+}
+
+static VAG_IL_VAR *VagIlVarLookup(VAG_D3D_CTX *ctx, ULONGLONG vsId,
+                                  DWORD declHandle, ULONG declGen)
+{
+    ULONG i;
+    if (!ctx->ilVars) return NULL;
+    for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+        VAG_IL_VAR *iv = &ctx->ilVars[i];
+        if (iv->used && iv->vsId == vsId &&
+            iv->declHandle == declHandle && iv->declGen == declGen) {
+            iv->lastUse = ++ctx->varClock;
+            return iv;
+        }
+    }
+    return NULL;
+}
+
+static VAG_IL_VAR *VagIlVarAlloc(VAG_D3D_CTX *ctx)
+{
+    ULONG i, victim = 0, oldest = 0xFFFFFFFFUL;
+    VAG_IL_VAR *iv;
+    for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+        if (!ctx->ilVars[i].used) return &ctx->ilVars[i];
+        if (ctx->ilVars[i].lastUse < oldest) {
+            oldest = ctx->ilVars[i].lastUse;
+            victim = i;
+        }
+    }
+    iv = &ctx->ilVars[victim];
+    if (ctx->nptRing.open && iv->nptIlId) {
+        VagNptCmdRelease(&ctx->nptRing, iv->nptIlId);
+        ++g_detail.shaderReleases;
+    }
+    ++g_cacheStats.ilEvict;
+    ZeroBytes(iv, sizeof(*iv));
+    return iv;
+}
+
 static VOID VagShaderBlobFree(VAG_D3D_CTX *ctx, VAG_SHADER_BLOB *b)
 {
     VAG_NPT_RING *r = &ctx->nptRing;
     if (!b) return;
+    if (b->handle && b->gen)
+        VagShaderFreeVariants(ctx, b->handle, b->gen);
     if (r->open) {
         if (b->nptIlId) { VagNptCmdRelease(r, b->nptIlId); ++g_detail.shaderReleases; }
         if (b->nptVsId) { VagNptCmdRelease(r, b->nptVsId); ++g_detail.shaderReleases; }
@@ -1122,6 +1680,7 @@ static VOID VagShaderBlobFree(VAG_D3D_CTX *ctx, VAG_SHADER_BLOB *b)
     b->tokens = NULL;
     b->codeBytes = 0;
     b->handle = 0;
+    b->gen = 0;
     b->parsed = NULL;
     b->nptPsId = 0;
     b->nptVsId = 0;
@@ -1133,16 +1692,27 @@ static VOID VagShaderBlobFree(VAG_D3D_CTX *ctx, VAG_SHADER_BLOB *b)
     b->active = FALSE;
 }
 
-static VAG_SHADER_BLOB *VagShaderFind(VAG_SHADER_BLOB *tab, ULONG n, DWORD handle, BOOL create)
+static VAG_SHADER_BLOB *VagShaderFindMru(VAG_SHADER_BLOB *tab, ULONG n, DWORD handle,
+                                         BOOL create, ULONG *mru)
 {
     ULONG i;
     VAG_SHADER_BLOB *freeSlot = NULL;
+    if (mru && *mru < n && tab[*mru].active && tab[*mru].handle == handle)
+        return &tab[*mru];
     for (i = 0; i < n; ++i) {
-        if (tab[i].active && tab[i].handle == handle) return &tab[i];
+        if (tab[i].active && tab[i].handle == handle) {
+            if (mru) *mru = i;
+            return &tab[i];
+        }
         if (!tab[i].active && !freeSlot) freeSlot = &tab[i];
     }
     if (!create) return NULL;
     return freeSlot;
+}
+
+static VAG_SHADER_BLOB *VagShaderFind(VAG_SHADER_BLOB *tab, ULONG n, DWORD handle, BOOL create)
+{
+    return VagShaderFindMru(tab, n, handle, create, NULL);
 }
 
 static VOID VagShaderCreate(VAG_D3D_CTX *ctx, VAG_SHADER_BLOB *tab, ULONG n, DWORD handle,
@@ -1163,6 +1733,8 @@ static VOID VagShaderCreate(VAG_D3D_CTX *ctx, VAG_SHADER_BLOB *tab, ULONG n, DWO
     ++g_detail.tokens;
     b->codeBytes = codeBytes;
     b->handle = handle;
+    b->gen = ++ctx->nextShaderGen;
+    if (!b->gen) b->gen = ++ctx->nextShaderGen;
     b->active = TRUE;
 }
 
@@ -1193,6 +1765,7 @@ static VOID VagVsDeclCreate(VAG_D3D_CTX *ctx, DWORD handle, DWORD numEl, const V
     ULONG i;
     VAG_VS_DECL_BLOB *slot = NULL;
     VagFfVsInvalidateDecl(ctx, handle);
+    VagDeclInvalidateIl(ctx, handle);
     VagDbgStr("vsdecl create h="); VagDbgHex(handle);
     VagDbgStr(" n="); VagDbgHex(numEl); VagDbgStr("\n");
     for (i = 0; i < VAG_MAX_VS_DECLS; ++i) {
@@ -1202,6 +1775,8 @@ static VOID VagVsDeclCreate(VAG_D3D_CTX *ctx, DWORD handle, DWORD numEl, const V
     if (!slot) return;
     ZeroBytes(slot, sizeof(*slot));
     slot->handle = handle;
+    slot->gen = ++ctx->nextDeclGen;
+    if (!slot->gen) slot->gen = ++ctx->nextDeclGen;
     slot->count = numEl > VAG_MAX_DECL_ELEMS ? VAG_MAX_DECL_ELEMS : numEl;
     for (i = 0; i < slot->count; ++i) {
         slot->elems[i] = el[i];
@@ -1219,6 +1794,7 @@ static VOID VagVsDeclDelete(VAG_D3D_CTX *ctx, DWORD handle)
 {
     ULONG i;
     VagFfVsInvalidateDecl(ctx, handle);
+    VagDeclInvalidateIl(ctx, handle);
     VagDbgStr("vsdecl delete h="); VagDbgHex(handle); VagDbgStr("\n");
     for (i = 0; i < VAG_MAX_VS_DECLS; ++i) {
         if (ctx->vsDecls[i].active && ctx->vsDecls[i].handle == handle) {
@@ -1409,6 +1985,34 @@ static VOID VagForgetSurface(VAG_SURF_ENTRY *se)
                 r->rtPool[k].rtHandle = r->rtPool[k].rtFpVidMem = r->rtPool[k].rtGen = 0;
             }
         }
+        for (k = 0; k < VAG_MAX_CUBE_RTS; ++k) {
+            VAG_CUBE_RT *cr = &ctx->cubeRts[k];
+            if (cr->used && cr->rootHandle == se->handle && cr->rootGen == se->gen) {
+                ULONG fi;
+                if (r->rtIsCubeView && r->rtTexId == cr->texId) {
+                    r->rtDirty = r->rtValid = FALSE;
+                    r->rtTexId = r->rtvId = r->rtSrvId = 0;
+                    r->rtIsCubeView = FALSE;
+                    r->rtHandle = r->rtFpVidMem = r->rtGen = 0;
+                }
+                for (fi = 0; fi < VAG_NPT_RT_POOL; ++fi) {
+                    if (r->rtPool[fi].rtIsCubeView && r->rtPool[fi].rtTexId == cr->texId) {
+                        r->rtPool[fi].rtDirty = r->rtPool[fi].rtValid = FALSE;
+                        r->rtPool[fi].rtTexId = r->rtPool[fi].rtvId = r->rtPool[fi].rtSrvId = 0;
+                        r->rtPool[fi].rtIsCubeView = FALSE;
+                        r->rtPool[fi].rtHandle = r->rtPool[fi].rtFpVidMem = r->rtPool[fi].rtGen = 0;
+                    }
+                }
+                if (r->open) {
+                    for (fi = 0; fi < 6UL; ++fi) {
+                        if (cr->rtvId[fi]) VagNptCmdRelease(r, cr->rtvId[fi]);
+                    }
+                    if (cr->srvId) VagNptCmdRelease(r, cr->srvId);
+                    if (cr->texId) VagNptCmdRelease(r, cr->texId);
+                }
+                ZeroBytes(cr, sizeof(*cr));
+            }
+        }
         for (k = 0; k < VAG_NPT_DS_CACHE; ++k) {
             if (r->dsCache[k].gen != se->gen) continue;
             if (r->dsCache[k].dsvId) VagNptCmdRelease(r, r->dsCache[k].dsvId);
@@ -1429,6 +2033,7 @@ static VOID VagForgetSurface(VAG_SURF_ENTRY *se)
             ZeroBytes(be, sizeof(*be));
         }
     }
+    SurfHashRemove((ULONG)(se - g_surfaces));
     --g_detail.liveSurfaces;
     ZeroBytes(se, sizeof(*se));
 }
@@ -1465,7 +2070,7 @@ static DWORD APIENTRY VagDD_Lock(PDD_LOCKDATA d)
             VAG_D3D_CTX *ctx = VagFindCtxForRt(handle, (ULONG)gbl->fpVidMem);
             if (ctx) {
                 if (ctx->nptRing.rtValid && ctx->nptRing.rtDirty) {
-                    (VOID)VagMetalSyncToPtr(ctx, (PUCHAR)base, gbl->lPitch);
+                    (VOID)VagMetalSyncToPtr(ctx, (PUCHAR)base, gbl->lPitch, VAG_READ_LOCK);
                 }
                 if (!(d->dwFlags & DDLOCK_READONLY)) {
                     /* App may write fpVidMem; next GPU op must re-upload it. */
@@ -1487,7 +2092,7 @@ static DWORD APIENTRY VagDD_Lock(PDD_LOCKDATA d)
             VAG_D3D_CTX *ctx = VagFindCtxForRt(handle, (ULONG)gbl->fpVidMem);
             if (ctx) {
                 if (ctx->nptRing.rtValid && ctx->nptRing.rtDirty) {
-                    (VOID)VagMetalSyncToPtr(ctx, (PUCHAR)base, gbl->lPitch);
+                    (VOID)VagMetalSyncToPtr(ctx, (PUCHAR)base, gbl->lPitch, VAG_READ_LOCK);
                 }
                 if (!(d->dwFlags & DDLOCK_READONLY)) {
                     ctx->nptRing.rtValid = FALSE;
@@ -1606,7 +2211,8 @@ static BOOL VagSyncSurface(PDD_SURFACE_LOCAL surf, PUCHAR base, LONG pitch, BOOL
         return TRUE;
     }
     if (ctx->nptRing.rtH > g->wHeight || ctx->nptRing.rtW > g->wWidth ||
-        !VagMetalSyncToPtr(ctx, base, pitch)) return FALSE;
+        !VagMetalSyncToPtr(ctx, base, pitch, !flip ? VAG_READ_BLT :
+                          g->fpVidMem ? VAG_READ_FLIP_BACKED : VAG_READ_FLIP_DIRECT)) return FALSE;
     if (flip) ++g_detail.flipRead;
     return TRUE;
 }
@@ -1793,6 +2399,217 @@ static VOID VagRefreshFlip(PDD_DIRECTDRAW_GLOBAL dd, PDD_SURFACE_LOCAL surf)
     }
 }
 
+static VOID VagCopyFlipRow(PUCHAR dst, const UCHAR *src, ULONG bytes)
+{
+    CopyBytesDD(dst, src, bytes);
+}
+
+/* Read a dirty GPU-rendered backed flip buffer directly into FrameBufferBase,
+ * leaving rtDirty=TRUE so any future CPU Lock/Blt still syncs into fpVidMem. */
+/* Finish an in-flight async flip staging slot into FrameBufferBase (if valid). */
+static BOOL VagFinishFlipSlot(VAG_NPT_RING *r, VAG_FLIP_SLOT *fs,
+                              PUCHAR liveFb, LONG livePitch,
+                              ULONG liveW, ULONG liveH)
+{
+    PUCHAR outDst = NULL;
+    LONG outPitch = 0;
+    LONGLONG start = 0;
+    BOOL ok;
+    if (!fs || !fs->inFlight) return TRUE;
+    if (liveFb && fs->dstFb == liveFb && fs->dstPitch == livePitch &&
+        fs->w <= liveW && fs->h <= liveH && fs->bpp &&
+        fs->dstPitch >= (LONG)(fs->w * fs->bpp)) {
+        outDst = liveFb;
+        outPitch = livePitch;
+    }
+    if (g_timeTransfers) EngQueryPerformanceCounter(&start);
+    r->inFlipRead = TRUE;
+    ok = VagNptCmdMapReadTex2dEx(r, fs->stgTexId, fs->readResId, fs->readKva,
+                                 fs->readSize, fs->w, fs->h, fs->bpp,
+                                 outDst, outPitch);
+    r->inFlipRead = FALSE;
+    fs->inFlight = FALSE;
+    if (!ok) {
+        ++g_stats.readFail;
+        ++g_perf.flipReadFail;
+        VagPerfFirstFail(0x201UL, (fs->w << 16) | (fs->h & 0xFFFFUL),
+                         r->status ? *r->status : 0UL);
+        VagNptRingClose(r);
+        return FALSE;
+    }
+    r->pendingDraws = 0;
+    r->pendingSwvpDraws = 0;
+    r->pendingFfDraws = 0;
+    r->pendingBytes = 0;
+    VagRecordTransfer(VAG_READ_FLIP_DIRECT, (ULONGLONG)fs->w * fs->h * fs->bpp, start);
+    ++g_stats.readOk;
+    ++g_detail.flipRead;
+    return TRUE;
+}
+
+static VOID VagDiscardFlipSlots(VAG_NPT_RING *r)
+{
+    ULONG i;
+    if (!r || !r->open) return;
+    for (i = 0; i < VAG_FLIP_SLOTS; ++i) {
+        if (r->flipSlots[i].inFlight) {
+            (VOID)VagFinishFlipSlot(r, &r->flipSlots[i], NULL, 0, 0, 0);
+        }
+    }
+}
+
+static int VagFlipAsyncDirect(PDD_SURFACE_LOCAL surf, PUCHAR fbDst, LONG fbPitch,
+                              ULONG copyW, ULONG copyH, BOOL isZeroFlip)
+{
+    DD_SURFACE_GLOBAL *g = surf->lpGbl;
+    DWORD handle = surf->lpSurfMore ? surf->lpSurfMore->dwSurfaceHandle : 0;
+    ULONG keyPtr = isZeroFlip ? (ULONG)(ULONG_PTR)fbDst : (ULONG)(ULONG_PTR)g->fpVidMem;
+    VAG_D3D_CTX *ctx = VagFindCtxForRt(handle, keyPtr);
+    VAG_NPT_RING *r;
+    ULONG curIdx, prevIdx, needed, fmt;
+    VAG_FLIP_SLOT *cur, *prev;
+    if (!ctx || !ctx->nptRing.rtDirty) {
+        VAG_SURF_ENTRY *se = FindSurfaceByGbl(g);
+        ULONG i;
+        for (i = 0; se && i < VAG_MAX_D3D_CTX; ++i) {
+            VAG_D3D_CTX *other = &g_contexts[i];
+            VAG_NPT_RING *orng = &other->nptRing;
+            if (other->active && other->ddlcl == se->ddlcl && orng->open) {
+                if (orng->rtValid && orng->rtDirty && orng->rtFpVidMem == (ULONG_PTR)keyPtr) {
+                    ctx = other;
+                    ++g_detail.flipAlias;
+                    break;
+                }
+                {
+                    ULONG pi;
+                    for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
+                        const VAG_NPT_RT_SLOT *ps = &orng->rtPool[pi];
+                        if (ps->rtValid && ps->rtDirty && ps->rtFpVidMem == (ULONG_PTR)keyPtr) {
+                            VagSwapRtPool(orng, pi);
+                            ctx = other;
+                            ++g_detail.flipAlias;
+                            break;
+                        }
+                    }
+                    if (ctx == other) break;
+                }
+            }
+        }
+    }
+    if (!ctx || !ctx->nptRing.open || !ctx->nptRing.rtValid || !ctx->nptRing.rtDirty)
+        return 0;
+    r = &ctx->nptRing;
+    if (r->rtW > copyW || r->rtH > copyH || r->rtW > g->wWidth || r->rtH > g->wHeight ||
+        !r->rtTexId || !r->rtBpp)
+        return 0;
+    needed = VagComputeReadBlobSize(r->rtW, r->rtH, r->rtBpp);
+    if (!needed) return 0;
+
+    curIdx = r->flipSlotNext & 1UL;
+    prevIdx = curIdx ^ 1UL;
+    cur = &r->flipSlots[curIdx];
+    prev = &r->flipSlots[prevIdx];
+
+    /* 1. Complete previous frame (already rendered while guest encoded this frame!). */
+    if (prev->inFlight) {
+        if (!VagFinishFlipSlot(r, prev, fbDst, fbPitch, copyW, copyH))
+            return -1;
+    }
+    /* Ensure current slot is free and matches current RT dimensions/format. */
+    if (cur->inFlight) {
+        if (!VagFinishFlipSlot(r, cur, fbDst, fbPitch, copyW, copyH))
+            return -1;
+    }
+    fmt = r->rtDxgiFmt ? r->rtDxgiFmt :
+          (r->rtBpp == 2UL ? VAG_DXGI_FORMAT_B5G6R5_UNORM : VAG_DXGI_FORMAT_B8G8R8A8_UNORM);
+    if (cur->stgTexId && (cur->w != r->rtW || cur->h != r->rtH ||
+                          cur->bpp != r->rtBpp || cur->dxgiFmt != fmt)) {
+        VagNptCmdRelease(r, cur->stgTexId);
+        cur->stgTexId = 0;
+    }
+    if (!cur->stgTexId) {
+        if (!VagNptCmdCreateTex2d(r, r->rtW, r->rtH, fmt,
+                                  VAG_D3D11_USAGE_STAGING, 0UL,
+                                  VAG_D3D11_CPU_ACCESS_READ, FALSE, &cur->stgTexId))
+            return 0;
+        cur->w = r->rtW;
+        cur->h = r->rtH;
+        cur->bpp = r->rtBpp;
+        cur->dxgiFmt = fmt;
+    }
+    if (needed > cur->readSize) {
+        ULONG id = 0;
+        PUCHAR kva = NULL;
+        if (!VagNptRingBlobCreate(r->miniport, r->ctxId, needed, &id, &kva))
+            return 0;
+        if (cur->readResId && !VagNptRingBlobDestroy(r->miniport, cur->readResId)) {
+            (VOID)VagNptRingBlobDestroy(r->miniport, id);
+            return 0;
+        }
+        cur->readResId = id;
+        cur->readKva = kva;
+        cur->readSize = needed;
+        ++g_stats.grow;
+    }
+
+    /* 2. Enqueue GPU snapshot for THIS frame non-blockingly and publish immediately! */
+    if (!VagNptCmdCopyResource(r, cur->stgTexId, r->rtTexId) ||
+        !VagNptCmdFlush(r)) {
+        VagNptRingClose(r);
+        return -1;
+    }
+    cur->dstFb = fbDst;
+    cur->dstPitch = fbPitch;
+    cur->inFlight = TRUE;
+    r->flipSlotNext = prevIdx;
+    return 1;
+}
+
+static int VagFlipBackedDirect(PDD_SURFACE_LOCAL surf, PUCHAR fbDst, LONG fbPitch,
+                               ULONG copyW, ULONG copyH)
+{
+    DD_SURFACE_GLOBAL *g = surf->lpGbl;
+    DWORD handle = surf->lpSurfMore ? surf->lpSurfMore->dwSurfaceHandle : 0;
+    VAG_D3D_CTX *ctx = VagFindCtxForRt(handle, (ULONG)(ULONG_PTR)g->fpVidMem);
+    if (!ctx || !ctx->nptRing.rtDirty) {
+        VAG_SURF_ENTRY *se = FindSurfaceByGbl(g);
+        ULONG i;
+        for (i = 0; se && i < VAG_MAX_D3D_CTX; ++i) {
+            VAG_D3D_CTX *other = &g_contexts[i];
+            VAG_NPT_RING *r = &other->nptRing;
+            if (other->active && other->ddlcl == se->ddlcl && r->open) {
+                if (r->rtValid && r->rtDirty && r->rtFpVidMem == (ULONG_PTR)g->fpVidMem) {
+                    ctx = other;
+                    ++g_detail.flipAlias;
+                    break;
+                }
+                {
+                    ULONG pi;
+                    for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
+                        const VAG_NPT_RT_SLOT *ps = &r->rtPool[pi];
+                        if (ps->rtValid && ps->rtDirty && ps->rtFpVidMem == (ULONG_PTR)g->fpVidMem) {
+                            VagSwapRtPool(r, pi);
+                            ctx = other;
+                            ++g_detail.flipAlias;
+                            break;
+                        }
+                    }
+                    if (ctx == other) break;
+                }
+            }
+        }
+    }
+    if (!ctx || !ctx->nptRing.open || !ctx->nptRing.rtValid || !ctx->nptRing.rtDirty)
+        return 0;
+    if (ctx->nptRing.rtW > copyW || ctx->nptRing.rtH > copyH ||
+        ctx->nptRing.rtW > g->wWidth || ctx->nptRing.rtH > g->wHeight)
+        return 0;
+    if (!VagMetalSyncToPtrEx(ctx, fbDst, fbPitch, VAG_READ_FLIP_DIRECT, TRUE))
+        return -1;
+    ++g_detail.flipRead;
+    return 1;
+}
+
 static DWORD APIENTRY VagDD_Flip(PDD_FLIPDATA d)
 {
     DD_SURFACE_GLOBAL *src;
@@ -1800,6 +2617,7 @@ static DWORD APIENTRY VagDD_Flip(PDD_FLIPDATA d)
     LONG pitch;
     ULONG bits, row, copyW, copyH, bytes;
     VAG_PDEV_DD *p;
+    LONGLONG copyStart = 0;
     static DWORD s_lastFlipRt = 0;
     if (!d || !d->lpSurfTarg || !d->lpSurfTarg->lpGbl)
         return DDHAL_DRIVER_NOTHANDLED;
@@ -1829,7 +2647,18 @@ static DWORD APIENTRY VagDD_Flip(PDD_FLIPDATA d)
     if (!src->fpVidMem) {
         ++g_detail.zeroFlip;
         dst = VagScanout(d->lpDD, src->wWidth, src->wHeight, bits, &pitch);
-        if (!dst || !VagSyncSurface(d->lpSurfTarg, dst, pitch, TRUE)) goto lost;
+        if (!dst) goto lost;
+        if (g_optFlags & VAG_OPT_ASYNC_FLIP) {
+            int af = VagFlipAsyncDirect(d->lpSurfTarg, dst, pitch,
+                                        src->wWidth, src->wHeight, TRUE);
+            if (af < 0) goto lost;
+            if (af > 0) {
+                ++g_stats.flip;
+                d->ddRVal = DD_OK;
+                return DDHAL_DRIVER_HANDLED;
+            }
+        }
+        if (!VagSyncSurface(d->lpSurfTarg, dst, pitch, TRUE)) goto lost;
         ++g_stats.flip;
         d->ddRVal = DD_OK;
         return DDHAL_DRIVER_HANDLED;
@@ -1854,9 +2683,30 @@ static DWORD APIENTRY VagDD_Flip(PDD_FLIPDATA d)
         d->ddRVal = DDERR_INVALIDPARAMS;
         return DDHAL_DRIVER_HANDLED;
     }
+    if (g_optFlags & VAG_OPT_ASYNC_FLIP) {
+        int af = VagFlipAsyncDirect(d->lpSurfTarg, dst, pitch, copyW, copyH, FALSE);
+        if (af < 0) goto lost;
+        if (af > 0) {
+            ++g_stats.flip;
+            d->ddRVal = DD_OK;
+            return DDHAL_DRIVER_HANDLED;
+        }
+    }
+    if (g_optFlags & VAG_OPT_DIRECT_FLIP) {
+        int df = VagFlipBackedDirect(d->lpSurfTarg, dst, pitch, copyW, copyH);
+        if (df < 0) goto lost;
+        if (df > 0) {
+            ++g_stats.flip;
+            d->ddRVal = DD_OK;
+            return DDHAL_DRIVER_HANDLED;
+        }
+    }
     if (!VagSyncSurface(d->lpSurfTarg, (PUCHAR)src->fpVidMem, src->lPitch, TRUE)) goto lost;
+    if (g_timeTransfers) EngQueryPerformanceCounter(&copyStart);
     for (row = 0; row < copyH; ++row)
-        CopyBytesDD(dst + row * pitch, (PUCHAR)src->fpVidMem + row * src->lPitch, bytes);
+        VagCopyFlipRow(dst + row * pitch,
+                       (const UCHAR *)src->fpVidMem + row * src->lPitch, bytes);
+    VagRecordTransfer(VAG_COPY_FLIP, (ULONGLONG)bytes * copyH, copyStart);
     ++g_stats.flip;
     d->ddRVal = DD_OK;
     return DDHAL_DRIVER_HANDLED;
@@ -2060,6 +2910,9 @@ static BOOL VagRegisterCubeFaces(PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_LOCAL f
     if (root) {
         ZeroBytes(root->faceHandle, sizeof(root->faceHandle));
         ZeroBytes(root->faceGen, sizeof(root->faceGen));
+        root->cubeRootHandle = root->handle;
+        root->cubeRootGen = root->gen;
+        root->cubeFaceIdx = 0;
     }
     for (n = 0, link = first->lpAttachList; link && n < 16; ++n, link = link->lpLink) {
         PDD_SURFACE_LOCAL a = link->lpAttached;
@@ -2078,6 +2931,9 @@ static BOOL VagRegisterCubeFaces(PDD_DIRECTDRAW_LOCAL local, PDD_SURFACE_LOCAL f
         if (root && se) {
             root->faceHandle[i] = se->handle;
             root->faceGen[i] = se->gen;
+            se->cubeRootHandle = root->handle;
+            se->cubeRootGen = root->gen;
+            se->cubeFaceIdx = (UCHAR)(i + 1UL);
         }
     }
     return TRUE;
@@ -2180,6 +3036,7 @@ static DWORD APIENTRY VagD3D_ContextCreate(LPD3DNTHAL_CONTEXTCREATEDATA d)
             ctx->rs[VAG_D3DRS_DESTBLENDALPHA] = 1;   /* ZERO */
             ctx->rs[VAG_D3DRS_BLENDOPALPHA] = 1;     /* ADD */
             ctx->scissorValid = FALSE;
+            ctx->rsGen = 1UL;
             {
                 HANDLE mp = (d->lpDDLcl && d->lpDDLcl->lpGbl && d->lpDDLcl->lpGbl->dhpdev)
                     ? ((VAG_PDEV_DD *)d->lpDDLcl->lpGbl->dhpdev)->miniport
@@ -2284,6 +3141,52 @@ static BOOL VagMetalBindRt(VAG_NPT_RING *r, ULONGLONG dsvId)
     return VagNptCmdOmSetRt(r, r->rtvId, dsvId);
 }
 
+static VAG_CUBE_RT *VagMetalFindCubeRt(VAG_D3D_CTX *ctx, DWORD rootHandle, ULONG rootGen,
+                                        ULONG size, ULONG dxgiFmt)
+{
+    ULONG i;
+    for (i = 0; i < VAG_MAX_CUBE_RTS; ++i) {
+        VAG_CUBE_RT *cr = &ctx->cubeRts[i];
+        if (cr->used && cr->rootHandle == rootHandle && cr->rootGen == rootGen &&
+            cr->size == size && cr->dxgiFmt == dxgiFmt) {
+            return cr;
+        }
+    }
+    return NULL;
+}
+
+static VAG_CUBE_RT *VagMetalEnsureCubeRt(VAG_D3D_CTX *ctx, DWORD rootHandle, ULONG rootGen,
+                                          ULONG size, ULONG dxgiFmt)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    VAG_CUBE_RT *cr = VagMetalFindCubeRt(ctx, rootHandle, rootGen, size, dxgiFmt);
+    ULONG i;
+    if (cr) return cr;
+    for (i = 0; i < VAG_MAX_CUBE_RTS; ++i) {
+        if (!ctx->cubeRts[i].used) { cr = &ctx->cubeRts[i]; break; }
+    }
+    if (!cr) return NULL;
+    ZeroBytes(cr, sizeof(*cr));
+    if (!VagNptCmdCreateTex2d(r, size, size, dxgiFmt,
+                              VAG_D3D11_USAGE_DEFAULT,
+                              VAG_D3D11_BIND_RENDER_TARGET | VAG_D3D11_BIND_SHADER_RESOURCE,
+                              0UL, TRUE, &cr->texId)) {
+        return NULL;
+    }
+    if (!VagNptCmdCreateSrv(r, cr->texId, &cr->srvId)) {
+        VagNptCmdRelease(r, cr->texId);
+        cr->texId = 0;
+        return NULL;
+    }
+    cr->used = TRUE;
+    cr->rootHandle = rootHandle;
+    cr->rootGen = rootGen;
+    cr->size = size;
+    cr->dxgiFmt = dxgiFmt;
+    ++g_perf.rtCreate;
+    return cr;
+}
+
 static BOOL VagMetalEnsureTarget(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
 {
     VAG_NPT_RING *r = &ctx->nptRing;
@@ -2308,6 +3211,7 @@ static BOOL VagMetalEnsureTarget(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
     }
     needed = VagComputeReadBlobSize(rt->width, rt->height, bppBytes);
     if (!needed) return FALSE;
+    rt->everUsedAsRt = TRUE;
 
     if (r->rtHandle == rt->handle &&
         r->rtGen == rt->gen &&
@@ -2354,25 +3258,64 @@ static BOOL VagMetalEnsureTarget(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
         VagSwapRtPool(r, victim);
     }
 
-    if (r->rtValid && r->rtDirty && r->rtHandle && r->rtFpVidMem) {
+    if (r->rtValid && r->rtDirty && r->rtHandle && r->rtFpVidMem && !r->rtIsCubeView) {
         VAG_SURF_ENTRY *oldRt = FindSurface(ctx->ddlcl, r->rtHandle);
         PUCHAR oldPtr = oldRt ? VagRtCpuPtr(oldRt) : NULL;
         if (oldRt && oldPtr && (ULONG)(ULONG_PTR)oldPtr == r->rtFpVidMem) {
-            if (!VagMetalSyncToPtr(ctx, oldPtr, oldRt->pitch))
+            if (!VagMetalSyncToPtr(ctx, oldPtr, oldRt->pitch, VAG_READ_EVICT))
                 return FALSE;
             ++oldRt->version;
         }
     }
     r->rtValid = FALSE;
     r->rtDirty = FALSE;
-    if (r->rtvId)    { VagNptCmdRelease(r, r->rtvId);    r->rtvId = 0; ++g_perf.rtRelease; }
-    if (r->rtSrvId)  { VagNptCmdRelease(r, r->rtSrvId);  r->rtSrvId = 0; }
+    if (!r->rtIsCubeView) {
+        if (r->rtvId)    { VagNptCmdRelease(r, r->rtvId);    r->rtvId = 0; ++g_perf.rtRelease; }
+        if (r->rtSrvId)  { VagNptCmdRelease(r, r->rtSrvId);  r->rtSrvId = 0; }
+        if (r->rtTexId)  { VagNptCmdRelease(r, r->rtTexId);  r->rtTexId = 0; }
+    } else {
+        r->rtvId = 0;
+        r->rtSrvId = 0;
+        r->rtTexId = 0;
+    }
     if (r->stgTexId) { VagNptCmdRelease(r, r->stgTexId); r->stgTexId = 0; }
-    if (r->rtTexId)  { VagNptCmdRelease(r, r->rtTexId);  r->rtTexId = 0; }
+    r->rtIsCubeView = FALSE;
+    r->rtCubeFace = 0;
     r->rtHandle = 0;
     r->rtGen = 0;
     r->rtFpVidMem = 0;
     r->rtDxgiFmt = 0;
+
+    if ((g_optFlags & VAG_OPT_CUBE_RT) && VagIsR32fCubeFace(rt) &&
+        rt->cubeRootHandle && rt->width == rt->height && rt->cubeFaceIdx < 6) {
+        VAG_SURF_ENTRY *root = FindSurface(rt->ddlcl, rt->cubeRootHandle);
+        if (root && root->gen == rt->cubeRootGen &&
+            root->width == rt->width && root->height == rt->height) {
+            VAG_CUBE_RT *cr = VagMetalEnsureCubeRt(ctx, root->handle, root->gen,
+                                                   rt->width, dxgiFmt);
+            if (cr) {
+                ULONG face = (ULONG)rt->cubeFaceIdx;
+                if (!cr->rtvId[face] &&
+                    !VagNptCmdCreateRtvCubeFace(r, cr->texId, dxgiFmt, 0UL, face, &cr->rtvId[face])) {
+                    return FALSE;
+                }
+                r->rtTexId = cr->texId;
+                r->rtvId = cr->rtvId[face];
+                r->rtSrvId = cr->srvId;
+                r->rtIsCubeView = TRUE;
+                r->rtCubeFace = (UCHAR)face;
+                r->rtHandle = rt->handle;
+                r->rtGen = rt->gen;
+                r->rtW = rt->width;
+                r->rtH = rt->height;
+                r->rtBpp = bppBytes;
+                r->rtDxgiFmt = dxgiFmt;
+                r->rtFpVidMem = (ULONG)(ULONG_PTR)rtPtr;
+                r->rtLastUse = ++r->rtUseSeq;
+                return TRUE;
+            }
+        }
+    }
 
     isTex2dRt = ((rt->ddsCaps & DDSCAPS_TEXTURE) != 0) &&
                 ((rt->caps2 & DDSCAPS2_CUBEMAP) == 0);
@@ -2472,7 +3415,9 @@ static BOOL VagMetalUploadTarget(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
     if (!r->open || !r->rtTexId || !rt || !rtPtr || !r->rtBpp)
         return FALSE;
     if (!VagNptCmdUpdateTex2d(r, r->rtTexId, rt->width, rt->height, r->rtBpp,
-                              rtPtr, rt->pitch, 0, VAG_UPLOAD_RAW)) {
+                              rtPtr, rt->pitch,
+                              r->rtIsCubeView ? (ULONG)r->rtCubeFace : 0UL,
+                              VAG_UPLOAD_RAW)) {
         return FALSE;
     }
     r->rtValid = TRUE;
@@ -2782,9 +3727,17 @@ static BOOL VagMetalApplyDrawStates(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt, BOOL h
 {
     VAG_NPT_RING *r = &ctx->nptRing;
     DWORD *rs = ctx->rs;
+    BOOL dsvBit = hasDsv ? TRUE : FALSE;
     ULONG fill, cull, scissorOn, mask, src, dst, op, srcA, dstA, opA, enable;
     ULONGLONG blendId = 0, rsId = 0;
     RECT sr;
+
+    if (r->appliedRsValid && r->appliedRsGen == ctx->rsGen &&
+        r->appliedHasDsv == dsvBit &&
+        (!r->appliedScissorOn ||
+         (r->appliedRtW == rt->width && r->appliedRtH == rt->height))) {
+        return TRUE;
+    }
 
     fill = (rs[VAG_D3DRS_FILLMODE] == 2UL) ? 2UL : 3UL; /* WIREFRAME / SOLID */
     /* D3D11 cull enum matches D3D9 with FrontCounterClockwise=FALSE. */
@@ -2834,6 +3787,12 @@ static BOOL VagMetalApplyDrawStates(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt, BOOL h
         if (sr.bottom > (LONG)rt->height) sr.bottom = (LONG)rt->height;
         if (!VagNptCmdRsSetScissor(r, sr.left, sr.top, sr.right, sr.bottom)) return FALSE;
     }
+    r->appliedRsValid = TRUE;
+    r->appliedRsGen = ctx->rsGen;
+    r->appliedHasDsv = dsvBit;
+    r->appliedScissorOn = scissorOn;
+    r->appliedRtW = rt->width;
+    r->appliedRtH = rt->height;
     return TRUE;
 }
 
@@ -2841,6 +3800,7 @@ static BOOL VagMetalApplyClearStates(VAG_D3D_CTX *ctx)
 {
     VAG_NPT_RING *r = &ctx->nptRing;
     ULONGLONG blendId = 0, rsId = 0;
+    r->appliedRsValid = FALSE;
     if (!VagMetalGetBlendId(ctx, 0UL, 5UL, 6UL, 1UL, 5UL, 6UL, 1UL, 0xFUL, &blendId)) return FALSE;
     if (!VagMetalGetRsId(ctx, 3UL, 1UL, 0UL, &rsId)) return FALSE;
     if (!VagNptCmdOmSetBlend(r, blendId, 0xFFFFFFFFUL, 0xFFFFFFFFUL)) return FALSE;
@@ -2871,6 +3831,19 @@ static VOID VagMetalClearDepthStencil(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
         ++g_hudDiag[4];
         (VOID)VagNptCmdClearDsv(r, dsvId, d3d11Flags, depthBits, stencil);
     }
+}
+
+static BOOL VagIsR32fCubeFace(const VAG_SURF_ENTRY *rt)
+{
+    return rt && rt->dxgiFmt == VAG_DXGI_FORMAT_R32_FLOAT &&
+           (rt->caps2 & DDSCAPS2_CUBEMAP) != 0;
+}
+
+static VOID VagMetalMarkRtWritten(VAG_NPT_RING *r, VAG_SURF_ENTRY *rt)
+{
+    r->rtDirty = TRUE;
+    /* A sampling texture may hold an earlier GPU copy of this face. */
+    if (VagIsR32fCubeFace(rt)) ++rt->version;
 }
 
 static BOOL VagMetalClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
@@ -2921,7 +3894,7 @@ static BOOL VagMetalClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             return FALSE;
         }
         r->rtValid = TRUE;
-        r->rtDirty = TRUE;
+        VagMetalMarkRtWritten(r, rt);
         ++r->metalClearOk;
         return TRUE;
     }
@@ -2969,7 +3942,7 @@ static BOOL VagMetalClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             return FALSE;
         }
     }
-    r->rtDirty = TRUE;
+    VagMetalMarkRtWritten(r, rt);
     ++r->metalClearOk;
     return TRUE;
 }
@@ -3074,7 +4047,20 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
         return FALSE;
     /* Zero-copy 2D RTT: if this texture is live in the RT pool with an SRV,
      * bind its GPU SRV directly without any CPU readback or re-upload! */
-    if (!cube) {
+    if (cube && (g_optFlags & VAG_OPT_CUBE_RT) &&
+        tex->dxgiFmt == VAG_DXGI_FORMAT_R32_FLOAT) {
+        VAG_CUBE_RT *cr = VagMetalFindCubeRt(ctx, tex->handle, tex->gen,
+                                             tex->width, tex->dxgiFmt);
+        if (cr && cr->srvId) {
+            if (r->rtIsCubeView && r->rtTexId == cr->texId) {
+                (VOID)VagNptCmdOmSetRt(r, 0, 0);
+            }
+            ++g_hudDiag[5];
+            *outSrvId = cr->srvId;
+            return TRUE;
+        }
+    }
+    if (!cube && tex->everUsedAsRt) {
         ULONG pi;
         if (r->rtTexId && r->rtSrvId && r->rtValid &&
             r->rtHandle == tex->handle && r->rtGen == tex->gen &&
@@ -3114,11 +4100,20 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
         return FALSE;
     }
     if (tex->pitch < (LONG)((tex->bc ? (tex->width + 3UL) / 4UL : tex->width) * bppBytes)) return FALSE;
-    for (i = 0; i < VAG_NPT_TEX_CACHE; ++i) {
-        if (r->texCache[i].texId && r->texCache[i].gen == tex->gen &&
-            r->texCache[i].dxgiFmt == dxgiFmt) {
-            e = &r->texCache[i];
-            break;
+    if (tex->texCacheIdx >= 0 && (ULONG)tex->texCacheIdx < VAG_NPT_TEX_CACHE) {
+        VAG_NPT_TEX_ENTRY *cand = &r->texCache[tex->texCacheIdx];
+        if (cand->texId && cand->gen == tex->gen && cand->dxgiFmt == dxgiFmt) {
+            e = cand;
+        }
+    }
+    if (!e) {
+        for (i = 0; i < VAG_NPT_TEX_CACHE; ++i) {
+            if (r->texCache[i].texId && r->texCache[i].gen == tex->gen &&
+                r->texCache[i].dxgiFmt == dxgiFmt) {
+                e = &r->texCache[i];
+                tex->texCacheIdx = (SHORT)i;
+                break;
+            }
         }
     }
     if (!e) {
@@ -3144,35 +4139,56 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
         e->h = tex->height;
         e->bppBytes = bppBytes;
         e->dxgiFmt = dxgiFmt;
+        tex->texCacheIdx = (SHORT)slot;
     }
     for (i = 0; i < (cube ? 6UL : 1UL); ++i) {
         VAG_SURF_ENTRY *face = VagCubeFace(tex, i);
         if (!face || face->fpVidMem < 0x10000UL || face->width != tex->width ||
             face->height != tex->height || face->bc != tex->bc || face->bpp != tex->bpp ||
             face->encoding != tex->encoding) return FALSE;
-        /* If this texture (or cube face) was just rendered into as an RTT and
-         * is still dirty in the active or alt RT slot, sync it to CPU first. */
-        if (r->rtValid && r->rtDirty && r->rtHandle == face->handle &&
-            r->rtFpVidMem == (ULONG)(ULONG_PTR)face->fpVidMem) {
-            if (!VagMetalSyncToPtr(ctx, (PUCHAR)face->fpVidMem, face->pitch)) return FALSE;
-            ++face->version;
-            ++g_hudDiag[6];
-        } else {
-            ULONG pi;
-            for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
-                if (r->rtPool[pi].rtValid && r->rtPool[pi].rtDirty &&
-                    r->rtPool[pi].rtHandle == face->handle &&
-                    r->rtPool[pi].rtFpVidMem == (ULONG)(ULONG_PTR)face->fpVidMem) {
-                    VagSwapRtPool(r, pi);
-                    if (!VagMetalSyncToPtr(ctx, (PUCHAR)face->fpVidMem, face->pitch)) {
-                        VagSwapRtPool(r, pi);
-                        return FALSE;
+        {
+            ULONG pi = VAG_NPT_RT_POOL;
+            ULONG format = 0;
+            ULONGLONG source = 0;
+            if (r->rtValid && r->rtDirty && r->rtHandle == face->handle &&
+                r->rtGen == face->gen && r->rtFpVidMem == (ULONG_PTR)face->fpVidMem) {
+                source = r->rtTexId;
+                format = r->rtDxgiFmt;
+            } else {
+                for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
+                    const VAG_NPT_RT_SLOT *ps = &r->rtPool[pi];
+                    if (ps->rtValid && ps->rtDirty && ps->rtHandle == face->handle &&
+                        ps->rtGen == face->gen && ps->rtFpVidMem == (ULONG_PTR)face->fpVidMem) {
+                        source = ps->rtTexId;
+                        format = ps->rtDxgiFmt;
+                        break;
                     }
-                    ++face->version;
-                    ++g_hudDiag[6];
-                    VagSwapRtPool(r, pi);
-                    break;
                 }
+            }
+            if (source) {
+                if (cube && dxgiFmt == VAG_DXGI_FORMAT_R32_FLOAT &&
+                    format == dxgiFmt && VagIsR32fCubeFace(face)) {
+                    if (e->faceGen[i] == face->gen && e->versions[i] == face->version)
+                        continue;
+                    if (VagNptCmdCopyCubeFace(r, e->texId, i, source)) {
+                        /* Keep the source dirty until a CPU consumer needs it. */
+                        e->faceGen[i] = face->gen;
+                        e->versions[i] = face->version;
+                        ++g_transfers[VAG_COPY_CUBE_GPU].count;
+                        g_transfers[VAG_COPY_CUBE_GPU].bytes +=
+                            (ULONGLONG)face->width * face->height * 4UL;
+                        continue;
+                    }
+                }
+                if (pi < VAG_NPT_RT_POOL) VagSwapRtPool(r, pi);
+                if (!VagMetalSyncToPtr(ctx, (PUCHAR)face->fpVidMem, face->pitch,
+                                       cube ? VAG_READ_CUBE : VAG_READ_TEX2D)) {
+                    if (pi < VAG_NPT_RT_POOL) VagSwapRtPool(r, pi);
+                    return FALSE;
+                }
+                ++face->version;
+                ++g_hudDiag[6];
+                if (pi < VAG_NPT_RT_POOL) VagSwapRtPool(r, pi);
             }
         }
         /* Nonzero generation also forces the first upload for version zero. */
@@ -3214,13 +4230,23 @@ static BOOL VagMetalEnsureBufferRange(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *buf,
         buf->fpVidMem < 0x10000UL || !outBufId) {
         return FALSE;
     }
-    for (i = 0; i < VAG_NPT_BUF_CACHE; ++i) {
-        if (r->bufCache[i].bufId &&
-            r->bufCache[i].gen == buf->gen &&
-            r->bufCache[i].bindFlags == bindFlags &&
-            r->bufCache[i].size >= buf->bufBytes) {
-            e = &r->bufCache[i];
-            break;
+    if (buf->bufCacheIdx >= 0 && (ULONG)buf->bufCacheIdx < VAG_NPT_BUF_CACHE) {
+        VAG_NPT_BUF_ENTRY *cand = &r->bufCache[buf->bufCacheIdx];
+        if (cand->bufId && cand->gen == buf->gen &&
+            cand->bindFlags == bindFlags && cand->size >= buf->bufBytes) {
+            e = cand;
+        }
+    }
+    if (!e) {
+        for (i = 0; i < VAG_NPT_BUF_CACHE; ++i) {
+            if (r->bufCache[i].bufId &&
+                r->bufCache[i].gen == buf->gen &&
+                r->bufCache[i].bindFlags == bindFlags &&
+                r->bufCache[i].size >= buf->bufBytes) {
+                e = &r->bufCache[i];
+                buf->bufCacheIdx = (SHORT)i;
+                break;
+            }
         }
     }
     if (!e) {
@@ -3243,6 +4269,7 @@ static BOOL VagMetalEnsureBufferRange(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *buf,
         e->version = 0xFFFFFFFFUL;
         e->size = allocBytes;
         e->bindFlags = bindFlags;
+        buf->bufCacheIdx = (SHORT)slot;
     }
     {
         BOOL isDynamic = (buf->caps2 & 0x00000004UL) != 0; /* DDSCAPS2_HINTDYNAMIC */
@@ -3633,7 +4660,7 @@ static BOOL VagMetalDraw(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                 }
                 if (usedCached) ++g_perf2.ffGpuCached;
                 else ++g_perf2.ffGpuStream;
-                r->rtDirty = TRUE;
+                VagMetalMarkRtWritten(r, rt);
                 ++r->metalTriOk;
                 return TRUE;
             } else {
@@ -3690,58 +4717,71 @@ static BOOL VagMetalDraw(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             ++g_perf2.ffBatches;
             g_perf2.ffBytes += (ULONGLONG)bytes;
             ++r->pendingDraws;
-            if (r->pendingDraws >= 256UL || r->pendingBytes >= (8UL * 1024UL * 1024UL)) {
-                if (!VagNptCmdSyncGpu(r)) {
-                    r->pendingDraws = 0;
-                    r->pendingBytes = 0;
+            ++r->pendingFfDraws;
+            {
+                BOOL decoupleFf = (g_optFlags & VAG_OPT_DECOUPLE_FF) != 0;
+                BOOL bigCap = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) != 0;
+                ULONG globLim = bigCap ? 8192UL : 2048UL;
+                ULONG byteLim = bigCap ? (64UL * 1024UL * 1024UL) : (decoupleFf ? (16UL * 1024UL * 1024UL) : (8UL * 1024UL * 1024UL));
+                BOOL hitOwn = decoupleFf ? (r->pendingFfDraws >= 256UL) : (r->pendingDraws >= 256UL);
+                BOOL hitGlob = decoupleFf && (r->pendingDraws >= globLim);
+                BOOL hitBytes = r->pendingBytes >= byteLim;
+                if (hitOwn || hitGlob || hitBytes) {
+                    if (hitOwn) ++g_cacheStats.ffSyncOwn;
+                    if (hitGlob) ++g_cacheStats.ffSyncGlobal;
+                    if (hitBytes) ++g_cacheStats.ffSyncBytes;
+                    if (!VagNptCmdSyncGpu(r)) {
+                        r->pendingDraws = 0;
+                        r->pendingSwvpDraws = 0;
+                        r->pendingFfDraws = 0;
+                        r->pendingBytes = 0;
+                        (VOID)VagNptCmdFlush(r);
+                        (VOID)VagNptRingFlushWait(r, 500000UL);
+                    } else {
+                        ++g_perf2.syncFf;
+                    }
+                } else if (((decoupleFf ? r->pendingFfDraws : r->pendingDraws) & 63UL) == 0UL) {
                     (VOID)VagNptCmdFlush(r);
-                    (VOID)VagNptRingFlushWait(r, 500000UL);
-                } else {
-                    ++g_perf2.syncFf;
                 }
-            } else if ((r->pendingDraws & 63UL) == 0UL) {
-                (VOID)VagNptCmdFlush(r);
             }
             done += batch;
         }
     }
-    r->rtDirty = TRUE;
+    VagMetalMarkRtWritten(r, rt);
     ++r->metalTriOk;
     return TRUE;
 }
 #endif
 
-static VOID VagPrepareCpuWrite(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
+/* A GPU copy into a sampling texture leaves the CPU backing stale. */
+static BOOL VagSyncRtForCpu(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt, BOOL write,
+                           VAG_TRANSFER_KIND kind)
 {
     VAG_NPT_RING *r = &ctx->nptRing;
-    ULONG pi;
-    PUCHAR p;
-    if (!rt) return;
-    p = VagRtCpuPtr(rt);
-    if (r->rtValid && r->rtHandle == rt->handle &&
-        r->rtFpVidMem == (ULONG_PTR)p) {
-        if (r->open && r->rtDirty && p)
-            (VOID)VagMetalSyncToPtr(ctx, p, rt->pitch);
-        r->rtValid = FALSE;
-        r->rtDirty = FALSE;
-        return;
-    }
-    for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
-        if (r->rtPool[pi].rtValid && r->rtPool[pi].rtHandle == rt->handle &&
-            r->rtPool[pi].rtFpVidMem == (ULONG_PTR)p) {
-            if (r->open && r->rtPool[pi].rtDirty && p) {
-                VagSwapRtPool(r, pi);
-                (VOID)VagMetalSyncToPtr(ctx, p, rt->pitch);
-                r->rtValid = FALSE;
-                r->rtDirty = FALSE;
-                VagSwapRtPool(r, pi);
-            } else {
-                r->rtPool[pi].rtValid = FALSE;
-                r->rtPool[pi].rtDirty = FALSE;
-            }
-            return;
+    PUCHAR base = VagRtCpuPtr(rt);
+    ULONG pi = VAG_NPT_RT_POOL;
+    BOOL ok;
+    if (!base || !r->open) return TRUE;
+    if (!(r->rtValid && r->rtGen == rt->gen && r->rtHandle == rt->handle &&
+          r->rtFpVidMem == (ULONG_PTR)base)) {
+        for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
+            const VAG_NPT_RT_SLOT *ps = &r->rtPool[pi];
+            if (ps->rtValid && ps->rtGen == rt->gen && ps->rtHandle == rt->handle &&
+                ps->rtFpVidMem == (ULONG_PTR)base)
+                break;
         }
+        if (pi == VAG_NPT_RT_POOL) return TRUE;
+        VagSwapRtPool(r, pi);
     }
+    ok = !r->rtDirty || VagMetalSyncToPtr(ctx, base, rt->pitch, kind);
+    if (ok && write) r->rtValid = FALSE;
+    if (r->open && pi < VAG_NPT_RT_POOL) VagSwapRtPool(r, pi);
+    return ok;
+}
+
+static VOID VagPrepareCpuWrite(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt)
+{
+    (VOID)VagSyncRtForCpu(ctx, rt, TRUE, VAG_READ_FALLBACK);
 }
 
 static VOID VagD3D_HandleClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
@@ -3754,18 +4794,29 @@ static VOID VagD3D_HandleClear(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
     if (!metalOk) {
         VagPrepareCpuWrite(ctx, rt);
         ClearSurfaceColor(rt, color, rects, count);
+        if (VagIsR32fCubeFace(rt)) ++rt->version;
     }
 }
 
 #if VAG_METAL_CLEAR && VAG_METAL_DRAW
-static VAG_VS_DECL_BLOB *VagVsDeclFind(VAG_VS_DECL_BLOB *tab, ULONG n, DWORD handle)
+static VAG_VS_DECL_BLOB *VagVsDeclFindMru(VAG_VS_DECL_BLOB *tab, ULONG n, DWORD handle, ULONG *mru)
 {
     ULONG i;
     if (!handle) return NULL;
+    if (mru && *mru < n && tab[*mru].active && tab[*mru].handle == handle)
+        return &tab[*mru];
     for (i = 0; i < n; ++i) {
-        if (tab[i].active && tab[i].handle == handle) return &tab[i];
+        if (tab[i].active && tab[i].handle == handle) {
+            if (mru) *mru = i;
+            return &tab[i];
+        }
     }
     return NULL;
+}
+
+static VAG_VS_DECL_BLOB *VagVsDeclFind(VAG_VS_DECL_BLOB *tab, ULONG n, DWORD handle)
+{
+    return VagVsDeclFindMru(tab, n, handle, NULL);
 }
 
 /* DX9 commonly leaves dwVertexType zero and binds a declaration even
@@ -4105,6 +5156,8 @@ static BOOL VagMetalSubmitGpuGeometry(VAG_D3D_CTX *ctx, const VAG_DRAW_CALL *dc,
                 if (r->pendingDraws >= 256UL || r->pendingBytes >= (8UL * 1024UL * 1024UL)) {
                     if (!VagNptCmdSyncGpu(r)) {
                         r->pendingDraws = 0;
+                        r->pendingSwvpDraws = 0;
+                        r->pendingFfDraws = 0;
                         r->pendingBytes = 0;
                         (VOID)VagNptCmdFlush(r);
                         (VOID)VagNptRingFlushWait(r, 500000UL);
@@ -4118,10 +5171,14 @@ static BOOL VagMetalSubmitGpuGeometry(VAG_D3D_CTX *ctx, const VAG_DRAW_CALL *dc,
             done += batchTris;
         }
     } else {
+        ULONG drawLim = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) ? 8192UL : 2048UL;
+        ULONG byteLim = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) ? (64UL * 1024UL * 1024UL) : (16UL * 1024UL * 1024UL);
         ++r->pendingDraws;
-        if (r->pendingDraws >= 2048UL || r->pendingBytes >= (16UL * 1024UL * 1024UL)) {
+        if (r->pendingDraws >= drawLim || r->pendingBytes >= byteLim) {
             if (!VagNptCmdSyncGpu(r)) {
                 r->pendingDraws = 0;
+                r->pendingSwvpDraws = 0;
+                r->pendingFfDraws = 0;
                 r->pendingBytes = 0;
                 (VOID)VagNptCmdFlush(r);
                 (VOID)VagNptRingFlushWait(r, 500000UL);
@@ -4130,6 +5187,8 @@ static BOOL VagMetalSubmitGpuGeometry(VAG_D3D_CTX *ctx, const VAG_DRAW_CALL *dc,
             }
         } else if ((r->pendingDraws & 255UL) == 0UL) {
             (VOID)VagNptCmdFlush(r);
+        } else if ((g_optFlags & VAG_OPT_PUBLISH_AGGR) && (r->pendingDraws & 63UL) == 0UL) {
+            (VOID)VagNptRingPublish(r);
         }
     }
     if (outUsedCached) *outUsedCached = usedCached;
@@ -4151,8 +5210,8 @@ static BOOL VagMetalEnsureSm2Pipeline(VAG_D3D_CTX *ctx)
     ULONG vsBytes = 0, sigBytes = 0, i;
 
     if (!VagMetalEnsurePipeline(ctx)) { g_sm2Diag[6] = 1; return FALSE; }
-    if (ctx->sm2VsId && ctx->sm2IlId && ctx->sm2VbId && ctx->sm2PsCbId &&
-        ctx->sm2VsCbId && ctx->sm2VsCb1Id && ctx->sm2PsCb1Id &&
+    if (ctx->sm2VsId && ctx->sm2IlId && ctx->sm2VbId &&
+        ctx->sm2VsCb1Id && ctx->sm2PsCb1Id &&
         ctx->sm2VsCb2Id && ctx->sm2PsCb2Id && ctx->sm2HwVbId) return TRUE;
 
     if (!ctx->sm2VbId) {
@@ -4162,22 +5221,6 @@ static BOOL VagMetalEnsureSm2Pipeline(VAG_D3D_CTX *ctx)
             g_sm2Diag[6] = 2;
             return FALSE;
         }
-    }
-    if (!ctx->sm2PsCbId) {
-        ULONG cbBytes = (VAG_PS_CONST_F * 16UL + 15UL) & ~15UL;
-        if (!VagNptCmdCreateCbBuffer(r, cbBytes, &ctx->sm2PsCbId)) {
-            g_sm2Diag[6] = 3;
-            return FALSE;
-        }
-        ctx->psConstFDirty = TRUE;
-    }
-    if (!ctx->sm2VsCbId) {
-        ULONG cbBytes = (VAG_VS_CONST_F * 16UL + 15UL) & ~15UL;
-        if (!VagNptCmdCreateCbBuffer(r, cbBytes, &ctx->sm2VsCbId)) {
-            g_sm2Diag[6] = 4;
-            return FALSE;
-        }
-        ctx->vsConstFDirty = TRUE;
     }
     if (!ctx->sm2VsCb1Id) {
         if (!VagNptCmdCreateCbBuffer(r, 20UL * 16UL, &ctx->sm2VsCb1Id)) {
@@ -4285,6 +5328,37 @@ static VOID VagRecordBatchDiag(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
     g_batchDiag[7] = (ctx->vpW & 0xFFFFUL) | ((ctx->vpH & 0xFFFFUL) << 16);
 }
 
+static ULONG VagFloatCbSlot(ULONG registers)
+{
+    ULONG slot = 0;
+    while (slot < VAG_FLOAT_CB_FULL && g_floatCbRegisters[slot] < registers)
+        ++slot;
+    return slot;
+}
+
+static BOOL VagPrepareFloatCb(VAG_NPT_RING *r, VAG_FLOAT_CBS *cbs, const VOID *data,
+                              ULONG used, ULONG capacity, VAG_TRANSFER_KIND kind,
+                              ULONGLONG *outId)
+{
+    ULONG slot, bytes, bit;
+    *outId = 0;
+    if (!used) return TRUE;
+    if (used > capacity) return FALSE;
+    slot = VagFloatCbSlot(used);
+    bytes = (slot == VAG_FLOAT_CB_FULL ? capacity : g_floatCbRegisters[slot]) * 16UL;
+    bit = 1UL << slot;
+    if (!cbs->ids[slot] && !VagNptCmdCreateCbBuffer(r, bytes, &cbs->ids[slot]))
+        return FALSE;
+    if (!(cbs->validMask & bit)) {
+        if (!VagNptCmdUpdateCb(r, cbs->ids[slot], data, bytes)) return FALSE;
+        ++g_transfers[kind].count;
+        g_transfers[kind].bytes += bytes;
+        cbs->validMask |= bit;
+    }
+    *outId = cbs->ids[slot];
+    return TRUE;
+}
+
 static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                               const VAG_DRAW_CALL *dc)
 {
@@ -4298,6 +5372,11 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
     ULONG boundTexMask = 0;
     ULONG alphaFunc = 8UL;
     ULONG swvpBatchTris;
+    ULONGLONG psFloatCb, vsFloatCb;
+    ULONGLONG curPsId = 0, curVsId = 0, curIlId = 0;
+    ULONG curPsUsesTex = 0, curPsMaxConst = 0, curVsMaxConst = 0;
+    USHORT curPsInMask = 0;
+    BOOL useVarCache = (g_optFlags & VAG_OPT_SHADER_CACHE) != 0;
     const ULONG maxTrisBatch = 64UL;
     const ULONG maxVertsBatch = maxTrisBatch * 3UL;
     const ULONG maxSwvpTrisBatch = 120UL; /* 120*3*176 = 63,360 <= 65,536 */
@@ -4361,7 +5440,8 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             0x0000FFFFU
         };
         if (ctx->curPsHandle) {
-            psBlob = VagShaderFind(ctx->psShaders, VAG_MAX_SHADERS, ctx->curPsHandle, FALSE);
+            psBlob = VagShaderFindMru(ctx->psShaders, VAG_MAX_SHADERS, ctx->curPsHandle, FALSE,
+                                      &ctx->lastPsBlobIdx);
         } else if (ctx->curVsFuncHandle) {
             DWORD th0 = ctx->tss[0][VAG_TSS_TEXTUREMAP];
             VAG_SURF_ENTRY *ts0 = th0 ? FindSurface(ctx->ddlcl, th0) : NULL;
@@ -4372,6 +5452,7 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             if (!psBlob->tokens) {
                 psBlob->active = TRUE;
                 psBlob->handle = 0xFFFFFF00UL | smode;
+                psBlob->gen = 1UL;
                 if (smode == 0UL) {
                     psBlob->tokens = (UINT *)kSynPsColor;
                     psBlob->codeBytes = sizeof(kSynPsColor);
@@ -4389,7 +5470,8 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
         g_sm2Diag[0] = 0x103;
         return FALSE;
     }
-    declBlob = VagVsDeclFind(ctx->vsDecls, VAG_MAX_VS_DECLS, ctx->curVsDeclHandle);
+    declBlob = VagVsDeclFindMru(ctx->vsDecls, VAG_MAX_VS_DECLS, ctx->curVsDeclHandle,
+                                &ctx->lastDeclBlobIdx);
     if (!declBlob || !declBlob->count) {
         g_sm2Diag[0] = 0x104;
         return FALSE;
@@ -4400,63 +5482,135 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
         VagPerfFirstFail(0x105UL, r->dead ? 1UL : 0UL, r->status ? *r->status : 0UL);
         return FALSE;
     }
-    g_perf.psCodeBytes = psBlob->codeBytes;
-    g_perf.psTok0 = psBlob->tokens[0];
-    CopyBytesDD(&g_snapEx[16], psBlob->tokens,
-                psBlob->codeBytes < 64UL ? psBlob->codeBytes : 64UL);
+    if ((g_stats.sm2Ok & 0xFFFUL) == 0UL) {
+        g_perf.psCodeBytes = psBlob->codeBytes;
+        g_perf.psTok0 = psBlob->tokens[0];
+        CopyBytesDD(&g_snapEx[16], psBlob->tokens,
+                    psBlob->codeBytes < 64UL ? psBlob->codeBytes : 64UL);
+    }
     if (!VagMetalEnsureTarget(ctx, rt)) { g_sm2Diag[0] = 0x106; ++g_stats.targetFail; return FALSE; }
     if (!r->rtValid) {
         if (!VagMetalUploadTarget(ctx, rt)) { g_sm2Diag[0] = 0x107; VagNptRingClose(r); return FALSE; }
     }
     if (!VagMetalEnsureSm2Pipeline(ctx)) { g_sm2Diag[0] = 0x108; return FALSE; }
 
-    for (i = 0; i < VAG_PS_SAMPLERS; ++i) {
-        DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
-        if (th && FindSurface(ctx->ddlcl, th)) boundTexMask |= (1UL << i);
-    }
     if (ctx->rs[VAG_D3DRS_ALPHATESTENABLE]) {
         ULONG f = ctx->rs[VAG_D3DRS_ALPHAFUNC];
         if (f >= 1UL && f <= 8UL) alphaFunc = f;
     }
 
-    if (!psBlob->nptPsId || psBlob->compiledAlphaFunc != (UCHAR)alphaFunc) {
-        PVOID psDxbc = NULL;
-        ULONG psBytes = 0, maxConstF = 0, usesTexMask = 0;
-        USHORT psInMask = 0;
-        if (psBlob->nptPsId) {
-            VagNptCmdRelease(r, psBlob->nptPsId);
-            psBlob->nptPsId = 0;
+    if (useVarCache) {
+        VAG_PS_VAR *pv;
+        if (!VagEnsureVarCaches(ctx)) return FALSE;
+        if (((psBlob->tokens[0] >> 8) & 0xffUL) < 2UL) {
+            for (i = 0; i < VAG_PS_SAMPLERS; ++i) {
+                DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
+                if (th && FindSurface(ctx->ddlcl, th)) boundTexMask |= (1UL << i);
+            }
         }
-        if (!VagTr_CompilePs(psBlob->tokens, psBlob->codeBytes,
-                             (UCHAR)alphaFunc, 1UL, boundTexMask,
-                             &psDxbc, &psBytes, &maxConstF,
-                             &psInMask, &usesTexMask)) {
-            g_sm2Diag[0] = 0x109;
-            VagDbgStr("sm2 compile fail h="); VagDbgHex(psBlob->handle); VagDbgStr("\n");
-            return FALSE;
-        }
-        g_sm2Diag[6] = psBytes;
-        if (!VagNptCmdCreatePs(r, (const UCHAR *)psDxbc, psBytes, &psBlob->nptPsId)) {
-            g_sm2Diag[0] = 0x10A;
+        pv = VagPsVarLookup(ctx, psBlob->handle, psBlob->gen, (UCHAR)alphaFunc, boundTexMask);
+        if (pv) {
+            ++g_cacheStats.psHit;
+            curPsId = pv->nptPsId;
+            curPsUsesTex = pv->usesTexMask;
+            curPsMaxConst = pv->maxConstF;
+            curPsInMask = pv->psInMask;
+        } else {
+            PVOID psDxbc = NULL;
+            ULONG psBytes = 0, maxConstF = 0, usesTexMask = 0;
+            USHORT psInMask = 0;
+            LONGLONG t0 = 0;
+            ++g_cacheStats.psMiss;
+            if (g_timeTransfers) EngQueryPerformanceCounter(&t0);
+            if (!VagTr_CompilePs(psBlob->tokens, psBlob->codeBytes,
+                                 (UCHAR)alphaFunc, 1UL, boundTexMask,
+                                 &psDxbc, &psBytes, &maxConstF,
+                                 &psInMask, &usesTexMask)) {
+                VagNptRecordWait(VAG_WAIT_COMPILE_PS, t0);
+                g_sm2Diag[0] = 0x109;
+                VagDbgStr("sm2 compile fail h="); VagDbgHex(psBlob->handle); VagDbgStr("\n");
+                return FALSE;
+            }
+            VagNptRecordWait(VAG_WAIT_COMPILE_PS, t0);
+            g_sm2Diag[6] = psBytes;
+            if (!VagNptCmdCreatePs(r, (const UCHAR *)psDxbc, psBytes, &curPsId)) {
+                g_sm2Diag[0] = 0x10A;
+                VagTr_Free(psDxbc);
+                VagNptRingClose(r);
+                return FALSE;
+            }
             VagTr_Free(psDxbc);
-            VagNptRingClose(r);
-            return FALSE;
+            pv = VagPsVarAlloc(ctx);
+            pv->used = TRUE;
+            pv->handle = psBlob->handle;
+            pv->gen = psBlob->gen;
+            pv->alphaFunc = (UCHAR)alphaFunc;
+            pv->boundTexMask = boundTexMask;
+            pv->nptPsId = curPsId;
+            pv->usesTexMask = usesTexMask;
+            pv->maxConstF = maxConstF;
+            pv->psInMask = psInMask;
+            pv->lastUse = ++ctx->varClock;
+            curPsUsesTex = usesTexMask;
+            curPsMaxConst = maxConstF;
+            curPsInMask = psInMask;
         }
-        psBlob->usesTexMask = usesTexMask;
-        psBlob->psInMask = psInMask;
-        psBlob->compiledAlphaFunc = (UCHAR)alphaFunc;
-        VagTr_Free(psDxbc);
-        VagDbgStr("sm2 ps ok h="); VagDbgHex(psBlob->handle);
-        VagDbgStr(" id="); VagDbgHex((ULONG)psBlob->nptPsId);
-        VagDbgStr("\n");
+    } else {
+        if (!psBlob->nptPsId || psBlob->compiledAlphaFunc != (UCHAR)alphaFunc) {
+            PVOID psDxbc = NULL;
+            ULONG psBytes = 0, maxConstF = 0, usesTexMask = 0;
+            USHORT psInMask = 0;
+            LONGLONG t0 = 0;
+            if (((psBlob->tokens[0] >> 8) & 0xffUL) < 2UL) {
+                for (i = 0; i < VAG_PS_SAMPLERS; ++i) {
+                    DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
+                    if (th && FindSurface(ctx->ddlcl, th)) boundTexMask |= (1UL << i);
+                }
+            }
+            if (psBlob->nptPsId) {
+                VagNptCmdRelease(r, psBlob->nptPsId);
+                ++g_detail.shaderReleases;
+                psBlob->nptPsId = 0;
+            }
+            ++g_cacheStats.psMiss;
+            if (g_timeTransfers) EngQueryPerformanceCounter(&t0);
+            if (!VagTr_CompilePs(psBlob->tokens, psBlob->codeBytes,
+                                 (UCHAR)alphaFunc, 1UL, boundTexMask,
+                                 &psDxbc, &psBytes, &maxConstF,
+                                 &psInMask, &usesTexMask)) {
+                VagNptRecordWait(VAG_WAIT_COMPILE_PS, t0);
+                g_sm2Diag[0] = 0x109;
+                VagDbgStr("sm2 compile fail h="); VagDbgHex(psBlob->handle); VagDbgStr("\n");
+                return FALSE;
+            }
+            VagNptRecordWait(VAG_WAIT_COMPILE_PS, t0);
+            g_sm2Diag[6] = psBytes;
+            if (!VagNptCmdCreatePs(r, (const UCHAR *)psDxbc, psBytes, &psBlob->nptPsId)) {
+                g_sm2Diag[0] = 0x10A;
+                VagTr_Free(psDxbc);
+                VagNptRingClose(r);
+                return FALSE;
+            }
+            psBlob->usesTexMask = usesTexMask;
+            psBlob->maxConstF = maxConstF;
+            psBlob->psInMask = psInMask;
+            psBlob->compiledAlphaFunc = (UCHAR)alphaFunc;
+            VagTr_Free(psDxbc);
+            VagDbgStr("sm2 ps ok h="); VagDbgHex(psBlob->handle);
+            VagDbgStr(" id="); VagDbgHex((ULONG)psBlob->nptPsId);
+            VagDbgStr("\n");
+        } else {
+            ++g_cacheStats.psHit;
+        }
+        curPsId = psBlob->nptPsId;
+        curPsUsesTex = psBlob->usesTexMask;
+        curPsMaxConst = psBlob->maxConstF;
+        curPsInMask = psBlob->psInMask;
     }
 
-    if (ctx->psConstFDirty) {
-        if (!VagNptCmdUpdateCb(r, ctx->sm2PsCbId, ctx->psConstF, sizeof(ctx->psConstF))) {
-            return FALSE;
-        }
-        ctx->psConstFDirty = FALSE;
-    }
+    if (!VagPrepareFloatCb(r, &ctx->sm2PsFloatCbs, ctx->psConstF,
+                           curPsMaxConst, VAG_PS_CONST_F, VAG_UPLOAD_PS_FLOAT, &psFloatCb))
+        return FALSE;
     if (ctx->psConstIBDirty) {
         DWORD ibPs[20 * 4];
         ULONG bi;
@@ -4480,108 +5634,306 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
 
     /* HWVP programmable VS + PS path when a vertex shader func is bound */
     if (ctx->curVsFuncHandle) {
-        VAG_SHADER_BLOB *vsBlob = VagShaderFind(ctx->vsFuncs, VAG_MAX_SHADERS,
-                                                ctx->curVsFuncHandle, FALSE);
-        USHORT wantMask = psBlob->psInMask ? psBlob->psInMask : 0xFFFFu;
+        VAG_SHADER_BLOB *vsBlob = VagShaderFindMru(ctx->vsFuncs, VAG_MAX_SHADERS,
+                                                   ctx->curVsFuncHandle, FALSE,
+                                                   &ctx->lastVsBlobIdx);
+        USHORT wantMask = curPsInMask ? curPsInMask : 0xFFFFu;
         vsBlobOk = (vsBlob && vsBlob->tokens && vsBlob->codeBytes) ? TRUE : FALSE;
         if (vsBlobOk && dc->stride <= 256UL) {
-            if (!vsBlob->nptVsId || !vsBlob->nptIlId ||
-                vsBlob->compiledPsInMask != wantMask ||
-                vsBlob->cachedDeclHandle != declBlob->handle) {
+            if (useVarCache) {
                 UCHAR inputCompType[16];
-                PVOID vsDxbc = NULL, sigDxbc = NULL;
-                ULONG vsBytes = 0, sigBytes = 0, vsMaxConst = 0, inMask = 0;
+                ULONG inMask = 0, eIdx, rIdx;
                 UCHAR inUsage[16], inUsageIdx[16];
-                VAG_NPT_INPUT_ELEM ilElems[16];
-                ULONG nIl = 0, eIdx, rIdx;
-
-                ZeroBytes(inputCompType, sizeof(inputCompType));
-                ZeroBytes(inUsage, sizeof(inUsage));
-                ZeroBytes(inUsageIdx, sizeof(inUsageIdx));
-                if (VagTr_ParseVsInputs(vsBlob->tokens, vsBlob->codeBytes,
-                                        &inMask, inUsage, inUsageIdx)) {
-                    for (eIdx = 0; eIdx < declBlob->count && eIdx < VAG_MAX_DECL_ELEMS; ++eIdx) {
-                        UCHAR ct = 0;
-                        if (declBlob->elems[eIdx].stream != 0) continue;
-                        (VOID)VagTr_DeclTypeToDxgi(declBlob->elems[eIdx].type, &ct);
-                        if (!ct) continue;
-                        for (rIdx = 0; rIdx < 16UL; ++rIdx) {
-                            if ((inMask & (1UL << rIdx)) &&
-                                inUsage[rIdx] == declBlob->elems[eIdx].usage &&
-                                inUsageIdx[rIdx] == declBlob->elems[eIdx].usageIndex) {
-                                inputCompType[rIdx] = ct;
-                                break;
-                            }
-                        }
+                VAG_VS_VAR *vv;
+                VAG_IL_VAR *iv;
+                BOOL fastIlHit = FALSE;
+                /* Fast path: check MRU IL slot first, then scan ilVars */
+                if (ctx->lastIlVarIdx < VAG_IL_VAR_CAP) {
+                    VAG_IL_VAR *cand = &ctx->ilVars[ctx->lastIlVarIdx];
+                    if (cand->used && cand->vsHandle == vsBlob->handle &&
+                        cand->vsGen == vsBlob->gen &&
+                        cand->declHandle == declBlob->handle &&
+                        cand->declGen == declBlob->gen &&
+                        cand->wantMask == wantMask) {
+                        cand->lastUse = ++ctx->varClock;
+                        curVsId = cand->vsId;
+                        curIlId = cand->nptIlId;
+                        curVsMaxConst = cand->maxConstF;
+                        ++g_cacheStats.vsHit;
+                        ++g_cacheStats.ilHit;
+                        fastIlHit = TRUE;
                     }
                 }
-                if (vsBlob->nptIlId) { VagNptCmdRelease(r, vsBlob->nptIlId); vsBlob->nptIlId = 0; }
-                if (vsBlob->nptVsId) { VagNptCmdRelease(r, vsBlob->nptVsId); vsBlob->nptVsId = 0; }
-                if (!VagTr_CompileVs(vsBlob->tokens, vsBlob->codeBytes,
-                                     inputCompType, wantMask, FALSE,
-                                     &vsDxbc, &vsBytes, &sigDxbc, &sigBytes,
-                                     &vsMaxConst, &inMask, inUsage, inUsageIdx)) {
-                    g_sm2Diag[0] = 0x10B;
-                    VagDbgStr("sm2 vs compile fail h="); VagDbgHex(vsBlob->handle); VagDbgStr("\n");
-                    return FALSE;
-                }
-                g_sm2Diag[7] = vsBytes;
-                if (!VagNptCmdCreateVs(r, (const UCHAR *)vsDxbc, vsBytes, &vsBlob->nptVsId)) {
-                    g_sm2Diag[0] = 0x10C;
-                    VagTr_Free(vsDxbc);
-                    VagTr_Free(sigDxbc);
-                    VagNptRingClose(r);
-                    return FALSE;
-                }
-                for (rIdx = 0; rIdx < 16UL; ++rIdx) {
-                    ULONG matchOff = 0, matchFmt = VAG_DXGI_FORMAT_R32G32B32A32_FLOAT;
-                    if (!(inMask & (1UL << rIdx))) continue;
-                    for (eIdx = 0; eIdx < declBlob->count && eIdx < VAG_MAX_DECL_ELEMS; ++eIdx) {
-                        if (declBlob->elems[eIdx].stream == 0 &&
-                            declBlob->elems[eIdx].usage == inUsage[rIdx] &&
-                            declBlob->elems[eIdx].usageIndex == inUsageIdx[rIdx]) {
-                            matchOff = declBlob->elems[eIdx].offset;
-                            matchFmt = VagTr_DeclTypeToDxgi(declBlob->elems[eIdx].type, NULL);
+                if (!fastIlHit) {
+                    for (i = 0; i < VAG_IL_VAR_CAP; ++i) {
+                        VAG_IL_VAR *cand = &ctx->ilVars[i];
+                        if (cand->used && cand->vsHandle == vsBlob->handle &&
+                            cand->vsGen == vsBlob->gen &&
+                            cand->declHandle == declBlob->handle &&
+                            cand->declGen == declBlob->gen &&
+                            cand->wantMask == wantMask) {
+                            ctx->lastIlVarIdx = i;
+                            cand->lastUse = ++ctx->varClock;
+                            curVsId = cand->vsId;
+                            curIlId = cand->nptIlId;
+                            curVsMaxConst = cand->maxConstF;
+                            ++g_cacheStats.vsHit;
+                            ++g_cacheStats.ilHit;
+                            fastIlHit = TRUE;
                             break;
                         }
                     }
-                    ilElems[nIl].semanticName = VagTr_UsageName(inUsage[rIdx]);
-                    ilElems[nIl].semanticIndex = inUsageIdx[rIdx];
-                    ilElems[nIl].format = matchFmt;
-                    ilElems[nIl].inputSlot = 0UL;
-                    ilElems[nIl].alignedByteOffset = matchOff;
-                    ilElems[nIl].inputSlotClass = 0UL;
-                    ilElems[nIl].instanceDataStepRate = 0UL;
-                    ++nIl;
                 }
-                if (!nIl) {
-                    ilElems[0].semanticName = "POSITION";
-                    ilElems[0].semanticIndex = 0UL;
-                    ilElems[0].format = VAG_DXGI_FORMAT_R32G32B32_FLOAT;
-                    ilElems[0].inputSlot = 0UL;
-                    ilElems[0].alignedByteOffset = 0UL;
-                    ilElems[0].inputSlotClass = 0UL;
-                    ilElems[0].instanceDataStepRate = 0UL;
-                    nIl = 1UL;
+                if (!fastIlHit) {
+                    LONGLONG tIl = 0;
+                    if (g_timeTransfers) EngQueryPerformanceCounter(&tIl);
+                    ZeroBytes(inputCompType, sizeof(inputCompType));
+                    ZeroBytes(inUsage, sizeof(inUsage));
+                    ZeroBytes(inUsageIdx, sizeof(inUsageIdx));
+                    if (VagTr_ParseVsInputs(vsBlob->tokens, vsBlob->codeBytes,
+                                            &inMask, inUsage, inUsageIdx)) {
+                        for (eIdx = 0; eIdx < declBlob->count && eIdx < VAG_MAX_DECL_ELEMS; ++eIdx) {
+                            UCHAR ct = 0;
+                            if (declBlob->elems[eIdx].stream != 0) continue;
+                            (VOID)VagTr_DeclTypeToDxgi(declBlob->elems[eIdx].type, &ct);
+                            if (!ct) continue;
+                            for (rIdx = 0; rIdx < 16UL; ++rIdx) {
+                                if ((inMask & (1UL << rIdx)) &&
+                                    inUsage[rIdx] == declBlob->elems[eIdx].usage &&
+                                    inUsageIdx[rIdx] == declBlob->elems[eIdx].usageIndex) {
+                                    inputCompType[rIdx] = ct;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    VagNptRecordWait(VAG_WAIT_IL_PREP, tIl);
+                    vv = VagVsVarLookup(ctx, vsBlob->handle, vsBlob->gen, wantMask, inputCompType);
+                    if (vv) {
+                        ++g_cacheStats.vsHit;
+                        ++g_cacheStats.vsReuseSig;
+                        curVsId = vv->nptVsId;
+                        curVsMaxConst = vv->maxConstF;
+                        inMask = vv->inMask;
+                        CopyBytesDD(inUsage, vv->inUsage, sizeof(inUsage));
+                        CopyBytesDD(inUsageIdx, vv->inUsageIdx, sizeof(inUsageIdx));
+                    } else {
+                        PVOID vsDxbc = NULL, sigDxbc = NULL, sigCopy = NULL;
+                        ULONG vsBytes = 0, sigBytes = 0, vsMaxConst = 0;
+                        LONGLONG t0 = 0;
+                        ++g_cacheStats.vsMiss;
+                        if (g_timeTransfers) EngQueryPerformanceCounter(&t0);
+                        if (!VagTr_CompileVs(vsBlob->tokens, vsBlob->codeBytes,
+                                             inputCompType, wantMask, FALSE,
+                                             &vsDxbc, &vsBytes, &sigDxbc, &sigBytes,
+                                             &vsMaxConst, &inMask, inUsage, inUsageIdx)) {
+                            VagNptRecordWait(VAG_WAIT_COMPILE_VS, t0);
+                            g_sm2Diag[0] = 0x10B;
+                            VagDbgStr("sm2 vs compile fail h="); VagDbgHex(vsBlob->handle); VagDbgStr("\n");
+                            return FALSE;
+                        }
+                        VagNptRecordWait(VAG_WAIT_COMPILE_VS, t0);
+                        g_sm2Diag[7] = vsBytes;
+                        if (!VagNptCmdCreateVs(r, (const UCHAR *)vsDxbc, vsBytes, &curVsId)) {
+                            g_sm2Diag[0] = 0x10C;
+                            VagTr_Free(vsDxbc);
+                            VagTr_Free(sigDxbc);
+                            VagNptRingClose(r);
+                            return FALSE;
+                        }
+                        if (sigDxbc && sigBytes) {
+                            sigCopy = EngAllocMem(0, sigBytes, 'sIgV');
+                            if (sigCopy) CopyBytesDD(sigCopy, sigDxbc, sigBytes);
+                        }
+                        VagTr_Free(vsDxbc);
+                        VagTr_Free(sigDxbc);
+                        if (!sigCopy) {
+                            VagNptCmdRelease(r, curVsId);
+                            ++g_detail.shaderReleases;
+                            return FALSE;
+                        }
+                        vv = VagVsVarAlloc(ctx);
+                        vv->used = TRUE;
+                        vv->handle = vsBlob->handle;
+                        vv->gen = vsBlob->gen;
+                        vv->wantMask = wantMask;
+                        CopyBytesDD(vv->inputCompType, inputCompType, sizeof(inputCompType));
+                        vv->nptVsId = curVsId;
+                        vv->sigDxbc = sigCopy;
+                        vv->sigBytes = sigBytes;
+                        vv->maxConstF = vsMaxConst;
+                        vv->inMask = inMask;
+                        CopyBytesDD(vv->inUsage, inUsage, sizeof(inUsage));
+                        CopyBytesDD(vv->inUsageIdx, inUsageIdx, sizeof(inUsageIdx));
+                        vv->lastUse = ++ctx->varClock;
+                        curVsMaxConst = vsMaxConst;
+                    }
+                    iv = VagIlVarLookup(ctx, vv->nptVsId, declBlob->handle, declBlob->gen);
+                    if (iv) {
+                        ++g_cacheStats.ilHit;
+                        curIlId = iv->nptIlId;
+                    } else {
+                        VAG_NPT_INPUT_ELEM ilElems[16];
+                        ULONG nIl = 0;
+                        ++g_cacheStats.ilMiss;
+                        for (rIdx = 0; rIdx < 16UL; ++rIdx) {
+                            ULONG matchOff = 0, matchFmt = VAG_DXGI_FORMAT_R32G32B32A32_FLOAT;
+                            if (!(inMask & (1UL << rIdx))) continue;
+                            for (eIdx = 0; eIdx < declBlob->count && eIdx < VAG_MAX_DECL_ELEMS; ++eIdx) {
+                                if (declBlob->elems[eIdx].stream == 0 &&
+                                    declBlob->elems[eIdx].usage == inUsage[rIdx] &&
+                                    declBlob->elems[eIdx].usageIndex == inUsageIdx[rIdx]) {
+                                    matchOff = declBlob->elems[eIdx].offset;
+                                    matchFmt = VagTr_DeclTypeToDxgi(declBlob->elems[eIdx].type, NULL);
+                                    break;
+                                }
+                            }
+                            ilElems[nIl].semanticName = VagTr_UsageName(inUsage[rIdx]);
+                            ilElems[nIl].semanticIndex = inUsageIdx[rIdx];
+                            ilElems[nIl].format = matchFmt;
+                            ilElems[nIl].inputSlot = 0UL;
+                            ilElems[nIl].alignedByteOffset = matchOff;
+                            ilElems[nIl].inputSlotClass = 0UL;
+                            ilElems[nIl].instanceDataStepRate = 0UL;
+                            ++nIl;
+                        }
+                        if (!nIl) {
+                            ilElems[0].semanticName = "POSITION";
+                            ilElems[0].semanticIndex = 0UL;
+                            ilElems[0].format = VAG_DXGI_FORMAT_R32G32B32_FLOAT;
+                            ilElems[0].inputSlot = 0UL;
+                            ilElems[0].alignedByteOffset = 0UL;
+                            ilElems[0].inputSlotClass = 0UL;
+                            ilElems[0].instanceDataStepRate = 0UL;
+                            nIl = 1UL;
+                        }
+                        if (!VagNptCmdCreateIl(r, ilElems, nIl, vv->sigDxbc, vv->sigBytes, &curIlId)) {
+                            g_sm2Diag[0] = 0x10D;
+                            VagNptRingClose(r);
+                            return FALSE;
+                        }
+                        iv = VagIlVarAlloc(ctx);
+                        iv->used = TRUE;
+                        iv->vsId = vv->nptVsId;
+                        iv->vsHandle = vsBlob->handle;
+                        iv->vsGen = vsBlob->gen;
+                        iv->wantMask = wantMask;
+                        iv->maxConstF = vv->maxConstF;
+                        iv->declHandle = declBlob->handle;
+                        iv->declGen = declBlob->gen;
+                        iv->nptIlId = curIlId;
+                        iv->lastUse = ++ctx->varClock;
+                    }
                 }
-                if (!VagNptCmdCreateIl(r, ilElems, nIl, sigDxbc, sigBytes, &vsBlob->nptIlId)) {
-                    g_sm2Diag[0] = 0x10D;
+            } else {
+                if (!vsBlob->nptVsId || !vsBlob->nptIlId ||
+                    vsBlob->compiledPsInMask != wantMask ||
+                    vsBlob->cachedDeclHandle != declBlob->handle) {
+                    UCHAR inputCompType[16];
+                    PVOID vsDxbc = NULL, sigDxbc = NULL;
+                    ULONG vsBytes = 0, sigBytes = 0, vsMaxConst = 0, inMask = 0;
+                    UCHAR inUsage[16], inUsageIdx[16];
+                    VAG_NPT_INPUT_ELEM ilElems[16];
+                    ULONG nIl = 0, eIdx, rIdx;
+                    LONGLONG t0 = 0;
+
+                    ZeroBytes(inputCompType, sizeof(inputCompType));
+                    ZeroBytes(inUsage, sizeof(inUsage));
+                    ZeroBytes(inUsageIdx, sizeof(inUsageIdx));
+                    if (VagTr_ParseVsInputs(vsBlob->tokens, vsBlob->codeBytes,
+                                            &inMask, inUsage, inUsageIdx)) {
+                        for (eIdx = 0; eIdx < declBlob->count && eIdx < VAG_MAX_DECL_ELEMS; ++eIdx) {
+                            UCHAR ct = 0;
+                            if (declBlob->elems[eIdx].stream != 0) continue;
+                            (VOID)VagTr_DeclTypeToDxgi(declBlob->elems[eIdx].type, &ct);
+                            if (!ct) continue;
+                            for (rIdx = 0; rIdx < 16UL; ++rIdx) {
+                                if ((inMask & (1UL << rIdx)) &&
+                                    inUsage[rIdx] == declBlob->elems[eIdx].usage &&
+                                    inUsageIdx[rIdx] == declBlob->elems[eIdx].usageIndex) {
+                                    inputCompType[rIdx] = ct;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (vsBlob->nptIlId) { VagNptCmdRelease(r, vsBlob->nptIlId); ++g_detail.shaderReleases; vsBlob->nptIlId = 0; }
+                    if (vsBlob->nptVsId) { VagNptCmdRelease(r, vsBlob->nptVsId); ++g_detail.shaderReleases; vsBlob->nptVsId = 0; }
+                    ++g_cacheStats.vsMiss;
+                    ++g_cacheStats.ilMiss;
+                    if (g_timeTransfers) EngQueryPerformanceCounter(&t0);
+                    if (!VagTr_CompileVs(vsBlob->tokens, vsBlob->codeBytes,
+                                         inputCompType, wantMask, FALSE,
+                                         &vsDxbc, &vsBytes, &sigDxbc, &sigBytes,
+                                         &vsMaxConst, &inMask, inUsage, inUsageIdx)) {
+                        VagNptRecordWait(VAG_WAIT_COMPILE_VS, t0);
+                        g_sm2Diag[0] = 0x10B;
+                        VagDbgStr("sm2 vs compile fail h="); VagDbgHex(vsBlob->handle); VagDbgStr("\n");
+                        return FALSE;
+                    }
+                    VagNptRecordWait(VAG_WAIT_COMPILE_VS, t0);
+                    g_sm2Diag[7] = vsBytes;
+                    if (!VagNptCmdCreateVs(r, (const UCHAR *)vsDxbc, vsBytes, &vsBlob->nptVsId)) {
+                        g_sm2Diag[0] = 0x10C;
+                        VagTr_Free(vsDxbc);
+                        VagTr_Free(sigDxbc);
+                        VagNptRingClose(r);
+                        return FALSE;
+                    }
+                    for (rIdx = 0; rIdx < 16UL; ++rIdx) {
+                        ULONG matchOff = 0, matchFmt = VAG_DXGI_FORMAT_R32G32B32A32_FLOAT;
+                        if (!(inMask & (1UL << rIdx))) continue;
+                        for (eIdx = 0; eIdx < declBlob->count && eIdx < VAG_MAX_DECL_ELEMS; ++eIdx) {
+                            if (declBlob->elems[eIdx].stream == 0 &&
+                                declBlob->elems[eIdx].usage == inUsage[rIdx] &&
+                                declBlob->elems[eIdx].usageIndex == inUsageIdx[rIdx]) {
+                                matchOff = declBlob->elems[eIdx].offset;
+                                matchFmt = VagTr_DeclTypeToDxgi(declBlob->elems[eIdx].type, NULL);
+                                break;
+                            }
+                        }
+                        ilElems[nIl].semanticName = VagTr_UsageName(inUsage[rIdx]);
+                        ilElems[nIl].semanticIndex = inUsageIdx[rIdx];
+                        ilElems[nIl].format = matchFmt;
+                        ilElems[nIl].inputSlot = 0UL;
+                        ilElems[nIl].alignedByteOffset = matchOff;
+                        ilElems[nIl].inputSlotClass = 0UL;
+                        ilElems[nIl].instanceDataStepRate = 0UL;
+                        ++nIl;
+                    }
+                    if (!nIl) {
+                        ilElems[0].semanticName = "POSITION";
+                        ilElems[0].semanticIndex = 0UL;
+                        ilElems[0].format = VAG_DXGI_FORMAT_R32G32B32_FLOAT;
+                        ilElems[0].inputSlot = 0UL;
+                        ilElems[0].alignedByteOffset = 0UL;
+                        ilElems[0].inputSlotClass = 0UL;
+                        ilElems[0].instanceDataStepRate = 0UL;
+                        nIl = 1UL;
+                    }
+                    if (!VagNptCmdCreateIl(r, ilElems, nIl, sigDxbc, sigBytes, &vsBlob->nptIlId)) {
+                        g_sm2Diag[0] = 0x10D;
+                        VagTr_Free(vsDxbc);
+                        VagTr_Free(sigDxbc);
+                        VagNptRingClose(r);
+                        return FALSE;
+                    }
                     VagTr_Free(vsDxbc);
                     VagTr_Free(sigDxbc);
-                    VagNptRingClose(r);
-                    return FALSE;
+                    vsBlob->maxConstF = vsMaxConst;
+                    vsBlob->compiledPsInMask = wantMask;
+                    vsBlob->cachedDeclHandle = declBlob->handle;
+                } else {
+                    ++g_cacheStats.vsHit;
+                    ++g_cacheStats.ilHit;
                 }
-                VagTr_Free(vsDxbc);
-                VagTr_Free(sigDxbc);
-                vsBlob->compiledPsInMask = wantMask;
-                vsBlob->cachedDeclHandle = declBlob->handle;
+                curVsId = vsBlob->nptVsId;
+                curIlId = vsBlob->nptIlId;
+                curVsMaxConst = vsBlob->maxConstF;
             }
-            if (ctx->vsConstFDirty) {
-                if (!VagNptCmdUpdateCb(r, ctx->sm2VsCbId, ctx->vsConstF, sizeof(ctx->vsConstF))) {
-                    return FALSE;
-                }
-                ctx->vsConstFDirty = FALSE;
-            }
+            if (!VagPrepareFloatCb(r, &ctx->sm2VsFloatCbs, ctx->vsConstF,
+                                   curVsMaxConst, VAG_VS_CONST_F, VAG_UPLOAD_VS_FLOAT, &vsFloatCb))
+                return FALSE;
             if (ctx->vsConstIBDirty) {
                 DWORD ibVs[20 * 4];
                 ULONG bi;
@@ -4601,13 +5953,13 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                 if (!VagMetalBindRt(r, dsvId) ||
                     !VagMetalApplyDrawStates(ctx, rt, dsvId != 0) ||
                     !VagNptCmdRsSetViewport(r, vpX, vpY, vpW, vpH) ||
-                    !VagNptCmdIaSetIl(r, vsBlob->nptIlId) ||
-                    !VagNptCmdVsSetShader(r, vsBlob->nptVsId) ||
-                    !VagNptCmdVsSetCb(r, 0UL, ctx->sm2VsCbId) ||
+                    !VagNptCmdIaSetIl(r, curIlId) ||
+                    !VagNptCmdVsSetShader(r, curVsId) ||
+                    !VagNptCmdVsSetCb(r, 0UL, vsFloatCb) ||
                     !VagNptCmdVsSetCb(r, 1UL, ctx->sm2VsCb1Id) ||
                     !VagNptCmdVsSetCb(r, 2UL, ctx->sm2VsCb2Id) ||
-                    !VagNptCmdPsSetShader(r, psBlob->nptPsId) ||
-                    !VagNptCmdPsSetCb(r, 0UL, ctx->sm2PsCbId) ||
+                    !VagNptCmdPsSetShader(r, curPsId) ||
+                    !VagNptCmdPsSetCb(r, 0UL, psFloatCb) ||
                     !VagNptCmdPsSetCb(r, 1UL, ctx->sm2PsCb1Id) ||
                     !VagNptCmdPsSetCb(r, 2UL, ctx->sm2PsCb2Id)) {
                     g_sm2Diag[0] = 0x120;
@@ -4615,39 +5967,48 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                     return FALSE;
                 }
             }
-            g_sm2Diag[1] = psBlob->usesTexMask;
-            g_sm2Diag[2] = boundTexMask;
-            g_sm2Diag[3] = ctx->tss[0][VAG_TSS_TEXTUREMAP];
-            g_sm2Diag[4] = 0;
-            g_sm2Diag[5] = 0;
-            g_sm2Diag[6] = 0;
-            g_sm2Diag[7] = 0;
-            for (i = 0; i < VAG_PS_SAMPLERS; ++i) {
-                if (psBlob->usesTexMask & (1UL << i)) {
-                    DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
-                    VAG_SURF_ENTRY *ts = th ? FindSurface(ctx->ddlcl, th) : NULL;
-                    ULONGLONG srvId = 0, sampId = 0;
-                    if (i == 0) {
-                        g_sm2Diag[4] = ts ? ts->width : 0;
-                        g_sm2Diag[5] = (ts && ts->fpVidMem >= 0x10000UL) ? *(const ULONG *)ts->fpVidMem : 0;
-                        g_sm2Diag[6] = ts ? ((ts->bc << 16) | (ts->bpp & 0xFFFFUL)) : 0;
-                        g_sm2Diag[7] = ts ? (ULONG)ts->pitch : 0;
-                    }
-                    if (ts && ts->fpVidMem >= 0x10000UL &&
-                        VagMetalEnsureTexture(ctx, ts, &srvId) &&
-                        VagMetalGetSamplerId(ctx, i, &sampId)) {
-                        if (!VagNptCmdPsSetSrv(r, i, 1UL, srvId) ||
-                            !VagNptCmdPsSetSampler(r, i, 1UL, sampId)) {
-                            g_sm2Diag[0] = 0x121;
-                            VagNptRingClose(r);
-                            return FALSE;
+            {
+                BOOL recDiag = ((g_stats.sm2Ok & 0xFFFUL) == 0UL);
+                ULONG texMask = curPsUsesTex;
+                if (recDiag) {
+                    g_sm2Diag[1] = curPsUsesTex;
+                    g_sm2Diag[2] = 0;
+                    g_sm2Diag[3] = ctx->tss[0][VAG_TSS_TEXTUREMAP];
+                    g_sm2Diag[4] = 0;
+                    g_sm2Diag[5] = 0;
+                    g_sm2Diag[6] = 0;
+                    g_sm2Diag[7] = 0;
+                }
+                for (i = 0; texMask != 0UL; texMask >>= 1, ++i) {
+                    if (texMask & 1UL) {
+                        DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
+                        VAG_SURF_ENTRY *ts = th ? FindSurface(ctx->ddlcl, th) : NULL;
+                        ULONGLONG srvId = 0, sampId = 0;
+                        if (recDiag) {
+                            if (ts) g_sm2Diag[2] |= (1UL << i);
+                            if (i == 0) {
+                                g_sm2Diag[4] = ts ? ts->width : 0;
+                                g_sm2Diag[5] = (ts && ts->fpVidMem >= 0x10000UL) ? *(const ULONG *)ts->fpVidMem : 0;
+                                g_sm2Diag[6] = ts ? ((ts->bc << 16) | (ts->bpp & 0xFFFFUL)) : 0;
+                                g_sm2Diag[7] = ts ? (ULONG)ts->pitch : 0;
+                            }
                         }
-                    } else {
-                        ++g_stats.textureMiss;
-                        if (!VagNptCmdPsSetSrv(r, i, 1UL, 0)) {
-                            g_sm2Diag[0] = 0x122;
-                            VagNptRingClose(r);
-                            return FALSE;
+                        if (ts && ts->fpVidMem >= 0x10000UL &&
+                            VagMetalEnsureTexture(ctx, ts, &srvId) &&
+                            VagMetalGetSamplerId(ctx, i, &sampId)) {
+                            if (!VagNptCmdPsSetSrv(r, i, 1UL, srvId) ||
+                                !VagNptCmdPsSetSampler(r, i, 1UL, sampId)) {
+                                g_sm2Diag[0] = 0x121;
+                                VagNptRingClose(r);
+                                return FALSE;
+                            }
+                        } else {
+                            ++g_stats.textureMiss;
+                            if (!VagNptCmdPsSetSrv(r, i, 1UL, 0)) {
+                                g_sm2Diag[0] = 0x122;
+                                VagNptRingClose(r);
+                                return FALSE;
+                            }
                         }
                     }
                 }
@@ -4658,9 +6019,11 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                     return FALSE;
                 }
             }
-            VagRecordBatchDiag(ctx, rt, dc, declBlob, psBlob, TRUE, TRUE);
-            VagRecordSnap2(ctx, dc, vpX, vpY, 2UL);
-            r->rtDirty = TRUE;
+            if ((g_stats.sm2Ok & 0xFFFUL) == 0UL) {
+                VagRecordBatchDiag(ctx, rt, dc, declBlob, psBlob, TRUE, TRUE);
+                VagRecordSnap2(ctx, dc, vpX, vpY, 2UL);
+            }
+            VagMetalMarkRtWritten(r, rt);
             ++r->metalTriOk;
             ctx->sm2PendingDraws = 0;
             g_sm2Diag[0] = 0x200;
@@ -4698,8 +6061,8 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                     !VagNptCmdIaSetIl(r, ffIlId) ||
                     !VagNptCmdVsSetShader(r, ffVsId) ||
                     !VagNptCmdVsSetCb(r, 0UL, ctx->ffVsCbId) ||
-                    !VagNptCmdPsSetShader(r, psBlob->nptPsId) ||
-                    !VagNptCmdPsSetCb(r, 0UL, ctx->sm2PsCbId) ||
+                    !VagNptCmdPsSetShader(r, curPsId) ||
+                    !VagNptCmdPsSetCb(r, 0UL, psFloatCb) ||
                     !VagNptCmdPsSetCb(r, 1UL, ctx->sm2PsCb1Id) ||
                     !VagNptCmdPsSetCb(r, 2UL, ctx->sm2PsCb2Id)) {
                     g_sm2Diag[0] = 0x129;
@@ -4707,26 +6070,29 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                     return FALSE;
                 }
             }
-            for (i = 0; i < VAG_PS_SAMPLERS; ++i) {
-                if (psBlob->usesTexMask & (1UL << i)) {
-                    DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
-                    VAG_SURF_ENTRY *ts = th ? FindSurface(ctx->ddlcl, th) : NULL;
-                    ULONGLONG srvId = 0, sampId = 0;
-                    if (ts && ts->fpVidMem >= 0x10000UL &&
-                        VagMetalEnsureTexture(ctx, ts, &srvId) &&
-                        VagMetalGetSamplerId(ctx, i, &sampId)) {
-                        if (!VagNptCmdPsSetSrv(r, i, 1UL, srvId) ||
-                            !VagNptCmdPsSetSampler(r, i, 1UL, sampId)) {
-                            g_sm2Diag[0] = 0x12A;
-                            VagNptRingClose(r);
-                            return FALSE;
-                        }
-                    } else {
-                        ++g_stats.textureMiss;
-                        if (!VagNptCmdPsSetSrv(r, i, 1UL, 0)) {
-                            g_sm2Diag[0] = 0x12B;
-                            VagNptRingClose(r);
-                            return FALSE;
+            {
+                ULONG texMask = curPsUsesTex;
+                for (i = 0; texMask != 0UL; texMask >>= 1, ++i) {
+                    if (texMask & 1UL) {
+                        DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
+                        VAG_SURF_ENTRY *ts = th ? FindSurface(ctx->ddlcl, th) : NULL;
+                        ULONGLONG srvId = 0, sampId = 0;
+                        if (ts && ts->fpVidMem >= 0x10000UL &&
+                            VagMetalEnsureTexture(ctx, ts, &srvId) &&
+                            VagMetalGetSamplerId(ctx, i, &sampId)) {
+                            if (!VagNptCmdPsSetSrv(r, i, 1UL, srvId) ||
+                                !VagNptCmdPsSetSampler(r, i, 1UL, sampId)) {
+                                g_sm2Diag[0] = 0x12A;
+                                VagNptRingClose(r);
+                                return FALSE;
+                            }
+                        } else {
+                            ++g_stats.textureMiss;
+                            if (!VagNptCmdPsSetSrv(r, i, 1UL, 0)) {
+                                g_sm2Diag[0] = 0x12B;
+                                VagNptRingClose(r);
+                                return FALSE;
+                            }
                         }
                     }
                 }
@@ -4734,17 +6100,21 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             if (!VagMetalSubmitGpuGeometry(ctx, dc, maxTrisBatch, &ringDead, NULL)) {
                 return FALSE;
             }
-            VagRecordBatchDiag(ctx, rt, dc, declBlob, psBlob, TRUE, FALSE);
-            VagRecordSnap2(ctx, dc, vpX, vpY, 1UL);
-            r->rtDirty = TRUE;
+            if ((g_stats.sm2Ok & 0xFFFUL) == 0UL) {
+                VagRecordBatchDiag(ctx, rt, dc, declBlob, psBlob, TRUE, FALSE);
+                VagRecordSnap2(ctx, dc, vpX, vpY, 1UL);
+            }
+            VagMetalMarkRtWritten(r, rt);
             ++r->metalTriOk;
             g_sm2Diag[0] = 0x200;
             return TRUE;
         }
     }
 
-    VagRecordBatchDiag(ctx, rt, dc, declBlob, psBlob, FALSE, vsBlobOk);
-    VagRecordSnap2(ctx, dc, ctx->vpX, ctx->vpY, 0UL);
+    if ((g_stats.sm2Ok & 0xFFFUL) == 0UL) {
+        VagRecordBatchDiag(ctx, rt, dc, declBlob, psBlob, FALSE, vsBlobOk);
+        VagRecordSnap2(ctx, dc, ctx->vpX, ctx->vpY, 0UL);
+    }
     ++g_perf.swvpDraw;
     elemCount = declBlob->count;
     if (elemCount > VAG_MAX_DECL_ELEMS) elemCount = VAG_MAX_DECL_ELEMS;
@@ -4772,13 +6142,13 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
     VagNptCmdIaSetVb(r, 0UL, ctx->sm2VbId, VAG_CANON_VTX_BYTES, 0UL);
     VagNptCmdIaSetTopology(r, VAG_D3D11_PRIMITIVE_TRIANGLELIST);
     VagNptCmdVsSetShader(r, ctx->sm2VsId);
-    VagNptCmdPsSetShader(r, psBlob->nptPsId);
-    VagNptCmdPsSetCb(r, 0UL, ctx->sm2PsCbId);
+    VagNptCmdPsSetShader(r, curPsId);
+    VagNptCmdPsSetCb(r, 0UL, psFloatCb);
     VagNptCmdPsSetCb(r, 1UL, ctx->sm2PsCb1Id);
     VagNptCmdPsSetCb(r, 2UL, ctx->sm2PsCb2Id);
 
     for (i = 0; i < VAG_PS_SAMPLERS; ++i) {
-        if (psBlob->usesTexMask & (1UL << i)) {
+        if (curPsUsesTex & (1UL << i)) {
             DWORD th = ctx->tss[i][VAG_TSS_TEXTUREMAP];
             VAG_SURF_ENTRY *ts = th ? FindSurface(ctx->ddlcl, th) : NULL;
             ULONGLONG srvId = 0, sampId = 0;
@@ -4834,21 +6204,29 @@ static BOOL VagMetalDrawSm2Ps(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
         ++g_perf2.swvpBatches;
         g_perf2.swvpBytes += (ULONGLONG)(vCount * VAG_CANON_VTX_BYTES);
         ++r->pendingDraws;
-        if (r->pendingDraws >= 512UL || r->pendingBytes >= (8UL * 1024UL * 1024UL)) {
-            if (!VagNptCmdSyncGpu(r)) {
-                r->pendingDraws = 0;
-                r->pendingBytes = 0;
+        ++r->pendingSwvpDraws;
+        {
+            ULONG swvpDrawLim = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) ? 8192UL : 2048UL;
+            ULONG swvpByteLim = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) ? (64UL * 1024UL * 1024UL) : (8UL * 1024UL * 1024UL);
+            if (r->pendingSwvpDraws >= 512UL || r->pendingDraws >= swvpDrawLim ||
+                r->pendingBytes >= swvpByteLim) {
+                if (!VagNptCmdSyncGpu(r)) {
+                    r->pendingDraws = 0;
+                    r->pendingSwvpDraws = 0;
+                    r->pendingFfDraws = 0;
+                    r->pendingBytes = 0;
+                    (VOID)VagNptCmdFlush(r);
+                    (VOID)VagNptRingFlushWait(r, 500000UL);
+                } else {
+                    ++g_perf2.syncSwvp;
+                }
+            } else if ((r->pendingSwvpDraws & 63UL) == 0UL) {
                 (VOID)VagNptCmdFlush(r);
-                (VOID)VagNptRingFlushWait(r, 500000UL);
-            } else {
-                ++g_perf2.syncSwvp;
             }
-        } else if ((r->pendingDraws & 63UL) == 0UL) {
-            (VOID)VagNptCmdFlush(r);
         }
         done += batchTris;
     }
-    r->rtDirty = TRUE;
+    VagMetalMarkRtWritten(r, rt);
     ++r->metalTriOk;
     VagDbgStr("sm2 draw ok tris="); VagDbgHex(dc->primCount); VagDbgStr("\n");
     return TRUE;
@@ -4883,6 +6261,7 @@ static VOID VagD3D_HandleDraw(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
     if (!metalOk) {
         VagPrepareCpuWrite(ctx, rt);
         VagRasterPrimitivesEx(ctx, rt, dc, &lay);
+        if (VagIsR32fCubeFace(rt)) ++rt->version;
     }
 }
 
@@ -4976,7 +6355,8 @@ static VOID VagCopyBC(VAG_SURF_ENTRY *dst, VAG_SURF_ENTRY *src, const DWORD *tb)
     g_bcDiag[0] = 0x200;
 }
 
-static VOID VagCopyTexRect(VAG_SURF_ENTRY *dst, VAG_SURF_ENTRY *src, const DWORD *tb)
+static VOID VagCopyTexRect(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *dst,
+                           VAG_SURF_ENTRY *src, const DWORD *tb)
 {
     if (dst && src && (dst->bc || src->bc)) {
         if (dst->fpVidMem >= 0x10000UL && src->fpVidMem >= 0x10000UL)
@@ -5000,6 +6380,9 @@ static VOID VagCopyTexRect(VAG_SURF_ENTRY *dst, VAG_SURF_ENTRY *src, const DWORD
         ULONG bppBytes = dst->bpp / 8UL;
         UCHAR *dstBase = (UCHAR *)dst->fpVidMem;
         const UCHAR *srcBase = (const UCHAR *)src->fpVidMem;
+        if (!VagSyncRtForCpu(ctx, src, FALSE, VAG_READ_BLT) ||
+            !VagSyncRtForCpu(ctx, dst, TRUE, VAG_READ_BLT))
+            return;
         for (row = 0; row < h; ++row) {
             LONG dy = dstY + row;
             LONG sy = srcT + row;
@@ -5027,7 +6410,6 @@ static VOID VagDp2Blt(VAG_D3D_CTX *ctx, const DWORD *b)
 {
     VAG_SURF_ENTRY *src = FindSurface(ctx->ddlcl, b[0]);
     VAG_SURF_ENTRY *dst = FindSurface(ctx->ddlcl, b[6]);
-    VAG_NPT_RING *r = &ctx->nptRing;
     ULONG bytes, rows, i;
     PUCHAR from, to;
     if (!src || !dst || src == dst || b[5] || b[11] ||
@@ -5050,25 +6432,9 @@ static VOID VagDp2Blt(VAG_D3D_CTX *ctx, const DWORD *b)
     rows = b[4] - b[2];
     if (src->pitch < (LONG)(src->width * bytes) ||
         dst->pitch < (LONG)(dst->width * bytes)) return;
-    if (r->rtHandle == src->handle && r->rtFpVidMem == (ULONG_PTR)from) {
-        if (!VagMetalSyncToPtr(ctx, from, src->pitch)) return;
-    } else {
-        ULONG pi;
-        for (pi = 0; pi < VAG_NPT_RT_POOL; ++pi) {
-            if (r->rtPool[pi].rtValid && r->rtPool[pi].rtDirty &&
-                r->rtPool[pi].rtHandle == src->handle &&
-                r->rtPool[pi].rtFpVidMem == (ULONG_PTR)from) {
-                VagSwapRtPool(r, pi);
-                if (!VagMetalSyncToPtr(ctx, from, src->pitch)) {
-                    VagSwapRtPool(r, pi);
-                    return;
-                }
-                VagSwapRtPool(r, pi);
-                break;
-            }
-        }
-    }
-    VagPrepareCpuWrite(ctx, dst);
+    if (!VagSyncRtForCpu(ctx, src, FALSE, VAG_READ_BLT) ||
+        !VagSyncRtForCpu(ctx, dst, TRUE, VAG_READ_BLT))
+        return;
     for (i = 0; i < rows; ++i)
         CopyBytesDD(to + (b[8] + i) * dst->pitch + b[7] * bytes,
                     from + (b[2] + i) * src->pitch + b[1] * bytes, (b[3] - b[1]) * bytes);
@@ -5120,10 +6486,15 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                 advance = cnt * sizeof(VAG_DP2RENDERSTATE);
                 if (pos + advance <= end) {
                     for (i = 0; i < cnt; ++i) {
-                        if (rs[i].dwRenderState < 256) {
-                            ctx->rs[rs[i].dwRenderState] = rs[i].dwState;
-                            if (rs[i].dwRenderState == VAG_D3DRS_ALPHAREF)
-                                ctx->psMiscDirty = TRUE;
+                        DWORD st = rs[i].dwRenderState;
+                        if (st < 256) {
+                            DWORD val = rs[i].dwState;
+                            if (ctx->rs[st] != val) {
+                                ctx->rs[st] = val;
+                                if (!++ctx->rsGen) ctx->rsGen = 1UL;
+                                if (st == VAG_D3DRS_ALPHAREF)
+                                    ctx->psMiscDirty = TRUE;
+                            }
                         }
                     }
                 }
@@ -5345,7 +6716,7 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                                   cmd->bCommand == VAG_DP2OP_SETPIXELSHADERCONSTI);
                     BOOL isPs = (cmd->bCommand == VAG_DP2OP_SETPIXELSHADERCONST ||
                                  cmd->bCommand == VAG_DP2OP_SETPIXELSHADERCONSTI);
-                    DWORD i;
+                    DWORD i, firstChanged = VAG_VS_CONST_F;
                     if (cmd->bCommand == VAG_DP2OP_SETPIXELSHADERCONST && reg < 8UL && regCount &&
                         g_dbgPsConstCount < 32UL) {
                         ++g_dbgPsConstCount;
@@ -5374,7 +6745,7 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                                     ctx->psConstF[r][1] = v1;
                                     ctx->psConstF[r][2] = v2;
                                     ctx->psConstF[r][3] = v3;
-                                    ctx->psConstFDirty = TRUE;
+                                    if (r < firstChanged) firstChanged = r;
                                 }
                             }
                         } else {
@@ -5395,10 +6766,15 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                                     ctx->vsConstF[r][1] = v1;
                                     ctx->vsConstF[r][2] = v2;
                                     ctx->vsConstF[r][3] = v3;
-                                    ctx->vsConstFDirty = TRUE;
+                                    if (r < firstChanged) firstChanged = r;
                                 }
                             }
                         }
+                    }
+                    if (firstChanged < VAG_VS_CONST_F) {
+                        VAG_FLOAT_CBS *cbs = isPs ? &ctx->sm2PsFloatCbs : &ctx->sm2VsFloatCbs;
+                        /* Smaller prefixes do not contain the modified register. */
+                        cbs->validMask &= (1UL << VagFloatCbSlot(firstChanged + 1UL)) - 1UL;
                     }
                 }
             }
@@ -5431,8 +6807,13 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
             advance = cnt * sizeof(RECT);
             if (cnt && pos + sizeof(RECT) <= end) {
                 RECT *sr = (RECT *)(cmdBase + pos);
-                ctx->scissor = *sr;
-                ctx->scissorValid = TRUE;
+                if (!ctx->scissorValid ||
+                    ctx->scissor.left != sr->left || ctx->scissor.top != sr->top ||
+                    ctx->scissor.right != sr->right || ctx->scissor.bottom != sr->bottom) {
+                    ctx->scissor = *sr;
+                    ctx->scissorValid = TRUE;
+                    if (!++ctx->rsGen) ctx->rsGen = 1UL;
+                }
             }
             break;
         case VAG_DP2OP_DRAWPRIMITIVE:
@@ -5630,9 +7011,9 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                         DWORD mask = tb[8] & DDSCAPS2_CUBEMAP_ALLFACES;
                         for (f = 0; f < 6; ++f)
                             if (!mask || (mask & (DDSCAPS2_CUBEMAP_POSITIVEX << f)))
-                                VagCopyTexRect(VagCubeFace(dst, f), VagCubeFace(src, f), tb);
+                                VagCopyTexRect(ctx, VagCubeFace(dst, f), VagCubeFace(src, f), tb);
                     } else {
-                        VagCopyTexRect(dst, src, tb);
+                        VagCopyTexRect(ctx, dst, src, tb);
                     }
                 }
                 advance = cnt * 36;

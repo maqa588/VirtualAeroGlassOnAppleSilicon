@@ -96,6 +96,7 @@ typedef struct _VAG_NPT_TEX_ENTRY {
     ULONG     handle;
     ULONG     w;
     ULONG     h;
+    ULONG     d;
     ULONG     bppBytes;
     ULONG     dxgiFmt;
     ULONG     versions[6];
@@ -312,10 +313,14 @@ typedef struct _VAG_NPT_RING {
     BOOL      boundSrvValid[16];
     ULONGLONG boundSamp[16];
     BOOL      boundSampValid[16];
-    BOOL      boundVbValid;
-    ULONGLONG boundVbId;
-    ULONG     boundVbStride;
-    ULONG     boundVbOffset;
+    ULONGLONG boundVsSrv[4];
+    BOOL      boundVsSrvValid[4];
+    ULONGLONG boundVsSamp[4];
+    BOOL      boundVsSampValid[4];
+    BOOL      boundVbValid[16];
+    ULONGLONG boundVbId[16];
+    ULONG     boundVbStride[16];
+    ULONG     boundVbOffset[16];
     BOOL      boundIbValid;
     ULONGLONG boundIbId;
     ULONG     boundIbFmt;
@@ -480,6 +485,10 @@ VOID VagNptCmdRelease(VAG_NPT_RING *r, ULONGLONG objId);
 BOOL VagNptCmdCreateDevice(VAG_NPT_RING *r, ULONG *outFl);
 BOOL VagNptCmdCreateTex2d(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG dxgiFmt,
                           ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId);
+BOOL VagNptCmdCreateTex3d(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG d,
+                          ULONG mips, ULONG dxgiFmt, ULONG usage,
+                          ULONG bindFlags, ULONG cpuAccess, ULONG miscFlags,
+                          ULONGLONG *outId);
 BOOL VagNptCmdCreateRtv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
 BOOL VagNptCmdCreateRtvCubeFace(VAG_NPT_RING *r, ULONGLONG texId, ULONG dxgiFmt,
                                 ULONG mipSlice, ULONG face, ULONGLONG *outId);
@@ -507,9 +516,13 @@ BOOL VagNptCmdReadback(VAG_NPT_RING *r, PUCHAR dstBase, LONG dstPitch);
 #define VAG_UPLOAD_XRGB 1UL
 #define VAG_UPLOAD_LUMINANCE 2UL
 #define VAG_UPLOAD_BC 3UL
+#define VAG_UPLOAD_L16 4UL
 BOOL VagNptCmdUpdateTex2d(VAG_NPT_RING *r, ULONGLONG texId, ULONG w, ULONG h,
                           ULONG bppBytes, const UCHAR *src, LONG pitch,
                           ULONG slice, ULONG encoding);
+BOOL VagNptCmdUpdateTex3dSlice(VAG_NPT_RING *r, ULONGLONG texId, ULONG subres,
+                                ULONG w, ULONG h, ULONG zSlice, ULONG bppBytes,
+                                const UCHAR *src, LONG pitch, ULONG encoding);
 BOOL VagNptCmdCreateSrv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
 BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
                             ULONG addrV, ULONG maxAniso, ULONG borderColor,
@@ -517,6 +530,12 @@ BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
 BOOL VagNptCmdPsSetSrv(VAG_NPT_RING *r, ULONG startSlot, ULONG count, ULONGLONG srvId);
 BOOL VagNptCmdPsSetSampler(VAG_NPT_RING *r, ULONG startSlot, ULONG count,
                            ULONGLONG sampId);
+BOOL VagNptCmdVsSetSrv(VAG_NPT_RING *r, ULONG startSlot, ULONG count, ULONGLONG srvId);
+BOOL VagNptCmdVsSetSampler(VAG_NPT_RING *r, ULONG startSlot, ULONG count,
+                           ULONGLONG sampId);
+BOOL VagNptCmdCopyTex2dRegion(VAG_NPT_RING *r, ULONGLONG dstId, ULONG dstSub,
+                              ULONG dstX, ULONG dstY,
+                              ULONGLONG srcId, ULONG srcSub, const RECT *box);
 BOOL VagNptCmdPsSetCb(VAG_NPT_RING *r, ULONG slot, ULONGLONG cbId);
 BOOL VagNptCmdUpdateCb(VAG_NPT_RING *r, ULONGLONG cbId, const VOID *data, ULONG bytes);
 BOOL VagNptCmdCreatePs(VAG_NPT_RING *r, const UCHAR *dxbc, ULONG len, ULONGLONG *outId);

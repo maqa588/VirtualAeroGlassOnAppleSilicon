@@ -120,6 +120,7 @@ static void VagRestoreFp(UCHAR *buf)
 
 extern "C" BOOL VagTr_CompilePs(const UINT *tokens, ULONG codeBytes,
                                 UCHAR alphaFunc, ULONG rtMask, ULONG boundTexMask,
+                                ULONG fp16RtMask, ULONG opaqueTexMask,
                                 PVOID *outDxbc, ULONG *outBytes,
                                 ULONG *outMaxConstF, USHORT *outPsInMask,
                                 ULONG *outUsesTexMask)
@@ -151,6 +152,8 @@ extern "C" BOOL VagTr_CompilePs(const UINT *tokens, ULONG codeBytes,
     key.alphaFunc = alphaFunc ? alphaFunc : 8; /* D3DCMP_ALWAYS */
     key.rtMask = (UINT16)(rtMask ? rtMask : 1);
     key.boundTexMask = (UINT16)boundTexMask;
+    key.fp16RtMask = (UINT16)fp16RtMask;
+    key.opaqueTexMask = (UINT16)opaqueTexMask;
 
     dxbc = tr9_compile_shader_dxbc_parsed(&sh, NULL, &key, &cbOut, &maxConst);
     if (outPsInMask) *outPsInMask = sh.psInLinkMask;
@@ -249,12 +252,14 @@ extern "C" BOOL VagTr_ParseVsInputs(const UINT *tokens, ULONG codeBytes,
 extern "C" BOOL VagTr_CompileVs(const UINT *tokens, ULONG codeBytes,
                                 const UCHAR inputCompType[16],
                                 USHORT psInMask, BOOL hasPosT,
+                                ULONG clipPlaneMask,
                                 PVOID *outVsDxbc, ULONG *outVsBytes,
                                 PVOID *outIlSigDxbc, ULONG *outIlSigBytes,
                                 ULONG *outMaxConstF,
                                 ULONG *outInMask,
                                 UCHAR outInUsage[16],
-                                UCHAR outInUsageIdx[16])
+                                UCHAR outInUsageIdx[16],
+                                ULONG *outUsesTexMask)
 {
     TRITON_SHADER9 sh;
     TR9_VS_KEY key;
@@ -278,6 +283,7 @@ extern "C" BOOL VagTr_CompileVs(const UINT *tokens, ULONG codeBytes,
     *outIlSigBytes = 0;
     if (outMaxConstF) *outMaxConstF = 0;
     if (outInMask) *outInMask = 0;
+    if (outUsesTexMask) *outUsesTexMask = 0;
 
     if (!VagSaveFp(&fp, NULL)) return FALSE;
 
@@ -289,8 +295,10 @@ extern "C" BOOL VagTr_CompileVs(const UINT *tokens, ULONG codeBytes,
     }
 
     vag_kmemset(&key, 0, sizeof(key));
+    key.halfPixelOffset = TRUE;
     key.psInMask = psInMask ? psInMask : 0xFFFFu;
     key.hasPosT = hasPosT ? TRUE : FALSE;
+    key.clipPlaneMask = clipPlaneMask & 0x3Fu;
     if (inputCompType) {
         for (UINT i = 0; i < 16; ++i) key.inputCompType[i] = inputCompType[i];
     }
@@ -318,6 +326,7 @@ extern "C" BOOL VagTr_CompileVs(const UINT *tokens, ULONG codeBytes,
     }
     if (outMaxConstF) *outMaxConstF = maxConst;
     if (outInMask) *outInMask = sh.inMask;
+    if (outUsesTexMask) *outUsesTexMask = sh.usesTexMask;
     for (UINT r = 0; r < 16; ++r) {
         if (outInUsage) outInUsage[r] = sh.inUsage[r];
         if (outInUsageIdx) outInUsageIdx[r] = sh.inUsageIdx[r];
@@ -350,6 +359,24 @@ extern "C" BOOL VagTr_CompileVs(const UINT *tokens, ULONG codeBytes,
     return TRUE;
 }
 
+
+extern "C" BOOL VagTr_FillVsMiscCb2(ULONG vpW, ULONG vpH, const DWORD clipPlanes[6][4],
+                                    DWORD outCb2[32])
+{
+    UCHAR *fp = NULL;
+    float *f;
+    if (!outCb2) return FALSE;
+    vag_kmemset(outCb2, 0, 32 * 4);
+    if (!VagSaveFp(&fp, NULL)) return FALSE;
+    f = (float *)outCb2;
+    f[0] = 1.0f / (vpW ? (float)vpW : 1.0f);
+    f[1] = -1.0f / (vpH ? (float)vpH : 1.0f);
+    VagRestoreFp(fp);
+    if (clipPlanes) {
+        vag_kmemcpy(&outCb2[4], clipPlanes, 6 * 16);
+    }
+    return TRUE;
+}
 
 /* Canonical semantic table for slots 0..10 */
 static const char *kCanonNames[11] = {

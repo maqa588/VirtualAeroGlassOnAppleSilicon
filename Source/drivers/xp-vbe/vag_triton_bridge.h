@@ -30,6 +30,7 @@ void VagTr_Free(PVOID ptr);
 
 BOOL VagTr_CompilePs(const UINT *tokens, ULONG codeBytes,
                      UCHAR alphaFunc, ULONG rtMask, ULONG boundTexMask,
+                     ULONG fp16RtMask, ULONG opaqueTexMask,
                      PVOID *outDxbc, ULONG *outBytes,
                      ULONG *outMaxConstF, USHORT *outPsInMask,
                      ULONG *outUsesTexMask);
@@ -45,12 +46,17 @@ BOOL VagTr_ParseVsInputs(const UINT *tokens, ULONG codeBytes,
 BOOL VagTr_CompileVs(const UINT *tokens, ULONG codeBytes,
                      const UCHAR inputCompType[16],
                      USHORT psInMask, BOOL hasPosT,
+                     ULONG clipPlaneMask,
                      PVOID *outVsDxbc, ULONG *outVsBytes,
                      PVOID *outIlSigDxbc, ULONG *outIlSigBytes,
                      ULONG *outMaxConstF,
                      ULONG *outInMask,
                      UCHAR outInUsage[16],
-                     UCHAR outInUsageIdx[16]);
+                     UCHAR outInUsageIdx[16],
+                     ULONG *outUsesTexMask);
+
+BOOL VagTr_FillVsMiscCb2(ULONG vpW, ULONG vpH, const DWORD clipPlanes[6][4],
+                         DWORD outCb2[32]);
 
 BOOL VagTr_BuildPassthroughVs(USHORT psInMask,
                               PVOID *outVsDxbc, ULONG *outVsBytes,

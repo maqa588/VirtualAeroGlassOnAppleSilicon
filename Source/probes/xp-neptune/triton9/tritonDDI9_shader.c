@@ -84,6 +84,9 @@ typedef struct TR9_SH_CTX {
     UINT                  maxTempUsed;
     UINT                  maxConstFUsed;
     BOOL                  usesConstCB;
+#ifdef VAG_KERNEL_TRITON
+    BOOL                  usesBumpTss;
+#endif
     BOOL                  usesConstRel;
     BOOL                  usesIntBoolCB;
     BOOL                  usesVPos;
@@ -1031,6 +1034,11 @@ static void tr9_prescan_shader(TR9_SH_CTX *c)
                            op != D3DSIO_BREAK && op != D3DSIO_BREAKC && op != D3DSIO_BREAKP &&
                            op != D3DSIO_CALL && op != D3DSIO_CALLNZ && op != D3DSIO_LABEL &&
                            op != D3DSIO_RET && op != D3DSIO_TEXKILL && op != D3DSIO_PHASE);
+#ifdef VAG_KERNEL_TRITON
+            if (c->isPS && verMajor == 1 && c->sh->verMinor < 4 &&
+                (op == D3DSIO_TEXBEM || op == D3DSIO_TEXBEML))
+                c->usesBumpTss = TRUE;
+#endif
             if (c->isPS && verMajor < 2 &&
                 (op == D3DSIO_TEX || op == D3DSIO_TEXBEM || op == D3DSIO_TEXBEML ||
                  op == D3DSIO_TEXREG2AR || op == D3DSIO_TEXREG2GB ||
@@ -1397,6 +1405,84 @@ static void emit_sample_temp(TR9_SH_CTX *c, const TR9_D9_DST *d,
     apply_dst_shift(c, d, dT, dR, dM);
     pred_end(c, &ps);
 }
+
+#ifdef VAG_KERNEL_TRITON
+/* Native XPDM PS1.1–1.3 bump environment lookup.
+ * cb2[2..5] = float4(mat00, mat01, mat10, mat11) per stage.
+ * cb2[6..7] = packed (scale, offset) pairs for stages 0..3.
+ */
+static void emit_ps1_bump_sample(TR9_SH_CTX *c, const TR9_D9_DST *d,
+                                 const TR9_D9_SRC *src, BOOL luminance)
+{
+    SM4Buf *b = &c->code;
+    UINT sT, sR, sS, sMod, dT, dR, dM, dFl;
+    UINT stage = d->reg;
+    UINT uv = c->nextScratch++;
+    UINT matrix = 2u + stage;
+    UINT p;
+
+    emit_src_with_mod(c, src, &sT, &sR, &sS, &sMod);
+    /* Materialize source modifiers/swizzle once. A bump texture already
+     * supplies signed R/G; never rebias SNORM samples. */
+    UINT delta = c->nextScratch++;
+    p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOV, 0);
+    sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, delta, 0xFu);
+    sm4_op_src_mod(b, sT, sR, sS, sMod);
+    sm4_end_ins(b, p);
+    p = sm4_begin_ins(b, D3D10_SB_OPCODE_MUL, 0);
+    sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, uv, 0x3u);
+    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, delta, SM4_SWIZ_XXXX);
+    sm4_op_cb(b, 2, matrix, SM4_SWIZ(0, 1, 0, 1));
+    sm4_end_ins(b, p);
+    p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAD, 0);
+    sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, uv, 0x3u);
+    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, delta, SM4_SWIZ_YYYY);
+    sm4_op_cb(b, 2, matrix, SM4_SWIZ(2, 3, 2, 3));
+    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, uv, SM4_SWIZ_XYZW);
+    sm4_end_ins(b, p);
+    p = sm4_begin_ins(b, D3D10_SB_OPCODE_ADD, 0);
+    sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, uv, 0x3u);
+    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, uv, SM4_SWIZ_XYZW);
+    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_INPUT, TR9_LINK_TEX0 + stage, SM4_SWIZ_XYZW);
+    sm4_end_ins(b, p);
+    /* A 2D sample only consumes xy; initialize unused components as well. */
+    emit_mov_imm4(b, uv, 0xCu, 0.0f, 0.0f, 0.0f, 1.0f);
+    resolve_dst(c, d, &dT, &dR, &dM, &dFl);
+    UINT result = luminance ? c->nextScratch++ : dR;
+    p = sm4_begin_ins(b, D3D10_SB_OPCODE_SAMPLE, luminance ? 0u : dFl);
+    if (luminance)
+        sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, result, dM);
+    else
+        emit_dst_operand(b, dT, result, dM);
+    sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, uv, SM4_SWIZ_XYZW);
+    sm4_op_resource(b, stage);
+    sm4_op_sampler(b, stage);
+    sm4_end_ins(b, p);
+    if (c->psKey && (c->psKey->opaqueTexMask & (1u << stage)) && (dM & 0x8u)) {
+        p = sm4_begin_ins(b, D3D10_SB_OPCODE_MOV, 0);
+        emit_dst_operand(b, luminance ? D3D10_SB_OPERAND_TYPE_TEMP : dT, result, 0x8u);
+        sm4_op_imm4f(b, 0.0f, 0.0f, 0.0f, 1.0f);
+        sm4_end_ins(b, p);
+    }
+    if (luminance) {
+        UINT idx = 6u + (stage >> 1);
+        UINT scale = (stage & 1u) * 2u;
+        p = sm4_begin_ins(b, D3D10_SB_OPCODE_MAD, 0);
+        sm4_op_dst(b, D3D10_SB_OPERAND_TYPE_TEMP, delta, 0x1u);
+        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, delta, SM4_SWIZ_ZZZZ);
+        sm4_op_cb(b, 2, idx, SM4_SWIZ(scale, scale, scale, scale));
+        ++scale;
+        sm4_op_cb(b, 2, idx, SM4_SWIZ(scale, scale, scale, scale));
+        sm4_end_ins(b, p);
+        p = sm4_begin_ins(b, D3D10_SB_OPCODE_MUL, dFl);
+        emit_dst_operand(b, dT, dR, dM);
+        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, result, SM4_SWIZ_XYZW);
+        sm4_op_src(b, D3D10_SB_OPERAND_TYPE_TEMP, delta, SM4_SWIZ_XXXX);
+        sm4_end_ins(b, p);
+    }
+    apply_dst_shift(c, d, dT, dR, dM);
+}
+#endif
 
 static void tr9_emit_body(TR9_SH_CTX *c)
 {
@@ -2377,6 +2463,21 @@ static void tr9_emit_body(TR9_SH_CTX *c)
             }
             break;
         }
+#ifdef VAG_KERNEL_TRITON
+        case D3DSIO_TEXBEM:
+        case D3DSIO_TEXBEML: {
+            TR9_D9_DST d;
+            TR9_D9_SRC src;
+            if (!c->isPS || verMajor != 1 || c->sh->verMinor >= 4 || len != 3u)
+                break;
+            d9_decode_dst(tok, &pIdx, verMajor, &d);
+            d9_decode_src(tok, &pIdx, verMajor, &src);
+            if (d.regType == D3DSPR_TEXTURE && d.reg < 4u &&
+                src.regType == D3DSPR_TEXTURE && src.reg < d.reg)
+                emit_ps1_bump_sample(c, &d, &src, op == D3DSIO_TEXBEML);
+            break;
+        }
+#endif
         case D3DSIO_TEXM3x2PAD:
         case D3DSIO_TEXM3x3PAD: {
             TR9_D9_DST d; TR9_D9_SRC s0, pred; BOOL hasPred;
@@ -2978,6 +3079,11 @@ static void *tr9_compile_d3d9_to_dxbc(const TRITON_SHADER9 *sh,
             sm4_dcl_cb(&ctx->code, 2, 8u, FALSE);
         }
     } else {
+#ifdef VAG_KERNEL_TRITON
+        if (ctx->usesBumpTss)
+            sm4_dcl_cb(&ctx->code, 2, 8u, FALSE);
+        else
+#endif
         if (psKey && ((psKey->alphaFunc != 0 && psKey->alphaFunc != D3DCMP_ALWAYS) ||
                       psKey->fogMode != 0)) {
             sm4_dcl_cb(&ctx->code, 2, 2u, FALSE);

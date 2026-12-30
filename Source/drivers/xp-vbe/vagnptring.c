@@ -1885,6 +1885,12 @@ static BOOL RingUpdateTexRegion(VAG_NPT_RING *r, ULONGLONG texId, ULONG subres,
             for (row = r->curTail - strip; row != r->curTail; row += rowPitch)
                 for (x = 3; x < w_px * 4UL; x += 4)
                     r->ringBuf[(row + x) & VAG_NPT_RING_BUF_MASK] = 255;
+        } else if (encoding == VAG_UPLOAD_XRGB && bppBytes == 2UL) {
+            /* X1R5G5B5 uses B5G5R5A1 with alpha bit forced to 1. */
+            ULONG row, x;
+            for (row = r->curTail - strip; row != r->curTail; row += rowPitch)
+                for (x = 1; x < w_px * 2UL; x += 2)
+                    r->ringBuf[(row + x) & VAG_NPT_RING_BUF_MASK] |= 0x80;
         }
         if (aligned > strip) {
             if (!RingWrite(r, zeros, aligned - strip)) return FALSE;

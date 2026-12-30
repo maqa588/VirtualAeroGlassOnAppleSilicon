@@ -30,7 +30,7 @@ void VagTr_Free(PVOID ptr);
 
 BOOL VagTr_CompilePs(const UINT *tokens, ULONG codeBytes,
                      UCHAR alphaFunc, ULONG rtMask, ULONG boundTexMask,
-                     ULONG fp16RtMask, ULONG opaqueTexMask,
+                     ULONG fp16RtMask, ULONG opaqueTexMask, ULONG texDimMask,
                      PVOID *outDxbc, ULONG *outBytes,
                      ULONG *outMaxConstF, USHORT *outPsInMask,
                      ULONG *outUsesTexMask);
@@ -81,10 +81,40 @@ typedef struct {
     BOOL dirty;
     BOOL identity;
 } VAG_TR_TRANSFORMS;
+typedef struct {
+    DWORD diffuse[4];
+    DWORD ambient[4];
+    DWORD specular[4];
+    DWORD emissive[4];
+    DWORD power;
+} VAG_TR_MATERIAL;
+typedef struct {
+    BOOL  valid;
+    BOOL  enabled;
+    DWORD type;          /* 1=POINT, 2=SPOT, 3=DIRECTIONAL */
+    DWORD diffuse[4];
+    DWORD ambient[4];
+    DWORD position[3];
+    DWORD direction[3];
+} VAG_TR_LIGHT;
 BOOL VagTr_SetTransform(VAG_TR_TRANSFORMS *state, ULONG slot,
                         const DWORD *matrix, BOOL multiply);
 BOOL VagTr_ProjectXyz(VAG_TR_TRANSFORMS *state, UCHAR *data, ULONG stride, ULONG count);
 BOOL VagTr_FillWvpCb0(VAG_TR_TRANSFORMS *state, DWORD outTransposed[16]);
+BOOL VagTr_FillFfLitCb1(VAG_TR_TRANSFORMS *state,
+                        const VAG_TR_MATERIAL *mat,
+                        const VAG_TR_LIGHT *lights, ULONG maxLights,
+                        DWORD ambientArgb,
+                        DWORD outCb1[18 * 4]);
+BOOL VagTr_FillFfTexXfCb2(const DWORD texXforms[3][16], const BOOL valid[3],
+                          DWORD outCb2[12 * 4]);
+/* slotMask: bit0=POS, bit1=COL0, bit2=COL1, bit3=TEX0, bit4=TEX1, bit5=TEX2, bit6=NORMAL */
+BOOL VagTr_BuildFfTssLitVs(USHORT slotMask,
+                           ULONG tci0, ULONG tci1, ULONG tci2,
+                           ULONG ttf0, ULONG ttf1, ULONG ttf2,
+                           BOOL useLighting,
+                           PVOID *outVsDxbc, ULONG *outVsBytes,
+                           PVOID *outIlSigDxbc, ULONG *outIlSigBytes);
 
 BOOL VagTr_ConvertSwvpVerts(const UCHAR *srcBase, ULONG srcStride,
                             ULONG vtxCount,

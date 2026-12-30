@@ -120,7 +120,7 @@ static void VagRestoreFp(UCHAR *buf)
 
 extern "C" BOOL VagTr_CompilePs(const UINT *tokens, ULONG codeBytes,
                                 UCHAR alphaFunc, ULONG rtMask, ULONG boundTexMask,
-                                ULONG fp16RtMask, ULONG opaqueTexMask,
+                                ULONG fp16RtMask, ULONG opaqueTexMask, ULONG texDimMask,
                                 PVOID *outDxbc, ULONG *outBytes,
                                 ULONG *outMaxConstF, USHORT *outPsInMask,
                                 ULONG *outUsesTexMask)
@@ -154,6 +154,7 @@ extern "C" BOOL VagTr_CompilePs(const UINT *tokens, ULONG codeBytes,
     key.boundTexMask = (UINT16)boundTexMask;
     key.fp16RtMask = (UINT16)fp16RtMask;
     key.opaqueTexMask = (UINT16)opaqueTexMask;
+    key.texDimMask = texDimMask;
 
     dxbc = tr9_compile_shader_dxbc_parsed(&sh, NULL, &key, &cbOut, &maxConst);
     if (outPsInMask) *outPsInMask = sh.psInLinkMask;
@@ -778,6 +779,433 @@ extern "C" BOOL VagTr_FillWvpCb0(VAG_TR_TRANSFORMS *state, DWORD outTransposed[1
             outTransposed[col * 4u + row] = state->combined[row * 4u + col];
         }
     }
+    return TRUE;
+}
+
+static void Transpose4(const float *m, float *o)
+{
+    for (UINT r = 0; r < 4; ++r)
+        for (UINT c = 0; c < 4; ++c)
+            o[r * 4 + c] = m[c * 4 + r];
+}
+
+static float VagSqrtApprox(float x)
+{
+    if (x <= 0.0f) return 0.0f;
+    UINT i = sm4_f2u(x);
+    i = 0x5f3759dfU - (i >> 1);
+    float inv = *(const float *)&i;
+    inv = inv * (1.5f - 0.5f * x * inv * inv);
+    inv = inv * (1.5f - 0.5f * x * inv * inv);
+    return x * inv;
+}
+
+extern "C" BOOL VagTr_FillFfLitCb1(VAG_TR_TRANSFORMS *state,
+                                   const VAG_TR_MATERIAL *mat,
+                                   const VAG_TR_LIGHT *lights, ULONG maxLights,
+                                   DWORD ambientArgb,
+                                   DWORD outCb1[18 * 4])
+{
+    UCHAR *fp = NULL;
+    float wv[16];
+    float *o = (float *)outCb1;
+    if (!state || !outCb1) return FALSE;
+    if (!VagSaveFp(&fp, NULL)) return FALSE;
+    vag_kmemset(outCb1, 0, 18 * 4 * sizeof(DWORD));
+    Transpose4((const float *)state->matrix[0], &o[0]);
+    Multiply((const float *)state->matrix[0], (const float *)state->matrix[1], wv, 4);
+    Transpose4(wv, &o[16]);
+
+    float ambR = (float)((ambientArgb >> 16) & 0xFFUL) / 255.0f;
+    float ambG = (float)((ambientArgb >>  8) & 0xFFUL) / 255.0f;
+    float ambB = (float)( ambientArgb        & 0xFFUL) / 255.0f;
+
+    float mDiff[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float mAmb[4]  = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float mEmi[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (mat) {
+        const float *md = (const float *)mat->diffuse;
+        const float *ma = (const float *)mat->ambient;
+        const float *me = (const float *)mat->emissive;
+        for (UINT k = 0; k < 4; ++k) { mDiff[k] = md[k]; mAmb[k] = ma[k]; mEmi[k] = me[k]; }
+    }
+    float baseR = mEmi[0] + mAmb[0] * ambR;
+    float baseG = mEmi[1] + mAmb[1] * ambG;
+    float baseB = mEmi[2] + mAmb[2] * ambB;
+
+    ULONG slot = 0;
+    if (lights) {
+        for (ULONG li = 0; li < maxLights && slot < 4UL; ++li) {
+            const VAG_TR_LIGHT *lt = &lights[li];
+            if (!lt->valid || !lt->enabled) continue;
+            if (lt->type != 1UL && lt->type != 2UL && lt->type != 3UL) continue;
+            const float *ld = (const float *)lt->diffuse;
+            const float *la = (const float *)lt->ambient;
+            baseR += mAmb[0] * la[0];
+            baseG += mAmb[1] * la[1];
+            baseB += mAmb[2] * la[2];
+            float *cCol = &o[36 + slot * 8];
+            float *cVec = &o[40 + slot * 8];
+            cCol[0] = mDiff[0] * ld[0];
+            cCol[1] = mDiff[1] * ld[1];
+            cCol[2] = mDiff[2] * ld[2];
+            if (lt->type == 3UL) {
+                const float *dv = (const float *)lt->direction;
+                float lx = -dv[0], ly = -dv[1], lz = -dv[2];
+                float len = VagSqrtApprox(lx * lx + ly * ly + lz * lz);
+                if (len > 1e-6f) { lx /= len; ly /= len; lz /= len; }
+                cCol[3] = 1.0f;
+                cVec[0] = lx; cVec[1] = ly; cVec[2] = lz; cVec[3] = 1.0f;
+            } else {
+                const float *pv = (const float *)lt->position;
+                cCol[3] = 2.0f;
+                cVec[0] = pv[0]; cVec[1] = pv[1]; cVec[2] = pv[2]; cVec[3] = 2.0f;
+            }
+            ++slot;
+        }
+    }
+    o[32] = baseR; o[33] = baseG; o[34] = baseB; o[35] = mDiff[3];
+    o[68] = mDiff[0]; o[69] = mDiff[1]; o[70] = mDiff[2]; o[71] = mDiff[3];
+    VagRestoreFp(fp);
+    return TRUE;
+}
+
+extern "C" BOOL VagTr_FillFfTexXfCb2(const DWORD texXforms[3][16], const BOOL valid[3],
+                                     DWORD outCb2[12 * 4])
+{
+    UCHAR *fp = NULL;
+    float *o = (float *)outCb2;
+    if (!outCb2) return FALSE;
+    if (!VagSaveFp(&fp, NULL)) return FALSE;
+    for (UINT s = 0; s < 3; ++s) {
+        const float *m = (texXforms && valid && valid[s])
+            ? (const float *)texXforms[s]
+            : (const float *)kIdentity;
+        Transpose4(m, &o[s * 16]);
+    }
+    VagRestoreFp(fp);
+    return TRUE;
+}
+
+static void EmitNormalize3(SM4Buf *code, UINT dstTemp, UINT srcTemp, UINT tmpScalar)
+{
+    UINT p = sm4_begin_ins(code, D3D10_SB_OPCODE_DP3, 0);
+    sm4_op_dst(code, D3D10_SB_OPERAND_TYPE_TEMP, tmpScalar, 0x1u);
+    sm4_op_src(code, D3D10_SB_OPERAND_TYPE_TEMP, srcTemp, SM4_SWIZ_XYZW);
+    sm4_op_src(code, D3D10_SB_OPERAND_TYPE_TEMP, srcTemp, SM4_SWIZ_XYZW);
+    sm4_end_ins(code, p);
+    p = sm4_begin_ins(code, D3D10_SB_OPCODE_MAX, 0);
+    sm4_op_dst(code, D3D10_SB_OPERAND_TYPE_TEMP, tmpScalar, 0x1u);
+    sm4_op_src(code, D3D10_SB_OPERAND_TYPE_TEMP, tmpScalar, SM4_SWIZ_XXXX);
+    sm4_op_imm4f(code, 1e-12f, 1e-12f, 1e-12f, 1e-12f);
+    sm4_end_ins(code, p);
+    p = sm4_begin_ins(code, D3D10_SB_OPCODE_RSQ, 0);
+    sm4_op_dst(code, D3D10_SB_OPERAND_TYPE_TEMP, tmpScalar, 0x1u);
+    sm4_op_src(code, D3D10_SB_OPERAND_TYPE_TEMP, tmpScalar, SM4_SWIZ_XXXX);
+    sm4_end_ins(code, p);
+    p = sm4_begin_ins(code, D3D10_SB_OPCODE_MUL, 0);
+    sm4_op_dst(code, D3D10_SB_OPERAND_TYPE_TEMP, dstTemp, 0x7u);
+    sm4_op_src(code, D3D10_SB_OPERAND_TYPE_TEMP, srcTemp, SM4_SWIZ_XYZW);
+    sm4_op_src(code, D3D10_SB_OPERAND_TYPE_TEMP, tmpScalar, SM4_SWIZ_XXXX);
+    sm4_end_ins(code, p);
+}
+
+static const char *kLitNames[7] = {
+    "POSITION", "COLOR", "COLOR", "TEXCOORD", "TEXCOORD", "TEXCOORD", "NORMAL"
+};
+static const UINT kLitIdx[7] = { 0, 0, 1, 0, 1, 2, 0 };
+static const UINT kLitRegs[7] = { 0, 1, 2, 3, 4, 5, 6 };
+
+extern "C" BOOL VagTr_BuildFfTssLitVs(USHORT slotMask,
+                                      ULONG tci0, ULONG tci1, ULONG tci2,
+                                      ULONG ttf0, ULONG ttf1, ULONG ttf2,
+                                      BOOL useLighting,
+                                      PVOID *outVsDxbc, ULONG *outVsBytes,
+                                      PVOID *outIlSigDxbc, ULONG *outIlSigBytes)
+{
+    SM4Buf code;
+    SIZE_T cbVs = 0, cbSig = 0;
+    void *vsDxbc = NULL, *sigDxbc = NULL;
+    const char *names[7];
+    UINT idxs[7], regs[7], nSig = 0;
+    UCHAR *fp = NULL;
+    ULONG tcis[3] = { tci0, tci1, tci2 };
+    ULONG ttfs[3] = { ttf0, ttf1, ttf2 };
+    BOOL hasNorm = (slotMask & (1u << 6)) != 0;
+    BOOL needCamP = FALSE, needCamN = FALSE, needCamR = FALSE;
+    BOOL needTexXf = (ttf0 != 0 || ttf1 != 0 || ttf2 != 0);
+    for (UINT s = 0; s < 3; ++s) {
+        ULONG gen = (tcis[s] >> 16) & 0x3UL;
+        if (gen == 1UL) needCamN = TRUE;
+        else if (gen == 2UL) needCamP = TRUE;
+        else if (gen == 3UL) { needCamP = TRUE; needCamN = TRUE; needCamR = TRUE; }
+    }
+    if (!outVsDxbc || !outVsBytes || !outIlSigDxbc || !outIlSigBytes) return FALSE;
+    *outVsDxbc = NULL; *outVsBytes = 0; *outIlSigDxbc = NULL; *outIlSigBytes = 0;
+    slotMask = (USHORT)((slotMask | 1u) & 0x7Fu);
+
+    if (!VagSaveFp(&fp, NULL)) return FALSE;
+    sm4_init(&code, 2048);
+    sm4_emit(&code, 0);
+    sm4_emit(&code, 0);
+    sm4_dcl_global_flags(&code);
+    sm4_dcl_cb(&code, 0, 4u, FALSE);
+    sm4_dcl_cb(&code, 1, 18u, FALSE);
+    if (needTexXf) sm4_dcl_cb(&code, 2, 12u, FALSE);
+    sm4_dcl_temps(&code, 7u);
+
+    for (UINT slot = 0; slot < 7u; ++slot) {
+        if (slotMask & (1u << slot)) {
+            sm4_dcl_input_vs(&code, slot, 0xFu);
+            names[nSig] = kLitNames[slot];
+            idxs[nSig] = kLitIdx[slot];
+            regs[nSig] = kLitRegs[slot];
+            ++nSig;
+        }
+    }
+    sm4_dcl_output_siv(&code, TR9_LINK_POS, 0xFu, D3D10_SB_NAME_POSITION);
+    for (UINT slot = 1; slot < 6u; ++slot) sm4_dcl_output(&code, slot, 0xFu);
+
+    {
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 0u, 0x7u);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_INPUT, 0u, SM4_SWIZ_XYZW);
+        sm4_end_ins(&code, p);
+        p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 0u, 0x8u);
+        sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 1.0f);
+        sm4_end_ins(&code, p);
+    }
+    for (UINT c = 0; c < 4u; ++c) {
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP4, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, TR9_LINK_POS, 1u << c);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 0u, SM4_SWIZ_XYZW);
+        sm4_op_cb(&code, 0u, c, SM4_SWIZ_XYZW);
+        sm4_end_ins(&code, p);
+    }
+    if (useLighting && hasNorm) {
+        for (UINT c = 0; c < 3u; ++c) {
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP4, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, 1u << c);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 0u, SM4_SWIZ_XYZW);
+            sm4_op_cb(&code, 1u, c, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+        for (UINT c = 0; c < 3u; ++c) {
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP3, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 2u, 1u << c);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_INPUT, 6u, SM4_SWIZ_XYZW);
+            sm4_op_cb(&code, 1u, c, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+        EmitNormalize3(&code, 2u, 2u, 6u);
+        {
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0xFu);
+            sm4_op_cb(&code, 1u, 8u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+        for (UINT li = 0; li < 4u; ++li) {
+            UINT colIdx = 9u + li * 2u;
+            UINT vecIdx = 10u + li * 2u;
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_ADD, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 3u, 0x7u);
+            sm4_op_cb(&code, 1u, vecIdx, SM4_SWIZ_XYZW);
+            sm4_op_src_mod(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, SM4_SWIZ_XYZW, D3D10_SB_OPERAND_MODIFIER_NEG);
+            sm4_end_ins(&code, p);
+            EmitNormalize3(&code, 3u, 3u, 6u);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_EQ, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 0x2u);
+            sm4_op_cb_select1(&code, 1u, colIdx, 3u);
+            sm4_op_imm4f(&code, 1.0f, 1.0f, 1.0f, 1.0f);
+            sm4_end_ins(&code, p);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOVC, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, 0x7u);
+            sm4_op_src_select1(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 1u, D3D10_SB_OPERAND_MODIFIER_NONE);
+            sm4_op_cb(&code, 1u, vecIdx, SM4_SWIZ_XYZW);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 3u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP3, D3D10_SB_INSTRUCTION_SATURATE_MASK);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 0x1u);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 2u, SM4_SWIZ_XYZW);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_LT, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 0x4u);
+            sm4_op_imm4f(&code, 0.5f, 0.5f, 0.5f, 0.5f);
+            sm4_op_cb_select1(&code, 1u, colIdx, 3u);
+            sm4_end_ins(&code, p);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_AND, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 0x1u);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, SM4_SWIZ_XXXX);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, SM4_SWIZ_ZZZZ);
+            sm4_end_ins(&code, p);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MAD, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0x7u);
+            sm4_op_cb(&code, 1u, colIdx, SM4_SWIZ_XYZW);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, SM4_SWIZ_XXXX);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+        {
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, D3D10_SB_INSTRUCTION_SATURATE_MASK);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 1u, 0xFu);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+    } else {
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 1u, 0xFu);
+        if (slotMask & 2u) sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_INPUT, 1u, SM4_SWIZ_XYZW);
+        else sm4_op_imm4f(&code, 1.0f, 1.0f, 1.0f, 1.0f);
+        sm4_end_ins(&code, p);
+    }
+    {
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 2u, 0xFu);
+        if (slotMask & 4u) sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_INPUT, 2u, SM4_SWIZ_XYZW);
+        else sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 0.0f);
+        sm4_end_ins(&code, p);
+    }
+    if (needCamP) {
+        for (UINT c = 0; c < 3u; ++c) {
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP4, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 3u, 1u << c);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 0u, SM4_SWIZ_XYZW);
+            sm4_op_cb(&code, 1u, 4u + c, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 3u, 0x8u);
+        sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 1.0f);
+        sm4_end_ins(&code, p);
+    }
+    if (needCamN && hasNorm) {
+        for (UINT c = 0; c < 3u; ++c) {
+            UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP3, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, 1u << c);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_INPUT, 6u, SM4_SWIZ_XYZW);
+            sm4_op_cb(&code, 1u, 4u + c, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+        EmitNormalize3(&code, 4u, 4u, 6u);
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, 0x8u);
+        sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 1.0f);
+        sm4_end_ins(&code, p);
+    } else if (needCamN) {
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, 0xFu);
+        sm4_op_imm4f(&code, 0.0f, 0.0f, 1.0f, 1.0f);
+        sm4_end_ins(&code, p);
+    }
+    if (needCamR) {
+        EmitNormalize3(&code, 1u, 3u, 6u);
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP3, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 0x1u);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, SM4_SWIZ_XYZW);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, SM4_SWIZ_XYZW);
+        sm4_end_ins(&code, p);
+        p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MUL, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, 0x1u);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, SM4_SWIZ_XXXX);
+        sm4_op_imm4f(&code, -2.0f, -2.0f, -2.0f, -2.0f);
+        sm4_end_ins(&code, p);
+        p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MAD, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 2u, 0x7u);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 6u, SM4_SWIZ_XXXX);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, SM4_SWIZ_XYZW);
+        sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, SM4_SWIZ_XYZW);
+        sm4_end_ins(&code, p);
+        p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+        sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 2u, 0x8u);
+        sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 1.0f);
+        sm4_end_ins(&code, p);
+    }
+    for (UINT s = 0; s < 3u; ++s) {
+        ULONG gen = (tcis[s] >> 16) & 0x3UL;
+        ULONG ttf = ttfs[s];
+        UINT p;
+        if (gen == 1UL) {
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0xFu);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 4u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        } else if (gen == 2UL) {
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0xFu);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 3u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        } else if (gen == 3UL) {
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0xFu);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 2u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        } else if (slotMask & (1u << (3u + s))) {
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0x3u);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_INPUT, 3u + s, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0xCu);
+            sm4_op_imm4f(&code, 0.0f, 0.0f, 1.0f, 0.0f);
+            sm4_end_ins(&code, p);
+        } else {
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, 0xFu);
+            sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 1.0f);
+            sm4_end_ins(&code, p);
+        }
+        if (ttf != 0) {
+            for (UINT c = 0; c < 4u; ++c) {
+                p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DP4, 0);
+                sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, 1u << c);
+                sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, SM4_SWIZ_XYZW);
+                sm4_op_cb(&code, 2u, s * 4u + c, SM4_SWIZ_XYZW);
+                sm4_end_ins(&code, p);
+            }
+            if ((ttf & 256UL) && ((ttf & 0xFFUL) == 3UL || (ttf & 0xFFUL) == 4UL)) {
+                UINT divComp = ((ttf & 0xFFUL) == 3UL) ? 2u : 3u;
+                p = sm4_begin_ins(&code, D3D10_SB_OPCODE_DIV, 0);
+                sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 3u + s, 0x3u);
+                sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, SM4_SWIZ_XYZW);
+                sm4_op_src_select1(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, divComp, D3D10_SB_OPERAND_MODIFIER_NONE);
+                sm4_end_ins(&code, p);
+                p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+                sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 3u + s, 0xCu);
+                sm4_op_imm4f(&code, 0.0f, 0.0f, 0.0f, 1.0f);
+                sm4_end_ins(&code, p);
+            } else {
+                p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+                sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 3u + s, 0xFu);
+                sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 1u, SM4_SWIZ_XYZW);
+                sm4_end_ins(&code, p);
+            }
+        } else {
+            p = sm4_begin_ins(&code, D3D10_SB_OPCODE_MOV, 0);
+            sm4_op_dst(&code, D3D10_SB_OPERAND_TYPE_OUTPUT, 3u + s, 0xFu);
+            sm4_op_src(&code, D3D10_SB_OPERAND_TYPE_TEMP, 5u, SM4_SWIZ_XYZW);
+            sm4_end_ins(&code, p);
+        }
+    }
+    {
+        UINT p = sm4_begin_ins(&code, D3D10_SB_OPCODE_RET, 0);
+        sm4_end_ins(&code, p);
+    }
+
+    vsDxbc = sm4_finalize_dxbc(&code, FALSE, &cbVs);
+    sm4_free(&code);
+    sigDxbc = tritonBuildInputSigDxbc(names, idxs, regs, nSig, &cbSig);
+    VagRestoreFp(fp);
+    if (!vsDxbc || !cbVs || !sigDxbc || !cbSig) {
+        if (vsDxbc) vag_triton_free(vsDxbc);
+        if (sigDxbc) vag_triton_free(sigDxbc);
+        return FALSE;
+    }
+    *outVsDxbc = vsDxbc;
+    *outVsBytes = (ULONG)cbVs;
+    *outIlSigDxbc = sigDxbc;
+    *outIlSigBytes = (ULONG)cbSig;
     return TRUE;
 }
 

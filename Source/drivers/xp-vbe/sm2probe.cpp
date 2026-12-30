@@ -74,6 +74,90 @@ static bool sample_bb(IDirect3DDevice9 *dev, int x, int y, int *r, int *g, int *
     return true;
 }
 
+
+static bool sampleBumpPs1(IDirect3DDevice9 *dev)
+{
+    // ps_1_1: tex t0; texbem(l) t1,t0; mov r0,t1
+    DWORD code[] = {0xffff0101u, 0x42u, 0xb00f0000u,
+                    0x43u, 0xb00f0001u, 0xb0e40000u,
+                    0x01u, 0x800f0000u, 0xb0e40001u, 0xffffu};
+    const DWORD colors[4] = {0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffffffu};
+    struct V { float x,y,z,rhw,u0,v0,u1,v1; };
+    const V quad[4] = {
+        {0,0,0.5f,1,0.25f,0.25f,0.25f,0.25f}, {320,0,0.5f,1,0.25f,0.25f,0.25f,0.25f},
+        {0,240,0.5f,1,0.25f,0.25f,0.25f,0.25f}, {320,240,0.5f,1,0.25f,0.25f,0.25f,0.25f}
+    };
+    IDirect3DPixelShader9 *ps[2] = {};
+    IDirect3DTexture9 *normal = NULL, *env = NULL;
+    D3DLOCKED_RECT lr = {};
+    HRESULT hr = dev->CreatePixelShader(code, &ps[0]);
+    code[3] = 0x44u;
+    if (SUCCEEDED(hr)) hr = dev->CreatePixelShader(code, &ps[1]);
+    printf("TEXBEM(L) CreatePixelShader hr=%08lx\n", hr);
+    if (SUCCEEDED(hr)) hr = dev->CreateTexture(4, 4, 1, D3DUSAGE_DYNAMIC,
+                                                D3DFMT_V8U8, D3DPOOL_DEFAULT, &normal, NULL);
+    printf("V8U8 CreateTexture hr=%08lx\n", hr);
+    if (SUCCEEDED(hr)) hr = normal->LockRect(0, &lr, NULL, 0);
+    if (SUCCEEDED(hr)) {
+        for (int y=0; y<4; ++y)
+            for (int x=0; x<4; ++x)
+                ((WORD *)((BYTE *)lr.pBits + y * lr.Pitch))[x] = 0xc040; // U=+64, V=-64
+        hr = normal->UnlockRect(0);
+    }
+    if (SUCCEEDED(hr)) hr = dev->CreateTexture(4, 4, 1, D3DUSAGE_DYNAMIC,
+                                                D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &env, NULL);
+    if (SUCCEEDED(hr)) hr = env->LockRect(0, &lr, NULL, 0);
+    if (SUCCEEDED(hr)) {
+        for (int y=0; y<4; ++y)
+            for (int x=0; x<4; ++x)
+                ((DWORD *)((BYTE *)lr.pBits + y * lr.Pitch))[x] = colors[y/2*2+x/2];
+        hr = env->UnlockRect(0);
+    }
+    if (SUCCEEDED(hr)) hr = dev->SetVertexShader(NULL);
+    if (SUCCEEDED(hr)) hr = dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX2);
+    if (SUCCEEDED(hr)) hr = dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    if (SUCCEEDED(hr)) hr = dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    if (SUCCEEDED(hr)) hr = dev->SetTexture(0, normal);
+    if (SUCCEEDED(hr)) hr = dev->SetTexture(1, env);
+    for (DWORD i=0; SUCCEEDED(hr) && i<2; ++i) {
+        hr = dev->SetSamplerState(i, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+        if (SUCCEEDED(hr)) hr = dev->SetSamplerState(i, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        if (SUCCEEDED(hr)) hr = dev->SetSamplerState(i, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        if (SUCCEEDED(hr)) hr = dev->SetSamplerState(i, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    }
+    bool all = SUCCEEDED(hr);
+    const int expected[4][3] = {{255,0,0},{0,255,0},{0,0,255},{0,0,128}};
+    for (int n=0; SUCCEEDED(hr) && n<4; ++n) {
+        hr = dev->SetPixelShader(ps[n==3 ? 1 : 0]);
+        if (SUCCEEDED(hr)) hr = dev->SetTextureStageState(1, D3DTSS_BUMPENVMAT00, 0);
+        if (SUCCEEDED(hr)) hr = dev->SetTextureStageState(1, D3DTSS_BUMPENVMAT10, n==1 ? 0xbf800000u : 0u);
+        if (SUCCEEDED(hr)) hr = dev->SetTextureStageState(1, D3DTSS_BUMPENVMAT01, n>=2 ? 0x3f800000u : 0u);
+        if (SUCCEEDED(hr)) hr = dev->SetTextureStageState(1, D3DTSS_BUMPENVMAT11, 0);
+        if (SUCCEEDED(hr)) hr = dev->SetTextureStageState(1, D3DTSS_BUMPENVLSCALE, 0);
+        if (SUCCEEDED(hr)) hr = dev->SetTextureStageState(1, D3DTSS_BUMPENVLOFFSET, 0x3f000000u);
+        if (SUCCEEDED(hr)) hr = dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xff101010u, 1.0f, 0);
+        if (SUCCEEDED(hr)) hr = dev->BeginScene();
+        if (SUCCEEDED(hr)) {
+            hr = dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(V));
+            HRESULT end = dev->EndScene();
+            if (SUCCEEDED(hr)) hr = end;
+        }
+        int r=-1,g=-1,b=-1;
+        const bool ok = SUCCEEDED(hr) && sample_bb(dev,160,120,&r,&g,&b)
+                     && abs(r-expected[n][0])<=1 && abs(g-expected[n][1])<=1 && abs(b-expected[n][2])<=1;
+        printf("BUMP %d hr=%08lx expected=(%d,%d,%d) got=(%d,%d,%d) %s\n",
+               n,hr,expected[n][0],expected[n][1],expected[n][2],r,g,b,ok?"PASS":"FAIL");
+        all = all && ok;
+    }
+    dev->SetPixelShader(NULL);
+    dev->SetTexture(0,NULL);
+    dev->SetTexture(1,NULL);
+    for (int i=0;i<2;++i) if (ps[i]) ps[i]->Release();
+    if (normal) normal->Release();
+    if (env) env->Release();
+    printf("BUMP setup/draw: %08lx, overall %s\n", hr, all?"PASS":"FAIL");
+    return all;
+}
 static bool sampleCubeTargets(IDirect3DDevice9 *dev, IDirect3DVertexDeclaration9 *vd,
                               IDirect3DVertexShader9 *vs)
 {
@@ -494,6 +578,33 @@ int main(int argc, char **argv)
         stats();
         return result;
     }
+    if (argc == 2 && !strcmp(argv[1], "--immediate")) {
+        bool all = (caps.PresentationIntervals & D3DPRESENT_INTERVAL_IMMEDIATE) != 0;
+        printf("IMMEDIATE caps=%08lx %s\n",caps.PresentationIntervals,all?"PASS":"FAIL");
+        ShowWindow(hwnd,SW_SHOW); UpdateWindow(hwnd);
+        D3DPRESENT_PARAMETERS ip={};
+        ip.Windowed=TRUE;ip.SwapEffect=D3DSWAPEFFECT_DISCARD;
+        ip.BackBufferWidth=320;ip.BackBufferHeight=240;ip.BackBufferFormat=D3DFMT_X8R8G8B8;
+        ip.hDeviceWindow=hwnd;ip.Flags=D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
+        ip.PresentationInterval=D3DPRESENT_INTERVAL_IMMEDIATE;
+        IDirect3DDevice9 *idev=NULL;
+        HRESULT ih=d3d->CreateDevice(0,D3DDEVTYPE_HAL,hwnd,D3DCREATE_HARDWARE_VERTEXPROCESSING,&ip,&idev);
+        printf("IMMEDIATE windowed CreateDevice=%08lx\n",ih);
+        all=all&&SUCCEEDED(ih)&&idev;
+        DWORD cs[]={0xffff0000u,0xff00ff00u,0xff0000ffu,0xff204080u,0xffc08040u,0xff404040u};
+        int presentPass=0;
+        for(int n=0;idev&&n<6;++n){
+            ih=idev->Clear(0,NULL,D3DCLEAR_TARGET,cs[n],1,0);
+            int rr=-1,gg=-1,bb=-1;bool sample=SUCCEEDED(ih)&&sample_bb(idev,8,8,&rr,&gg,&bb);
+            if(SUCCEEDED(ih))ih=idev->Present(NULL,NULL,NULL,NULL);
+            POINT pt={8,8};ClientToScreen(hwnd,&pt);HDC dc=GetDC(NULL);COLORREF screen=dc?GetPixel(dc,pt.x,pt.y):CLR_INVALID;if(dc)ReleaseDC(NULL,dc);
+            bool ok=sample&&SUCCEEDED(ih)&&rr==((cs[n]>>16)&255)&&gg==((cs[n]>>8)&255)&&bb==(cs[n]&255)&&screen==RGB(rr,gg,bb);
+            printf("IMMEDIATE frame%d present=%08lx back=(%d,%d,%d) screen=%06lx %s\n",n,ih,rr,gg,bb,screen,ok?"PASS":"FAIL");
+            presentPass+=ok?1:0;all=all&&ok;
+        }
+        if(idev)idev->Release();d3d->Release();DestroyWindow(hwnd);
+        printf("IMMEDIATE %d/6 %s\n",presentPass,all?"PASS":"FAIL");stats();return all?0:11;
+    }
     D3DPRESENT_PARAMETERS pp;
     memset(&pp, 0, sizeof(pp));
     pp.Windowed = TRUE;
@@ -510,6 +621,15 @@ int main(int argc, char **argv)
     hr = d3d->CreateDevice(0, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev);
     printf("CreateDevice(HWVP) hr=0x%08lx\n", (unsigned long)hr);
     if (FAILED(hr) || !dev) return 4;
+
+    if (argc == 2 && !strcmp(argv[1], "--bump")) {
+        const bool ok = sampleBumpPs1(dev);
+        dev->Release();
+        d3d->Release();
+        DestroyWindow(hwnd);
+        stats();
+        return ok ? 0 : 10;
+    }
 
     int r, g, b;
 

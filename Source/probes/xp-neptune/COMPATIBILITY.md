@@ -1,6 +1,12 @@
 # Windows XP 图形兼容性现状
 
-## 原生 XPDM HAL 实验
+## XP SP3 x86 当前支持范围
+
+Guest Tools 0.6.0.5 保留微软系统图形库。DirectDraw 和 Direct3D 7/8/9 走原生 XPDM HAL。系统 OpenGL ICD 通过私有 `vagd3d9.dll` 接入 Neptune/DXMT，已验证 OpenGL 1.1–1.5，1144D 原生 GL 探针通过 10/10。应用目录中的替代 DLL 为可选组件。详见[安装说明](../../tools/WinGuestTools/XP-BUILD.md)和[回归记录](../../drivers/xp-vbe/DX-PATH-VALIDATION.md)。
+
+以下是各阶段的实验记录，旧版能力和探针计数仅供对照。
+
+## 早期原生 XPDM HAL 实验
 
 XP SP3 x86 单 GPU 隔离测试机使用 `vagdisp.dll`。系统 DirectDraw 返回硬件 HAL 和 AGP 非本地内存，系统 Direct3D 7 枚举出 HAL。系统 Direct3D 8 和 9 的 `GetDeviceCaps(HAL)` 均返回 `S_OK`，Direct3D 9 的 32 位窗口模式 `CheckDeviceType` 也通过。`dxdiag /t` 显示 DDI 9，DirectDraw、Direct3D 和 AGP 均为 Enabled。系统 OpenGL ICD 探针通过 4/4。
 
@@ -21,7 +27,7 @@ XP SP3 x86 单 GPU 隔离测试机使用 `vagdisp.dll`。系统 DirectDraw 返�
 
 若后续确认瓶颈在 ring 写入，建议拆分为“小 UC 控制/回执区 + 独立 WC 批量负载 blob”：在 `VAG_NPT_REQ` 增加映射标志并由 `xpnpt.c` 传递，批量 blob 用 `MmWriteCombined` 映射；这会涉及 host 侧 D3D11 命令格式引用 blob 偏移，需同步修改传输协议，并在发布/消费边界加入 `sfence`/`mfence` 后做一致性压力测试。当前保持 `MmNonCached` 更简单且已实测稳定。
 
-### 当前两条图形路径
+### 早期两条图形路径
 
 - **系统 XPDM HAL 路径**：`vagdisp.dll` 提供系统 `d3d9.dll` 的 HAL/DDI，当前覆盖 Clear、DrawPrimitive/UP、strip/fan、纹理上传与采样、索引绘制、16/32bpp RT、alpha test、混合与 scissor 等固定功能子集；shader DDI、深度/模板、MRT 等仍待扩展。
 - **应用局部 DLL 路径**：`d3d9.dll`、`d3d8.dll`、`ddraw.dll`、`opengl32.dll` 随包部署到应用目录，只对加载它们的进程生效。D3D9（[xpd3d9.cpp](xpd3d9.cpp)）、D3D8（[xpd3d8.cpp](xpd3d8.cpp)）和 DirectDraw/D3D7（[xpddraw.cpp](xpddraw.cpp)）已实现，隔离测试机上 3DMark2000、2001 SE、03、06 均可运行且渲染正常；OpenGL 当前由应用局部 `opengl32.dll`/`vaggl.dll` 临时集成，后续再替换为更合适的方案。

@@ -1,6 +1,6 @@
 # Multi-OS Windows Graphics & Aero Glass Architecture
 
-This document summarizes the key architectural mechanisms powering **Virtual Aero Glass** across Windows XP SP3 through Windows 11 26H2 on Apple silicon — including **zero-hack Windows Vista WDDM 1.0 & Windows 7 SP1 WDDM 1.1 Aero Glass**, **Direct3D 8–12**, **Vulkan 1.4**, **tiered OpenGL**, **VirtIO-FS shared folders**, and **local vTPM 2.0** over `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt) @ [2c2ebf1](https://github.com/HongyuS/dxmt/commit/2c2ebf19cd02d405d7bd72c88c76216425544155)), **KosmicKrisp**, optional pure-`arm64` user-supplied **Apple D3DMetal 4.0 beta 4+**, and **Metal**.
+This document summarizes the key architectural mechanisms powering **Virtual Aero Glass** across Windows XP SP3 through Windows 11 26H2 on Apple silicon — including **native Windows XP SP3 XPDM DirectDraw / Direct3D 7–9 (SM2.0 & SM3.0/HDR)**, **zero-hack Windows Vista WDDM 1.0 & Windows 7 SP1 WDDM 1.1 Aero Glass**, **Direct3D 8–12**, **Vulkan 1.4**, **tiered OpenGL**, **VirtIO-FS shared folders**, and **local vTPM 2.0** over `HybridHypervisor`, `QEMU`, `virglrenderer`, built-in **DXMT Neptune** ([HongyuS/dxmt](https://github.com/HongyuS/dxmt) @ [2c2ebf1](https://github.com/HongyuS/dxmt/commit/2c2ebf19cd02d405d7bd72c88c76216425544155)), **KosmicKrisp**, optional pure-`arm64` user-supplied **Apple D3DMetal 4.0 beta 4+**, and **Metal**.
 
 ---
 
@@ -17,9 +17,14 @@ Windows Guest (XP SP3 x86 -> Vista SP2 -> Win7 SP1 -> Win8/8.1 -> Win10 -> Win11
   │     └── libgallium_wgl{,_x86}.dll (Tiered: OpenGLOn12 4.2 -> Zink 2.1 over Venus -> softpipe 3.3)
   │           │
   │           ▼  VirtIO-GPU 3D commands (Neptune capset + Venus capset) & shared blobs
-  └── viogpu3d.sys (WDDM 1.0 / 1.1 / 1.2 / 1.3 / 2.2 KMD)  [or vagvbe.sys XDDM 2D on WinXP SP3]
-        │  VirtIO-GPU PCI BAR / high_direct hostmem + VidPn flip scanout
-        ▼
+  ├── viogpu3d.sys (WDDM 1.0 / 1.1 / 1.2 / 1.3 / 2.2 KMD, Vista–Win11)
+  │     │
+  └── [Windows XP SP3 x86 Native XPDM Path]
+        ├── System ddraw.dll / d3dim700.dll / d3d8.dll / d3d9.dll (no app-local DLLs)
+        │     └── vagdisp.dll (vagdd.c DDI/DP2 + vag_triton_bridge.cpp/triton9 + vagnptring.c)
+        └── vagvbe.sys (XPDM video miniport, Neptune IOCTL ring transport)
+              │  VirtIO-GPU PCI BAR / high_direct hostmem + VidPn / XPDM scanout
+              ▼
 macOS Host (pure arm64, zero Rosetta 2)
   ├── QEMU (virtio-vga-gl, blob=true, venus=true, in-process virtio-fs-pci, swtpm vTPM 2.0, phase-locked ns timer)
   │     ├── virgl_render_server
@@ -32,13 +37,13 @@ macOS Host (pure arm64, zero Rosetta 2)
 
 ---
 
-## 2. Multi-OS WDDM Driver Tracks (WDDM 1.0 through WDDM 2.2)
+## 2. Multi-OS WDDM & XPDM Driver Tracks (XP through WDDM 2.2)
 
-`build-win7-drivers.ps1` compiles and signs dedicated driver packages for each Windows WDDM generation (plus XDDM 2D on Windows XP) from a unified `viogpu-wddm` + `mesa` source base:
+`build-win7-drivers.ps1` compiles and signs dedicated driver packages for each Windows WDDM generation from a unified `viogpu-wddm` + `mesa` source base; Windows XP SP3 (x86) ships a dedicated native XPDM 3D driver built with WDK 7.1 (`vagvbe.sys` + `vagdisp.dll`):
 
 | Windows Track | Driver Model | Direct3D | Vulkan 1.4 | OpenGL | Notes |
 |---|---|---|---|---|---|
-| **Windows XP SP3 (x86)** | XDDM 2D (`vagvbe.sys`) | 2D / GDI | — | Software | Automated LBA 2048 aligned sparse FAT32 pre-format; `Setup.exe` & `vag-agent-x86.exe` linked with `YY-Thunks` |
+| **Windows XP SP3 (x86)** | **XPDM 3D** (`vagvbe.sys` + `vagdisp.dll`, `0.6.0.5`) | DirectDraw / D3D7 / D3D8 / D3D9 (SM2.0 & SM3.0/HDR) | — | System ICD (1.1–1.5 tested) | Native system `ddraw`/`d3d8`/`d3d9` → DP2/Triton9 → Neptune ring → DXMT Metal; LBA 2048 sparse FAT32 pre-format; `Setup.exe` & `vag-agent-x86.exe` linked with `YY-Thunks` |
 | **Windows Vista SP2 (x64 & x86)** | **WDDM 1.0** (`8.17.1.*`) | D3D8 / 9Ex / 10.0 (+ 10.1 / 11 with Platform Update) | — | Software / GDI | Genuine frosted Aero Glass (`WinSAT 5.9`); VRAM clamped `<= 2 GiB` to prevent WDDM 1.0 WinSAT 4 GiB wrap; `usb-audio` default |
 | **Windows 7 SP1 (x64 & x86)** | **WDDM 1.1** (`1105`, `8.17.1.*`) | D3D8 / 9Ex / 10.0 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Zero-hack Aero Glass (`DxgkDdiRenderKm`, `WinSAT 7.9`); VirtIO-FS (`Z:`) + optional Modern HTTPS TLS 1.2 |
 | **Windows 8.0 / 8.1 (x64 & x86)** | **WDDM 1.2 / 1.3** (`100.6.101.*`) | D3D8 / 9Ex / 10 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Native DWM composition, Retina DPI scaling, VirtIO-FS (`Z:`) |
@@ -100,7 +105,25 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 
 ---
 
-## 7. High-Performance VirtIO-FS, vTPM 2.0, Modern ISA HVDBT & Display
+## 7. Windows XP SP3 Native XPDM 3D Graphics Path (`vagvbe.sys` + `vagdisp.dll`)
+
+The XP SP3 x86 package (0.6.0.5, WDK 7.1) keeps the Microsoft graphics runtimes in place. DirectDraw and Direct3D use the XPDM HAL. OpenGL uses the system ICD (`vaggl.dll`) and a private D3D9 backend (`vagd3d9.dll`). Both paths reach the host through the Neptune transport (`xpnpt.sys`). See the [XP build guide](../Source/tools/WinGuestTools/XP-BUILD.md).
+
+- **Display Driver (`Source/drivers/xp-vbe/vagdisp.c`, `vagdd.c`)**:
+  - Implements DirectDraw and Direct3D 7/8/9 XPDM DDI callbacks, including a `DP2` command-stream parser, fixed-function lighting/TSS, stateblock handling, and a 2D fullscreen flip-chain backing swap (`DD_SURFACE_GLOBAL` row-wise swap with ownership transfer to the old front buffer so independent front/back contents survive repeated flips).
+  - Advertises `GUID_D3DExtendedCaps.dwFVFCaps = 8` for multi-UV `TEXCOORDINDEX` delivery on D3D7 fixed-function pipelines, and exposes immediate present via legacy `DDCAPS2_FLIPNOVSYNC` in both `DDCORECAPS` and the raw GDI2 `Caps2` bridge (so XP `d3d9.dll` reports `PresentationIntervals = 0x80000001` without warning dialogs or registry overrides).
+- **Shader Translation (`vag_triton_bridge.cpp`, `Source/probes/xp-neptune/triton9/`)**:
+  - Bridges kernel-mode XP display driver execution (`VAG_KERNEL_TRITON`) to the shared Triton translator, compiling SM1.x/SM2.0/SM3.0 pixel & vertex shaders (including PS1.1 `TEXBEM`/`TEXBEML` live stage matrices and cube-sampler dimensions) and fixed-function vertex pipelines into SM4 DXBC for the host DXMT backend.
+- **Neptune Command Ring & Caching (`vagnptring.c/.h`, `vagkernelnpt-miniport.c/.h`)**:
+  - Transports GPU commands from `vagdisp.dll` through `vagvbe.sys` Neptune IOCTLs onto the host `virgl_render_server` DXMT Metal backend.
+  - Uses a **48-entry RT cache pool** (`VAG_NPT_RT_POOL = 47` pooled + 1 active), GPU geometry VB/IB caching, GPU-side `StretchRect`, gated host notifications, and bounded teardown waits.
+  - Handles texture/block-compressed/signed-bump uploads (DXT1/3/5, `XRGB`, `L16`, signed `V8U8`/`Q8W8V8U8`, `R32F` cube maps).
+- **Managed textures**. Full D3D9 2D `TEXBLT` uploads copy validated mip levels into destination-owned storage. Partial updates discard stale lower levels. Cube and volume mip chains and automatic mip generation remain outside this path.
+- **Validation**. The [native test log](../Source/drivers/xp-vbe/DX-PATH-VALIDATION.md) covers DxDiag, pixel probes and 3DMark. Revision `0x1144D` passed the managed mip tests (6/6), texture-factor tests (2/2) and OpenGL probes (10/10). Depth bias and some advanced pixel shaders still have known limitations.
+
+---
+
+## 8. High-Performance VirtIO-FS, vTPM 2.0, Modern ISA HVDBT & Display
 
 - **VirtIO-FS Shared Folders (`Z:`)**: QEMU embeds an in-process macOS `virtio-fs-pci` FUSE device (`Source/vendor/qemu/hw/virtio/virtio-fs*.{c,h}`), paired in Windows 7–11 guests with BSD-3-Clause `viofs.sys`, `virtiofs.exe` / `virtiofs-x86.exe`, and the official unmodified signed WinFsp v2.2 MSI (`winfsp-2.2.26323.msi`). Includes a fix for Windows Cache Manager (`Cc`) read-only-to-read-write paging-write durability (`0` `FUSE_WRITE` errors, verified across 21/21 conformance gates). Windows Vista and XP automatically fall back to zero-copy localhost WebDAV Class 2 (`Z:`).
 - **Local vTPM 2.0 (`swtpm`)**: Bundled out-of-process BSD-3-Clause `swtpm` (statically linking TPM 2.0-only `libtpms`) provides per-VM persistent TPM 2.0 state over a Unix domain socket for Windows 11 UEFI boot and BitLocker/Windows Security compatibility, while keeping GPLv2-only QEMU strictly separated from OpenSSL and `libtpms`.

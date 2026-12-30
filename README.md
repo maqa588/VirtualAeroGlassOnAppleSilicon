@@ -50,10 +50,17 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 ## How 3D Graphics Work
 
 **Windows XP graphics:** The XP SP3 x86 Guest Tools package installs the XPDM miniport and display HAL, Neptune transport, and a system OpenGL ICD. Native DirectDraw and Direct3D 7/8/9 were validated with DXDiag and pixel probes; OpenGL Extension Viewer 1.1–1.5 rendering tests and offline Counter-Strike 1.6 were also verified. This is a separate DXMT/Metal-backed path from Vista and later WDDM; OpenGL 2.x and universal game/API conformance are not claimed.
+XP runs at 1× (96 DPI) and follows window size changes. The XP driver does not require Windows Test Mode.
+
+<p align="center">
+  <a href="Source/screenshots/showcase_winxp_OpenGLViewer.png"><img src="Source/screenshots/showcase_winxp_OpenGLViewer.png" alt="XP passing OpenGL Extensions Viewer 1.1 through 1.5" width="48%"></a>
+  <a href="Source/screenshots/showcase_winxp_3dmark06_test3.png"><img src="Source/screenshots/showcase_winxp_3dmark06_test3.png" alt="3DMark06 Canyon Flight on XP" width="48%"></a>
+</p>
+
 See the [XP build and installation guide](Source/tools/WinGuestTools/XP-BUILD.md)
 and [native DirectX validation](Source/drivers/xp-vbe/DX-PATH-VALIDATION.md).
 
-Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
+For Vista and later, Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
 
 | DirectX Setting (in VM Settings) | DirectX | Vulkan *(always built-in)* | OpenGL *(Mesa Gallium WGL)* | macOS Required |
 |---|---|---|---|---|
@@ -96,7 +103,9 @@ On an Apple M4 Max (`12 vCPU / 24 GB RAM`):
 - **Windows 11 26H2**: Cinebench R23 **`13,725` MT / `1,251` ST**, *Shadow of the Tomb Raider* DX12 **`110–114 FPS`**, *GTA V Enhanced* (`2880×1620` High, DX12) **`114–128 FPS`**, *Black Myth: Wukong* Benchmark (`1080p High`, DX12) **`45 FPS`**, *Final Fantasy XIV* (`1080p High`, built-in DXMT) **`71–75 FPS`**, Unigine Superposition (`1080p Medium`, built-in DXMT) **`162–166 FPS`**.
 - **Windows 7 SP1**: Windows Experience Index **`7.9`**, 3DMark 11 **`P26,379`**, 3DMark Vantage **`P74,211`**, Unigine Heaven **`108.9 FPS`**, and `Z:` shared-folder reads up to **`95.5k IOPS`**.
 
-Full numbers and settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Earlier Windows XP SP3 x86 runs on an Apple M1 (4 vCPUs, 1 GB RAM) recorded [65,538 in 3DMark03](Source/screenshots/3DMark03_Score_XP.png) at 1384×818 and [8,331 SM2.0 and 8,046 HDR/SM3.0 in 3DMark06](Source/screenshots/3DMark06_Score_XP.png) at 1280×800. The 0.6.0.5 retest checked specific scenes and produced no new overall score.
+
+More benchmark settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Something crashed or isn't working — what should I do?
 

@@ -871,3 +871,29 @@ extern "C" BOOL VagTr_ConvertSwvpVerts(const UCHAR *srcBase, ULONG srcStride,
     VagRestoreFp(fp);
     return TRUE;
 }
+
+extern "C" BOOL VagTr_FillStretchVerts(ULONG srcL, ULONG srcT, ULONG srcR, ULONG srcB,
+                                       ULONG srcW, ULONG srcH,
+                                       DWORD outVerts[6 * 9])
+{
+    UCHAR *fp = NULL;
+    if (!outVerts || !srcW || !srcH) return FALSE;
+    if (!VagSaveFp(&fp, NULL)) return FALSE;
+    float invW = 1.0f / (float)srcW;
+    float invH = 1.0f / (float)srcH;
+    float u0 = (float)srcL * invW;
+    float v0 = (float)srcT * invH;
+    float u1 = (float)srcR * invW;
+    float v1 = (float)srcB * invH;
+    const float verts[6 * 9] = {
+        -1.0f,  1.0f, 0.0f,  u0, v0,  1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f,  1.0f, 0.0f,  u1, v0,  1.0f, 1.0f, 1.0f, 1.0f,
+        -1.0f, -1.0f, 0.0f,  u0, v1,  1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f,  1.0f, 0.0f,  u1, v0,  1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, -1.0f, 0.0f,  u1, v1,  1.0f, 1.0f, 1.0f, 1.0f,
+        -1.0f, -1.0f, 0.0f,  u0, v1,  1.0f, 1.0f, 1.0f, 1.0f
+    };
+    memcpy(outVerts, verts, sizeof(verts));
+    VagRestoreFp(fp);
+    return TRUE;
+}

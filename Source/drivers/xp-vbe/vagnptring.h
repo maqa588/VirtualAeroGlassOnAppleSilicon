@@ -145,7 +145,7 @@ typedef struct _VAG_NPT_DS_DESC {
     ULONG backFunc;
 } VAG_NPT_DS_DESC;
 
-#define VAG_NPT_RT_POOL 15 /* 1 active + 15 pooled = 16 cached RTs */
+#define VAG_NPT_RT_POOL 47 /* 1 active + 47 pooled = 48 cached RTs */
 #define VAG_NPT_BLEND_CACHE 32 /* power of two */
 
 typedef struct _VAG_NPT_RT_SLOT {
@@ -270,6 +270,10 @@ typedef struct _VAG_NPT_RING {
     ULONG     sampNext;
     ULONGLONG syncSrcId;
     ULONGLONG syncDstId;
+    ULONGLONG stretchVbId;
+    ULONGLONG stretchSampId;
+    ULONG     stretchLastRect[6];
+    BOOL      stretchLastValid;
     ULONG     pendingDraws;
     ULONG     pendingSwvpDraws;
     ULONG     pendingFfDraws;

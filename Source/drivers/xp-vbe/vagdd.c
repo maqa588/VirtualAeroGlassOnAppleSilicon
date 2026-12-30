@@ -452,10 +452,11 @@ typedef struct {
     ULONG attached, sysDrop, owned, ownedKiB, peakKiB, allocFail;
     ULONG tokens, ctxLive, destroyFail, shaderReleases, liveSurfaces;
 } VAG_DETAIL;
-static VAG_DETAIL g_detail = { 0x11427UL };
+static VAG_DETAIL g_detail = { 0x1142BUL };
 ULONG g_snapEx[32] = {0};
 ULONG g_ffSkip[8] = {0};
 ULONG g_hudDiag[8] = {0};
+ULONG g_bltDiag[16] = {0};
 
 typedef enum {
     VAG_READ_FLIP_DIRECT, VAG_READ_FLIP_BACKED, VAG_READ_CUBE, VAG_READ_TEX2D,
@@ -498,6 +499,7 @@ ULONG VagGetPerf(PVOID out, ULONG bytes, PVOID inBuf, ULONG inBytes)
         ZeroBytes(g_snapEx, sizeof(g_snapEx));
         ZeroBytes(g_ffSkip, sizeof(g_ffSkip));
         ZeroBytes(g_hudDiag, sizeof(g_hudDiag));
+        ZeroBytes(g_bltDiag, sizeof(g_bltDiag));
         ZeroBytes(g_transfers, sizeof(g_transfers));
         ZeroBytes(g_waits, sizeof(g_waits));
         ZeroBytes(&g_cacheStats, sizeof(g_cacheStats));
@@ -2355,7 +2357,12 @@ static DWORD APIENTRY VagDD_Blt(PDD_BLTDATA d)
         VAG_D3D_CTX *ctx = VagFindCtxForRt(dh, (ULONG)dstGbl->fpVidMem);
         if (ctx) {
             if (ctx->nptRing.rtValid && ctx->nptRing.rtDirty) {
+                ULONGLONG b0 = g_transfers[VAG_READ_BLT].count;
                 if (!VagSyncSurface(d->lpDDDestSurface, dstBase, dstPitch, FALSE)) goto failed;
+                if (g_transfers[VAG_READ_BLT].count > b0) {
+                    ++g_bltDiag[0];
+                    g_bltDiag[14] = ((ULONG)dstW << 16) | ((ULONG)dstH & 0xFFFFUL);
+                }
             }
             ctx->nptRing.rtValid = FALSE;
             ctx->nptRing.rtDirty = FALSE;
@@ -2363,9 +2370,15 @@ static DWORD APIENTRY VagDD_Blt(PDD_BLTDATA d)
     }
     if (d->lpDDSrcSurface && d->lpDDSrcSurface->lpGbl &&
         !(d->lpDDSrcSurface->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) &&
-        d->lpDDSrcSurface->lpGbl->fpVidMem >= 0x10000UL &&
-        !VagSyncSurface(d->lpDDSrcSurface, (PUCHAR)d->lpDDSrcSurface->lpGbl->fpVidMem,
-                        d->lpDDSrcSurface->lpGbl->lPitch, FALSE)) goto failed;
+        d->lpDDSrcSurface->lpGbl->fpVidMem >= 0x10000UL) {
+        ULONGLONG b0 = g_transfers[VAG_READ_BLT].count;
+        if (!VagSyncSurface(d->lpDDSrcSurface, (PUCHAR)d->lpDDSrcSurface->lpGbl->fpVidMem,
+                            d->lpDDSrcSurface->lpGbl->lPitch, FALSE)) goto failed;
+        if (g_transfers[VAG_READ_BLT].count > b0) {
+            ++g_bltDiag[1];
+            g_bltDiag[14] = ((ULONG)dstW << 16) | ((ULONG)dstH & 0xFFFFUL);
+        }
+    }
     {
         VAG_SURF_ENTRY *dse = FindSurfaceByGbl(dstGbl);
         if (dse) dse->version++;
@@ -5288,19 +5301,23 @@ static BOOL VagMetalSubmitGpuGeometry(VAG_D3D_CTX *ctx, const VAG_DRAW_CALL *dc,
                 ++g_perf2.streamBatches;
                 g_perf2.streamBytes += (ULONGLONG)upBytes;
                 ++r->pendingDraws;
-                if (r->pendingDraws >= 256UL || r->pendingBytes >= (8UL * 1024UL * 1024UL)) {
-                    if (!VagNptCmdSyncGpu(r)) {
-                        r->pendingDraws = 0;
-                        r->pendingSwvpDraws = 0;
-                        r->pendingFfDraws = 0;
-                        r->pendingBytes = 0;
+                {
+                    ULONG sDrawLim = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) ? 8192UL : 2048UL;
+                    ULONG sByteLim = (g_optFlags & VAG_OPT_BIG_SYNC_CAP) ? (64UL * 1024UL * 1024UL) : (16UL * 1024UL * 1024UL);
+                    if (r->pendingDraws >= sDrawLim || r->pendingBytes >= sByteLim) {
+                        if (!VagNptCmdSyncGpu(r)) {
+                            r->pendingDraws = 0;
+                            r->pendingSwvpDraws = 0;
+                            r->pendingFfDraws = 0;
+                            r->pendingBytes = 0;
+                            (VOID)VagNptCmdFlush(r);
+                            (VOID)VagNptRingFlushWait(r, 500000UL);
+                        } else {
+                            ++g_perf2.syncStream;
+                        }
+                    } else if ((r->pendingDraws & 63UL) == 0UL) {
                         (VOID)VagNptCmdFlush(r);
-                        (VOID)VagNptRingFlushWait(r, 500000UL);
-                    } else {
-                        ++g_perf2.syncStream;
                     }
-                } else if ((r->pendingDraws & 63UL) == 0UL) {
-                    (VOID)VagNptCmdFlush(r);
                 }
             }
             done += batchTris;
@@ -6653,9 +6670,16 @@ static VOID VagCopyTexRect(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *dst,
         ULONG bppBytes = dst->bpp / 8UL;
         UCHAR *dstBase = (UCHAR *)dst->fpVidMem;
         const UCHAR *srcBase = (const UCHAR *)src->fpVidMem;
-        if (!VagSyncRtForCpu(ctx, src, FALSE, VAG_READ_BLT) ||
-            !VagSyncRtForCpu(ctx, dst, TRUE, VAG_READ_BLT))
-            return;
+        {
+            ULONGLONG b0 = g_transfers[VAG_READ_BLT].count;
+            if (!VagSyncRtForCpu(ctx, src, FALSE, VAG_READ_BLT) ||
+                !VagSyncRtForCpu(ctx, dst, TRUE, VAG_READ_BLT))
+                return;
+            if (g_transfers[VAG_READ_BLT].count > b0) {
+                g_bltDiag[2] += (ULONG)(g_transfers[VAG_READ_BLT].count - b0);
+                g_bltDiag[13] = ((ULONG)w << 16) | ((ULONG)h & 0xFFFFUL);
+            }
+        }
         for (row = 0; row < h; ++row) {
             LONG dy = dstY + row;
             LONG sy = srcT + row;
@@ -6714,6 +6738,116 @@ static ULONGLONG VagFindGpuSurfTexId(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *se,
     return 0;
 }
 
+static ULONGLONG VagFindGpuSurfViews(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *se,
+                                     ULONG *outDxgiFmt, ULONGLONG *outSrvId,
+                                     ULONGLONG *outRtvId, ULONG *outPoolIdx)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    ULONG i;
+    if (outDxgiFmt) *outDxgiFmt = 0;
+    if (outSrvId) *outSrvId = 0;
+    if (outRtvId) *outRtvId = 0;
+    if (outPoolIdx) *outPoolIdx = 0xFFFFFFFFUL;
+    if (!r->open || !se) return 0;
+    if (r->rtTexId && r->rtValid && r->rtHandle == se->handle && r->rtGen == se->gen) {
+        if (outDxgiFmt) *outDxgiFmt = r->rtDxgiFmt;
+        if (outSrvId) *outSrvId = r->rtSrvId;
+        if (outRtvId) *outRtvId = r->rtvId;
+        if (outPoolIdx) *outPoolIdx = VAG_NPT_RT_POOL;
+        return r->rtTexId;
+    }
+    for (i = 0; i < VAG_NPT_RT_POOL; ++i) {
+        const VAG_NPT_RT_SLOT *ps = &r->rtPool[i];
+        if (ps->rtTexId && ps->rtValid && ps->rtHandle == se->handle && ps->rtGen == se->gen) {
+            if (outDxgiFmt) *outDxgiFmt = ps->rtDxgiFmt;
+            if (outSrvId) *outSrvId = ps->rtSrvId;
+            if (outRtvId) *outRtvId = ps->rtvId;
+            if (outPoolIdx) *outPoolIdx = i;
+            return ps->rtTexId;
+        }
+    }
+    if (se->texCacheIdx >= 0 && (ULONG)se->texCacheIdx < VAG_NPT_TEX_CACHE) {
+        const VAG_NPT_TEX_ENTRY *te = &r->texCache[se->texCacheIdx];
+        if (te->texId && te->handle == se->handle && te->gen == se->gen) {
+            if (outDxgiFmt) *outDxgiFmt = te->dxgiFmt;
+            if (outSrvId) *outSrvId = te->srvId;
+            return te->texId;
+        }
+    }
+    return 0;
+}
+
+static BOOL VagMetalStretchRect2d(VAG_D3D_CTX *ctx,
+                                  ULONGLONG sSrv, ULONGLONG dRtv, ULONGLONG dSrv,
+                                  ULONG srcL, ULONG srcT, ULONG srcR, ULONG srcB,
+                                  ULONG srcW, ULONG srcH,
+                                  ULONG dstX, ULONG dstY, ULONG dstW, ULONG dstH)
+{
+    VAG_NPT_RING *r = &ctx->nptRing;
+    ULONGLONG psId = 0;
+    ULONG s;
+    if (!r->open || !r->devReady || !sSrv || !dRtv || !srcW || !srcH || !dstW || !dstH)
+        return FALSE;
+    if (!VagMetalEnsurePipeline(ctx)) return FALSE;
+    if (!VagMetalEnsurePs(ctx, 2UL, 0UL, &psId)) return FALSE;
+    if (!r->stretchVbId) {
+        if (!VagNptCmdCreateBufferPublic(r, (ULONG)(6 * 9 * 4),
+                                         VAG_D3D11_USAGE_DEFAULT,
+                                         VAG_D3D11_BIND_VERTEX_BUFFER,
+                                         0UL, &r->stretchVbId))
+            return FALSE;
+        r->stretchLastValid = FALSE;
+    }
+    if (!r->stretchSampId) {
+        if (!VagNptCmdCreateSampler(r, 0x15UL, 3UL, 3UL, 1UL, 0UL, &r->stretchSampId))
+            return FALSE;
+    }
+    if (!r->stretchLastValid ||
+        r->stretchLastRect[0] != srcL || r->stretchLastRect[1] != srcT ||
+        r->stretchLastRect[2] != srcR || r->stretchLastRect[3] != srcB ||
+        r->stretchLastRect[4] != srcW || r->stretchLastRect[5] != srcH) {
+        DWORD verts[6 * 9];
+        if (!VagTr_FillStretchVerts(srcL, srcT, srcR, srcB, srcW, srcH, verts))
+            return FALSE;
+        if (!VagNptCmdUpdateBuffer(r, r->stretchVbId, 0UL, verts, (ULONG)sizeof(verts)))
+            return FALSE;
+        r->stretchLastRect[0] = srcL;
+        r->stretchLastRect[1] = srcT;
+        r->stretchLastRect[2] = srcR;
+        r->stretchLastRect[3] = srcB;
+        r->stretchLastRect[4] = srcW;
+        r->stretchLastRect[5] = srcH;
+        r->stretchLastValid = TRUE;
+    }
+    if (dSrv) {
+        for (s = 0; s < 16UL; ++s) {
+            if (r->boundSrvValid[s] && r->boundSrv[s] == dSrv)
+                (VOID)VagNptCmdPsSetSrv(r, s, 1UL, 0);
+        }
+        for (s = 0; s < 4UL; ++s) {
+            if (r->boundVsSrvValid[s] && r->boundVsSrv[s] == dSrv)
+                (VOID)VagNptCmdVsSetSrv(r, s, 1UL, 0);
+        }
+    }
+    if (!VagMetalApplyClearStates(ctx) ||
+        !VagNptCmdOmSetRt(r, dRtv, 0) ||
+        !VagNptCmdRsSetViewport(r, dstX, dstY, dstW, dstH) ||
+        !VagNptCmdIaSetIl(r, r->ilId) ||
+        !VagNptCmdIaSetVb(r, 0UL, r->stretchVbId, (ULONG)(9 * 4), 0UL) ||
+        !VagNptCmdIaSetTopology(r, VAG_D3D11_PRIMITIVE_TRIANGLELIST) ||
+        !VagNptCmdVsSetShader(r, r->vsId) ||
+        !VagNptCmdPsSetShader(r, psId) ||
+        !VagNptCmdPsSetSampler(r, 0UL, 1UL, r->stretchSampId) ||
+        !VagNptCmdPsSetSrv(r, 0UL, 1UL, sSrv) ||
+        !VagNptCmdDraw(r, 6UL, 0UL)) {
+        return FALSE;
+    }
+    (VOID)VagNptCmdPsSetSrv(r, 0UL, 1UL, 0);
+    r->lastSrvId = 0;
+    r->lastSampId = r->stretchSampId;
+    return TRUE;
+}
+
 static VOID VagDp2Blt(VAG_D3D_CTX *ctx, const DWORD *b)
 {
     VAG_SURF_ENTRY *src = FindSurface(ctx->ddlcl, b[0]);
@@ -6734,35 +6868,63 @@ static VOID VagDp2Blt(VAG_D3D_CTX *ctx, const DWORD *b)
         VagCopyBC(dst, src, tb);
         return;
     }
-    /* Fast path: GPU-to-GPU StretchRect (e.g. Shader Particles A32B32G32R32F). */
-    if (srcW == dstW && srcH == dstH &&
-        ctx->nptRing.open && ctx->nptRing.devReady &&
-        src->dxgiFmt && src->dxgiFmt == dst->dxgiFmt &&
-        (src->bpp == 16 || src->bpp == 32 || src->bpp == 64 || src->bpp == 128)) {
+    /* Fast path: GPU-to-GPU StretchRect (equal-size CopyResource/CopyTex2dRegion,
+     * or resized 2D blit via fullscreen quad using mode-2 texture-only PS). */
+    {
+        ULONG missReason = 0;
         ULONG sFmt = 0, dFmt = 0, dPool = 0xFFFFFFFFUL;
-        BOOL sDirty = FALSE, dDirty = FALSE;
-        ULONGLONG sTex = VagFindGpuSurfTexId(ctx, src, &sFmt, &sDirty, NULL);
-        ULONGLONG dTex = VagFindGpuSurfTexId(ctx, dst, &dFmt, &dDirty, &dPool);
-        if (!sTex && src->fpVidMem >= 0x10000UL &&
-            !(src->caps2 & DDSCAPS2_CUBEMAP) && !(src->caps2 & DDSCAPS2_VOLUME)) {
-            ULONGLONG sSrv = 0;
-            if (VagMetalEnsureTexture(ctx, src, &sSrv))
-                sTex = VagFindGpuSurfTexId(ctx, src, &sFmt, &sDirty, NULL);
-        }
-        if (sTex && dTex && sFmt == dFmt && sTex != dTex && dPool != 0xFFFFFFFFUL) {
-            BOOL full = (b[1] == 0 && b[2] == 0 && b[3] == src->width && b[4] == src->height &&
-                         b[7] == 0 && b[8] == 0 && b[9] == dst->width && b[10] == dst->height);
-            BOOL ok;
-            if (full) {
-                ok = VagNptCmdCopyResource(&ctx->nptRing, dTex, sTex);
-            } else {
-                RECT box;
-                box.left = (LONG)b[1]; box.top = (LONG)b[2];
-                box.right = (LONG)b[3]; box.bottom = (LONG)b[4];
-                ok = VagNptCmdCopyTex2dRegion(&ctx->nptRing, dTex, 0UL, b[7], b[8],
-                                              sTex, 0UL, &box);
+        ULONGLONG sTex = 0, dTex = 0, sSrv = 0, dSrv = 0, dRtv = 0;
+        if (!ctx->nptRing.open || !ctx->nptRing.devReady ||
+            !src->dxgiFmt || src->dxgiFmt != dst->dxgiFmt ||
+            (src->bpp != 16 && src->bpp != 32 && src->bpp != 64 && src->bpp != 128) ||
+            (src->caps2 & (DDSCAPS2_CUBEMAP | DDSCAPS2_VOLUME)) ||
+            (dst->caps2 & (DDSCAPS2_CUBEMAP | DDSCAPS2_VOLUME))) {
+            missReason = 4;
+        } else {
+            sTex = VagFindGpuSurfViews(ctx, src, &sFmt, &sSrv, NULL, NULL);
+            dTex = VagFindGpuSurfViews(ctx, dst, &dFmt, &dSrv, &dRtv, &dPool);
+            if (!sTex && src->fpVidMem >= 0x10000UL) {
+                ULONGLONG ensureSrv = 0;
+                if (VagMetalEnsureTexture(ctx, src, &ensureSrv))
+                    sTex = VagFindGpuSurfViews(ctx, src, &sFmt, &sSrv, NULL, NULL);
             }
-            if (ok) {
+            if (!sTex) {
+                missReason = 2;
+            } else if (!dTex || dPool == 0xFFFFFFFFUL) {
+                missReason = 3;
+            } else if (sFmt != dFmt || sTex == dTex) {
+                missReason = 4;
+            } else if (srcW == dstW && srcH == dstH) {
+                BOOL full = (b[1] == 0 && b[2] == 0 && b[3] == src->width && b[4] == src->height &&
+                             b[7] == 0 && b[8] == 0 && b[9] == dst->width && b[10] == dst->height);
+                BOOL ok;
+                if (full) {
+                    ok = VagNptCmdCopyResource(&ctx->nptRing, dTex, sTex);
+                } else {
+                    RECT box;
+                    box.left = (LONG)b[1]; box.top = (LONG)b[2];
+                    box.right = (LONG)b[3]; box.bottom = (LONG)b[4];
+                    ok = VagNptCmdCopyTex2dRegion(&ctx->nptRing, dTex, 0UL, b[7], b[8],
+                                                  sTex, 0UL, &box);
+                }
+                if (ok) {
+                    if (dPool == VAG_NPT_RT_POOL) {
+                        ctx->nptRing.rtValid = TRUE;
+                        ctx->nptRing.rtDirty = TRUE;
+                    } else if (dPool < VAG_NPT_RT_POOL) {
+                        ctx->nptRing.rtPool[dPool].rtValid = TRUE;
+                        ctx->nptRing.rtPool[dPool].rtDirty = TRUE;
+                    }
+                    ++g_bltDiag[4];
+                    ++dst->version;
+                    return;
+                }
+                missReason = 4;
+            } else if (sSrv && dRtv &&
+                       VagMetalStretchRect2d(ctx, sSrv, dRtv, dSrv,
+                                             b[1], b[2], b[3], b[4],
+                                             src->width, src->height,
+                                             b[7], b[8], dstW, dstH)) {
                 if (dPool == VAG_NPT_RT_POOL) {
                     ctx->nptRing.rtValid = TRUE;
                     ctx->nptRing.rtDirty = TRUE;
@@ -6770,22 +6932,46 @@ static VOID VagDp2Blt(VAG_D3D_CTX *ctx, const DWORD *b)
                     ctx->nptRing.rtPool[dPool].rtValid = TRUE;
                     ctx->nptRing.rtPool[dPool].rtDirty = TRUE;
                 }
+                ++g_bltDiag[4];
                 ++dst->version;
                 return;
+            } else {
+                missReason = 1;
+            }
+        }
+        ++g_bltDiag[15];
+        if (missReason == 1) ++g_bltDiag[5];
+        else if (missReason == 2) ++g_bltDiag[6];
+        else if (missReason == 3) ++g_bltDiag[7];
+        else if (missReason == 4) ++g_bltDiag[8];
+        from = VagRtCpuPtr(src);
+        to = VagRtCpuPtr(dst);
+        if (!from || !to || from == to || src->bpp != dst->bpp ||
+            (src->bpp != 8 && src->bpp != 16 && src->bpp != 32 && src->bpp != 64 && src->bpp != 128)) return;
+        bytes = src->bpp / 8UL;
+        rows = b[4] - b[2];
+        if (src->pitch < (LONG)(src->width * bytes) ||
+            dst->pitch < (LONG)(dst->width * bytes)) return;
+        {
+            ULONGLONG b0 = g_transfers[VAG_READ_BLT].count;
+            if (!VagSyncRtForCpu(ctx, src, FALSE, VAG_READ_BLT) ||
+                !VagSyncRtForCpu(ctx, dst, TRUE, VAG_READ_BLT))
+                return;
+            if (g_transfers[VAG_READ_BLT].count > b0) {
+                g_bltDiag[3] += (ULONG)(g_transfers[VAG_READ_BLT].count - b0);
+                g_bltDiag[9] = (srcW << 16) | (srcH & 0xFFFFUL);
+                g_bltDiag[10] = (dstW << 16) | (dstH & 0xFFFFUL);
+                g_bltDiag[11] = ((src->dxgiFmt & 0xFFFFUL) << 16) | (dst->dxgiFmt & 0xFFFFUL);
+                g_bltDiag[12] = ((src->bpp & 0xFFUL) << 24) | ((dst->bpp & 0xFFUL) << 16) |
+                                (missReason << 12) |
+                                (sTex ? 1UL : 0UL) | (dTex ? 2UL : 0UL) |
+                                (dPool == 0xFFFFFFFFUL ? 4UL : 0UL) |
+                                ((srcW == dstW && srcH == dstH) ? 8UL : 0UL) |
+                                ((src->caps2 & DDSCAPS2_CUBEMAP) ? 16UL : 0UL) |
+                                ((src->caps2 & DDSCAPS2_VOLUME) ? 32UL : 0UL);
             }
         }
     }
-    from = VagRtCpuPtr(src);
-    to = VagRtCpuPtr(dst);
-    if (!from || !to || from == to || src->bpp != dst->bpp ||
-        (src->bpp != 8 && src->bpp != 16 && src->bpp != 32 && src->bpp != 64 && src->bpp != 128)) return;
-    bytes = src->bpp / 8UL;
-    rows = b[4] - b[2];
-    if (src->pitch < (LONG)(src->width * bytes) ||
-        dst->pitch < (LONG)(dst->width * bytes)) return;
-    if (!VagSyncRtForCpu(ctx, src, FALSE, VAG_READ_BLT) ||
-        !VagSyncRtForCpu(ctx, dst, TRUE, VAG_READ_BLT))
-        return;
     if (srcW == dstW && srcH == dstH) {
         for (i = 0; i < rows; ++i)
             CopyBytesDD(to + (b[8] + i) * dst->pitch + b[7] * bytes,

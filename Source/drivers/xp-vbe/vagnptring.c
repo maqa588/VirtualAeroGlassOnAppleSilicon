@@ -367,9 +367,10 @@ static BOOL RingWaitSpace(VAG_NPT_RING *r, ULONG needed)
             VagNptRecordWait(VAG_WAIT_SPACE, start);
             return FALSE;
         }
-        if (spins == VAG_RING_NOTIFY_EVERY ||
-            (spins > VAG_RING_NOTIFY_EVERY && (spins & 0xFFFFUL) == 0 &&
-             (st & VAG_NPT_RING_STATUS_IDLE_BIT))) {
+        if (((st & VAG_NPT_RING_STATUS_IDLE_BIT) &&
+             (spins == VAG_RING_NOTIFY_EVERY ||
+              (spins > VAG_RING_NOTIFY_EVERY && (spins & 0xFFFFUL) == 0))) ||
+            (spins > 0 && (spins & 0x3FFFFUL) == 0)) {
             if (!RingNotify(r)) {
                 VagNptRecordWait(VAG_WAIT_SPACE, start);
                 return FALSE;
@@ -676,6 +677,9 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
         }
         if (r->syncDstId) { VagNptCmdRelease(r, r->syncDstId); r->syncDstId = 0; }
         if (r->syncSrcId) { VagNptCmdRelease(r, r->syncSrcId); r->syncSrcId = 0; }
+        if (r->stretchVbId) { VagNptCmdRelease(r, r->stretchVbId); r->stretchVbId = 0; }
+        if (r->stretchSampId) { VagNptCmdRelease(r, r->stretchSampId); r->stretchSampId = 0; }
+        r->stretchLastValid = FALSE;
         for (i = 0; i < VAG_FLIP_SLOTS; ++i) {
             if (r->flipSlots[i].stgTexId) {
                 VagNptCmdRelease(r, r->flipSlots[i].stgTexId);
@@ -687,7 +691,7 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
             VagNptCmdRelease(r, r->ctxObjId);
             VagNptCmdRelease(r, r->devId);
         }
-        (VOID)VagNptRingFlushWaitEx(r, 500000UL, TRUE);
+        (VOID)VagNptRingFlushWaitEx(r, r->devReady ? 10000000UL : 500000UL, TRUE);
 
         WInit(&w, drBuf, sizeof(drBuf), VAG_NPT_CMD_RING_DESTROY, 0, 0);
         WU64(&w, (ULONGLONG)VAG_NPT_RING_ID);
@@ -739,6 +743,9 @@ VOID VagNptRingClose(VAG_NPT_RING *r)
     r->stgTexId = 0;
     r->rtLastUse = 0;
     r->rtUseSeq = 0;
+    r->stretchVbId = 0;
+    r->stretchSampId = 0;
+    r->stretchLastValid = FALSE;
     RingZero(r->rtPool, sizeof(r->rtPool));
     RingZero(r->blendKey, sizeof(r->blendKey));
     RingZero(r->blendKey1, sizeof(r->blendKey1));

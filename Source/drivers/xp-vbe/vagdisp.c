@@ -450,6 +450,11 @@ static ULONG APIENTRY VagEscape(SURFOBJ *surface, ULONG escape, ULONG inBytes, P
         CopyBytes(out, g_hudDiag, 32UL);
         return 1;
     }
+    if (escape == 0x5641470FUL && out && outBytes >= 64UL) {
+        extern ULONG g_bltDiag[16];
+        CopyBytes(out, g_bltDiag, 64UL);
+        return 1;
+    }
     if (escape == 0x56414708UL && out && outBytes >= 128UL) {
         extern ULONG g_snapEx[32];
         CopyBytes(out, g_snapEx, 128UL);

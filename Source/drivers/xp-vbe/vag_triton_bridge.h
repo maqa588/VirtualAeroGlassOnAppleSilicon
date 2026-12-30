@@ -93,6 +93,10 @@ BOOL VagTr_ConvertSwvpVerts(const UCHAR *srcBase, ULONG srcStride,
                             VAG_TR_TRANSFORMS *state,
                             UCHAR *dstBase);
 
+BOOL VagTr_FillStretchVerts(ULONG srcL, ULONG srcT, ULONG srcR, ULONG srcB,
+                            ULONG srcW, ULONG srcH,
+                            DWORD outVerts[6 * 9]);
+
 #ifdef __cplusplus
 }
 #endif

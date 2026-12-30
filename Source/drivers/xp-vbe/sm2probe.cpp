@@ -384,6 +384,20 @@ int main(int argc, char **argv)
                    hud[0], hud[1], hud[2], hud[3], hud[4], hud[5], hud[6], hud[7]);
         }
         {
+            DWORD bd[16] = {0};
+            HDC dcb = GetDC(NULL);
+            int okb = ExtEscape(dcb, 0x5641470F, 0, NULL, sizeof(bd), (LPSTR)bd);
+            ReleaseDC(NULL, dcb);
+            if (okb > 0) {
+                printf("blt:  ddD=%lu ddS=%lu tex=%lu dp2=%lu gpu=%lu cpu=%lu miss(sz=%lu s=%lu d=%lu f=%lu)\n",
+                       bd[0], bd[1], bd[2], bd[3], bd[4], bd[15], bd[5], bd[6], bd[7], bd[8]);
+                printf("blt2: src=%lux%lu dst=%lux%lu fmt=%lu/%lu fl=0x%08lx tb=%lux%lu dd=%lux%lu\n",
+                       bd[9] >> 16, bd[9] & 0xFFFFu, bd[10] >> 16, bd[10] & 0xFFFFu,
+                       bd[11] >> 16, bd[11] & 0xFFFFu, bd[12],
+                       bd[13] >> 16, bd[13] & 0xFFFFu, bd[14] >> 16, bd[14] & 0xFFFFu);
+            }
+        }
+        {
             float m[16];
             int k;
             for (k = 0; k < 16; ++k) memcpy(&m[k], &ex[k], 4);

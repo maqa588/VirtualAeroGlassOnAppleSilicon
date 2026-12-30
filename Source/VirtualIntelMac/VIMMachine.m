@@ -2033,6 +2033,7 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
                          @"WindowsVRAMMiB",@"SharedFolderBackend",@"TPMEnabled"]) {
         if(options[k])seed[k]=options[k];
     }
+    if(!seed[@"WindowsGPU"])seed[@"WindowsGPU"]=VIMWindowsCreationGPUModel(guest,seed);
     VIMWindowsCapabilities defaultCaps=VIMWindowsCapabilitiesForConfiguration(guest,seed);
     NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
     if(ok) {
@@ -2063,6 +2064,7 @@ static void VIMRemoveWindowsExpressStateMedia(NSURL *machineURL, id _Nullable ol
     NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:defaultCores,VIMMaximumProcessorCount(nil,appleSilicon)));
     NSUInteger clampedMemory=VIMWindowsEffectiveMemoryMiB(guest,seed,memoryMiB,VIMMaximumMemoryMiB(nil,appleSilicon));
     seed[@"MemoryMiB"]=@(clampedMemory);
+    if(!seed[@"WindowsVRAMMiB"])seed[@"WindowsVRAMMiB"]=@(VIMWindowsCreationDefaultVRAMMiB(guest,seed,VIMWindowsHostPhysicalMemoryMiB()));
     NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(guest,seed);
     BOOL defaultRetina=VIMWindowsDefaultRetinaEnabled(guest,seed);
     BOOL defaultAutoScale=VIMWindowsDefaultAutoDisplayScalingEnabled(guest,seed);

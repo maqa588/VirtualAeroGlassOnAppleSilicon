@@ -949,6 +949,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
         NSMutableArray *rows=[NSMutableArray new];
         if(self.machine.windowsGuest) {
             VIMWindowsCapabilities winCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,c);
+            BOOL xp3D=VIMWindowsSupportsXPDM3D(self.machine.guest,c)&&[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
             BOOL retinaOn=VIMWindowsRetinaEnabled(c);
             NSButton *retinaCheck=[NSButton checkboxWithTitle:VIMLocalized(@"settings.graphics.retina-full-resolution", @"Use Retina display resolution") target:self action:@selector(windowsRetinaChanged:)];
             retinaCheck.identifier=@"RetinaEnabled";
@@ -963,7 +964,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
             autoScaleCheck.enabled=winCaps.hasWDDM;
             self.fields[@"AutoDisplayScalingEnabled"]=autoScaleCheck;
 
-            NSString *scaleNoteText=!winCaps.hasWDDM?
+            NSString *scaleNoteText=xp3D?VIMLocalized(@"settings.graphics.xp-display-note", @"XPDM 3D: 1x (96 DPI) recommended. Retina is not supported."):
+                !winCaps.hasWDDM?
                 VIMLocalized(@"settings.graphics.windows-auto-scaling-note-legacy", @"Requires Windows Vista or later."):
                 (winCaps.supports200PercentHiDPI?
                     VIMLocalized(@"settings.graphics.windows-auto-scaling-note-200", @"Matches Retina scaling (up to 200%). Applies after sign-in or restart."):
@@ -1103,6 +1105,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
 
             BOOL usesNeptuneGPU=[VIMWindowsGPUModel(self.machine.guest,c) isEqual:@"neptune"];
             if(usesNeptuneGPU) {
+                BOOL xp3D=VIMWindowsSupportsXPDM3D(self.machine.guest,c);
                 gpuRows=[NSMutableArray new];
 
                 NSPopUpButton *backendPopup=[NSPopUpButton new];
@@ -1134,7 +1137,8 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                         hintColor=NSColor.systemOrangeColor;
                     }
                 } else {
-                    hintText=VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
+                    hintText=xp3D?VIMLocalized(@"settings.directx-backend.hint-dxmt-xp", @"Native XPDM 3D: D3D 7–9 and OpenGL 1.1–1.5 (tested)."):
+                        VIMLocalized(@"settings.directx-backend.hint-dxmt", @"Built-in DirectX 9–11 backend.");
                 }
                 NSTextField *backendHint=VIMText(hintText,NO);
                 backendHint.font=[NSFont systemFontOfSize:11];
@@ -1155,7 +1159,7 @@ static BOOL VIMConfigurationFormLayoutIsValid(NSView *view) {
                 NSUInteger effectiveVRAM=VIMWindowsEffectiveVRAMMiB(self.machine.guest,c);
                 NSPopUpButton *vramPopup=[NSPopUpButton new];
                 vramPopup.accessibilityLabel=VIMLocalized(@"settings.vram.label", @"Video Memory");
-                NSArray<NSNumber *> *tiers=winCaps.hasWDDM?@[@2048,@4096,@8192]:@[@64,@256,@512,@1024];
+                NSArray<NSNumber *> *tiers=VIMWindowsVRAMTiers(self.machine.guest,c,hostMemMiB);
                 for(NSNumber *mib in tiers) {
                     if(mib.unsignedIntegerValue>maxVRAM)continue;
                     [vramPopup addItemWithTitle:VIMWindowsVRAMLabel(mib.unsignedIntegerValue)];

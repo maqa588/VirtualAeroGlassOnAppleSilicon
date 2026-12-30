@@ -168,6 +168,19 @@ int main(int argc, const char *argv[]) {
         EXPECT([xp[@"NetworkAdapter"] isEqual:@"rtl8139"], "XP rtl8139");
         EXPECT([xp[@"AudioDevice"] isEqual:@"ac97"], "XP ac97");
         EXPECT([xp[@"WindowsGPU"] isEqual:@"vga"], "XP vga");
+        EXPECT(VIMWindowsSupportsXPDM3D(@"winxp",@{@"GuestArch":@"x86"}), "XP 32-bit NT5.1 XPDM capability");
+        EXPECT(!VIMWindowsSupportsXPDM3D(@"winxp",@{@"GuestArch":@"x64",@"GuestBuild":@"3790"}), "XP x64 not XPDM 3D qualified");
+        EXPECT([VIMWindowsCreationGPUModel(@"winxp",@{@"GuestArch":@"x86"}) isEqual:@"neptune"], "new XP x86 uses native Neptune");
+        EXPECT([VIMWindowsCreationGPUModel(@"winxp",@{@"GuestArch":@"x86",@"WindowsGPU":@"vga"}) isEqual:@"vga"], "existing explicit VGA preserved");
+        EXPECT([VIMWindowsCreationGPUModel(@"winxp",@{@"GuestArch":@"x64",@"GuestBuild":@"3790"}) isEqual:@"vga"], "new XP x64 remains VGA");
+        EXPECT(!VIMWindowsSupportsXPDM3D(@"win2k",nil), "Windows 2000 not qualified XPDM 3D");
+        NSDictionary *xpNew=@{@"GuestArch":@"x86",@"WindowsGPU":@"neptune",@"MemoryMiB":@1024};
+        EXPECT(VIMWindowsCreationDefaultVRAMMiB(@"winxp",xpNew,8192)==256, "new XP default 256 MiB");
+        EXPECT(([VIMWindowsVRAMTiers(@"winxp",xpNew,8192) isEqual:@[@64,@256,@512,@1024]]), "XP 1 GiB RAM selectable safe aperture tiers");
+        EXPECT(([VIMWindowsVRAMTiers(@"winxp",@{@"MemoryMiB":@3072},8192) isEqual:@[@64,@256,@512]]), "XP 3 GiB RAM caps aperture 512 MiB");
+        EXPECT(([VIMWindowsVRAMTiers(@"winxp",@{@"MemoryMiB":@3520},8192) isEqual:@[@64,@256]]), "XP high RAM caps aperture 256 MiB");
+        EXPECT(([VIMWindowsVRAMTiers(@"win7",@{@"GuestArch":@"x86"},8192) isEqual:@[@2048]]), "Win7 x86 fixed VRAM stays unchanged");
+
         EXPECT([xp[@"CPUModel"] isEqual:@"coreduo,vendor=GenuineIntel,+sse2,+nx,-monitor"], "XP x86 coreduo+nx");
         EXPECT([xp[@"HyperVFlags"] isEqual:@""], "XP no HV");
         EXPECT(![xp[@"UsesUSB3"] boolValue], "XP no USB3");

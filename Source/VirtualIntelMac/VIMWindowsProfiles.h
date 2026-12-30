@@ -803,6 +803,20 @@ static inline NSString *VIMWindowsGPUModel(NSString * _Nullable guest, NSDiction
     return caps.hasWDDM ? @"neptune" : @"vga";
 }
 
+/// This is the tested 32-bit NT 5.1 XPDM path, not a WDDM capability.
+static inline BOOL VIMWindowsSupportsXPDM3D(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,config);
+    return !caps.is64Bit && caps.version.major==5 && caps.version.minor==1 && caps.version.build==2600;
+}
+
+/// Opt new XP x86 machines into Neptune; preserve explicit settings and the
+/// historical fallback for existing configs, NT 5.0, and XP x64.
+static inline NSString *VIMWindowsCreationGPUModel(NSString * _Nullable guest, NSDictionary * _Nullable config) {
+    if (config[@"WindowsGPU"] || [NSProcessInfo.processInfo.environment[@"VIM_WINDOWS_GPU"] length])
+        return VIMWindowsGPUModel(guest,config);
+    return VIMWindowsSupportsXPDM3D(guest,config)?@"neptune":VIMWindowsGPUModel(guest,config);
+}
+
 /// Requested Windows shared folder backend (`@"auto"`, `@"virtiofs"`, or `@"webdav"`).
 static inline NSString *VIMWindowsSharedFolderBackend(NSString * _Nullable guest, NSDictionary * _Nullable config) {
     (void)guest;
@@ -880,6 +894,22 @@ static inline NSUInteger VIMWindowsDefaultVRAMMiBForHostMemory(NSString * _Nulla
         return 2048;
     }
     return (hostMemoryMiB <= 8192) ? 2048 : 4096;
+}
+
+/// Shared choices for existing settings and creation. New XP Neptune uses a
+/// conservative, tested 256 MiB default, independent of ordinary guest RAM.
+static inline NSArray<NSNumber *> *VIMWindowsVRAMTiers(NSString * _Nullable guest, NSDictionary * _Nullable config, NSUInteger hostMemoryMiB) {
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(guest,config);
+    NSUInteger maximum=VIMWindowsMaxVRAMMiBForHostMemory(guest,config,hostMemoryMiB);
+    NSMutableArray<NSNumber *> *choices=[NSMutableArray new];
+    for(NSNumber *tier in (caps.hasWDDM?@[@2048,@4096,@8192]:@[@64,@256,@512,@1024]))
+        if(tier.unsignedIntegerValue<=maximum)[choices addObject:tier];
+    return choices;
+}
+static inline NSUInteger VIMWindowsCreationDefaultVRAMMiB(NSString * _Nullable guest, NSDictionary * _Nullable config, NSUInteger hostMemoryMiB) {
+    if(VIMWindowsSupportsXPDM3D(guest,config)&&[VIMWindowsCreationGPUModel(guest,config) isEqual:@"neptune"])
+        return MIN((NSUInteger)256,VIMWindowsMaxVRAMMiBForHostMemory(guest,config,hostMemoryMiB));
+    return VIMWindowsDefaultVRAMMiBForHostMemory(guest,config,hostMemoryMiB);
 }
 
 /// Effective Windows Neptune aperture in MiB.

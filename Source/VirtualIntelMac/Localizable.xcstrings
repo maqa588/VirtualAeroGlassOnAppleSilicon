@@ -33223,6 +33223,20 @@
         }
       }
     },
+    "settings.graphics.xp-display-note" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "XPDM 3D: 1x (96 DPI) recommended. Retina is not supported." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "XPDM 3D：推荐 1 倍缩放（96 DPI），不支持 Retina。" } }
+      }
+    },
+    "settings.directx-backend.hint-dxmt-xp" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Native XPDM 3D: D3D 7–9 and OpenGL 1.1–1.5 (tested)." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "原生 XPDM 3D：D3D 7–9 与 OpenGL 1.1–1.5（已测试）。" } }
+      }
+    },
     "settings.graphics.windows-auto-scaling-note-legacy" : {
       "comment" : "VIMMachineSettings.m: Pre-WDDM Retina DPI note",
       "extractionState" : "manual",
@@ -33603,13 +33617,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "32-bit Windows XP (SP3 recommended) for legacy apps and basic desktop use."
+            "value" : "32-bit Windows XP (SP3 recommended) for classic applications and 3D games."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "32位Windows XP（推荐SP3），适合运行旧版应用与基础桌面。"
+            "value" : "32 位 Windows XP（推荐 SP3），适合经典应用和 3D 游戏。"
           }
         }
       }
@@ -33620,13 +33634,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2D graphics (no 3D acceleration)"
+            "value" : "XPDM 3D · Direct3D 7–9 · OpenGL 1.1–1.5 (tested)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "2D图形（不支持3D加速）"
+            "value" : "XPDM 3D · Direct3D 7–9 · OpenGL 1.1–1.5（已测试）"
           }
         }
       }
@@ -33637,13 +33651,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Standard 1x (96 DPI) · 60 Hz"
+            "value" : "1x (96 DPI) recommended · Auto refresh · No Retina"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "标准1倍缩放（96 DPI）· 60 Hz"
+            "value" : "推荐 1 倍缩放（96 DPI）· 自动刷新率 · 不支持 Retina"
           }
         }
       }
@@ -37356,19 +37370,19 @@
       }
     },
     "creation.hero.xp-note" : {
-      "comment" : "VIMNewMachineWindow.m: Compact XP 2D badge/note",
+      "comment" : "VIMNewMachineWindow.m: Compact XPDM 3D badge/note",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows XP SP3 (2D)"
+            "value" : "Windows XP SP3 x86 (XPDM 3D)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Windows XP SP3（2D）"
+            "value" : "Windows XP SP3 x86（XPDM 3D）"
           }
         }
       }

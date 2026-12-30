@@ -14,6 +14,8 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 > Check out [**AotianNeo/VirtualIntelMacOnAppleSilicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon):
 > - **No Windows Test Signing Mode needed**: Virtual Aero Glass uses a custom test-signed graphics driver (which turns on Windows Test Mode). `AotianNeo`'s fork uses a standard signed driver route, avoiding the Test Mode watermark and certain anti-cheat blocks.
 > - **Major speed breakthroughs**: Many of the CPU and translator speedups in this project were inspired by `AotianNeo`'s pioneering work on Hybrid Hypervisor.
+> - **Windows XP exception**: Windows XP (32-bit) does not enforce driver signing or have a Test Mode—our unsigned XPDM driver loads directly without any watermark or special boot flags.
+
 
 ## Showcase
 
@@ -24,6 +26,10 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 <p align="center">
   <a href="Source/screenshots/showcase_win81_desktop.png"><img src="Source/screenshots/showcase_win81_desktop.png" alt="Windows 8.1 — Crisp Retina desktop with Z: shared folder" width="48%"></a>
   <a href="Source/screenshots/showcase_win10_1507.png"><img src="Source/screenshots/showcase_win10_1507.png" alt="Windows 10 1507 — Classic Windows 10 desktop" width="48%"></a>
+</p>
+<p align="center">
+  <a href="Source/screenshots/showcase_winxp.png"><img src="Source/screenshots/showcase_winxp.png" alt="Windows XP SP3 — Desktop with dxdiag and Virtual Aero Glass XP Neptune Display" width="48%"></a>
+  <a href="Source/screenshots/showcase_winxp_3dmark06_test3.png"><img src="Source/screenshots/showcase_winxp_3dmark06_test3.png" alt="Windows XP SP3 — 3DMark06 HDR1 Canyon Flight (DirectX 9.0c)" width="48%"></a>
 </p>
 <p align="center">
   <a href="Source/screenshots/showcase_win10_22h2_ffxiv.png"><img src="Source/screenshots/showcase_win10_22h2_ffxiv.png" alt="Windows 10 22H2 — Final Fantasy XIV benchmark (DirectX 11)" width="48%"></a>
@@ -50,22 +56,15 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 ## How 3D Graphics Work
 
 **Windows XP graphics:** The XP SP3 x86 Guest Tools package installs the XPDM miniport and display HAL, Neptune transport, and a system OpenGL ICD. Native DirectDraw and Direct3D 7/8/9 were validated with DXDiag and pixel probes; OpenGL Extension Viewer 1.1–1.5 rendering tests and offline Counter-Strike 1.6 were also verified. This is a separate DXMT/Metal-backed path from Vista and later WDDM; OpenGL 2.x and universal game/API conformance are not claimed.
-XP runs at 1× (96 DPI) and follows window size changes. The XP driver does not require Windows Test Mode.
-
-<p align="center">
-  <a href="Source/screenshots/showcase_winxp_OpenGLViewer.png"><img src="Source/screenshots/showcase_winxp_OpenGLViewer.png" alt="XP passing OpenGL Extensions Viewer 1.1 through 1.5" width="48%"></a>
-  <a href="Source/screenshots/showcase_winxp_3dmark06_test3.png"><img src="Source/screenshots/showcase_winxp_3dmark06_test3.png" alt="3DMark06 Canyon Flight on XP" width="48%"></a>
-</p>
-
 See the [XP build and installation guide](Source/tools/WinGuestTools/XP-BUILD.md)
 and [native DirectX validation](Source/drivers/xp-vbe/DX-PATH-VALIDATION.md).
 
-For Vista and later, Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
+Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
 
-| DirectX Setting (in VM Settings) | DirectX | Vulkan *(always built-in)* | OpenGL *(Mesa Gallium WGL)* | macOS Required |
-|---|---|---|---|---|
-| **Built-in DXMT** *(default)* | **DirectX 8, 9, 10, 11** (Vista–Win11) | **Vulkan 1.4** via LunarG KosmicKrisp *(no MoltenVK)* | **OpenGL 2.1** via hardware Zink over Vulkan *(software fallback: 3.3)* | macOS 26 or 27 |
-| **Optional Apple D3DMetal 4.0 beta 4+** *(bring your own)* | **DirectX 8–11 + DirectX 12** (Win10 22H2 & Win11) | **Vulkan 1.4** via LunarG KosmicKrisp | **OpenGL 4.2** via `OpenGLOn12` (runs on top of DirectX 12) | macOS 27+ |
+| DirectX Setting (in VM Settings) | DirectX | Vulkan *(always built-in)* | OpenGL *(Mesa Gallium WGL)* | OpenGL Legacy |macOS Required |
+|---|---|---|---|---|---|
+| **Built-in DXMT** *(default)* | **DirectX 8, 9, 10, 11** (Vista–Win11) **DirectX 7, 8, 9** (XP) | **Vulkan 1.4** via LunarG KosmicKrisp *(no MoltenVK)* | **OpenGL 2.1** via hardware Zink over Vulkan *(software fallback: 3.3)* | **OpenGL 1.1~1.5** via D3D9 to D3D11 (XPDM Only) | macOS 26 or 27 |
+| **Optional Apple D3DMetal 4.0 beta 4+** *(bring your own)* | **DirectX 8–11 + DirectX 12** (Win10 22H2 & Win11) **DirectX 7, 8, 9** (XP) | **Vulkan 1.4** via LunarG KosmicKrisp | **OpenGL 4.2** via `OpenGLOn12` (runs on top of DirectX 12) | **OpenGL 1.1~1.5** via D3D9 to D3D11 (XPDM Only) | macOS 27+ |
 
 ## Quick Start (3 Easy Steps)
 
@@ -103,9 +102,11 @@ On an Apple M4 Max (`12 vCPU / 24 GB RAM`):
 - **Windows 11 26H2**: Cinebench R23 **`13,725` MT / `1,251` ST**, *Shadow of the Tomb Raider* DX12 **`110–114 FPS`**, *GTA V Enhanced* (`2880×1620` High, DX12) **`114–128 FPS`**, *Black Myth: Wukong* Benchmark (`1080p High`, DX12) **`45 FPS`**, *Final Fantasy XIV* (`1080p High`, built-in DXMT) **`71–75 FPS`**, Unigine Superposition (`1080p Medium`, built-in DXMT) **`162–166 FPS`**.
 - **Windows 7 SP1**: Windows Experience Index **`7.9`**, 3DMark 11 **`P26,379`**, 3DMark Vantage **`P74,211`**, Unigine Heaven **`108.9 FPS`**, and `Z:` shared-folder reads up to **`95.5k IOPS`**.
 
-Earlier Windows XP SP3 x86 runs on an Apple M1 (4 vCPUs, 1 GB RAM) recorded [65,538 in 3DMark03](Source/screenshots/3DMark03_Score_XP.png) at 1384×818 and [8,331 SM2.0 and 8,046 HDR/SM3.0 in 3DMark06](Source/screenshots/3DMark06_Score_XP.png) at 1280×800. The 0.6.0.5 retest checked specific scenes and produced no new overall score.
+On an Apple M1 (`4 vCPU / 1 GB RAM`):
+- **Windows XP SP3**: 3DMark03 **`65,538`** (`1384×818`), 3DMark06 **SM2.0 `8,331`** / **HDR/SM3.0 `8,046`** (`1280×800`), 3DMark2001 SE *Nature* up to **`916 FPS`**, 3DMark2000 **`47.64 FPS`** (live scene), and OpenGL Extensions Viewer **1.1–1.5 Passed** (**`181–237 FPS`**, `1376×818`).
 
-More benchmark settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+Full numbers and settings are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Something crashed or isn't working — what should I do?
 

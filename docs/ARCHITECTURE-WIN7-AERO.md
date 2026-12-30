@@ -43,7 +43,7 @@ macOS Host (pure arm64, zero Rosetta 2)
 
 | Windows Track | Driver Model | Direct3D | Vulkan 1.4 | OpenGL | Notes |
 |---|---|---|---|---|---|
-| **Windows XP SP3 (x86)** | **XPDM 3D** (`vagvbe.sys` + `vagdisp.dll`, `0.6.0.5`) | DirectDraw / D3D7 / D3D8 / D3D9 (SM2.0 & SM3.0/HDR) | — | System ICD (1.1–1.5 tested) | Native system `ddraw`/`d3d8`/`d3d9` → DP2/Triton9 → Neptune ring → DXMT Metal; LBA 2048 sparse FAT32 pre-format; `Setup.exe` & `vag-agent-x86.exe` linked with `YY-Thunks` |
+| **Windows XP SP3 (x86)** | **XPDM 3D** (`vagvbe.sys` + `vagdisp.dll`, `0.6.0.1`) | DirectDraw / D3D7 / D3D8 / D3D9 (SM2.0 & SM3.0/HDR) | — | Software (separate next phase) | Native system `ddraw`/`d3d8`/`d3d9` → DP2/Triton9 → Neptune ring → DXMT Metal; LBA 2048 sparse FAT32 pre-format; `Setup.exe` & `vag-agent-x86.exe` linked with `YY-Thunks` |
 | **Windows Vista SP2 (x64 & x86)** | **WDDM 1.0** (`8.17.1.*`) | D3D8 / 9Ex / 10.0 (+ 10.1 / 11 with Platform Update) | — | Software / GDI | Genuine frosted Aero Glass (`WinSAT 5.9`); VRAM clamped `<= 2 GiB` to prevent WDDM 1.0 WinSAT 4 GiB wrap; `usb-audio` default |
 | **Windows 7 SP1 (x64 & x86)** | **WDDM 1.1** (`1105`, `8.17.1.*`) | D3D8 / 9Ex / 10.0 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Zero-hack Aero Glass (`DxgkDdiRenderKm`, `WinSAT 7.9`); VirtIO-FS (`Z:`) + optional Modern HTTPS TLS 1.2 |
 | **Windows 8.0 / 8.1 (x64 & x86)** | **WDDM 1.2 / 1.3** (`100.6.101.*`) | D3D8 / 9Ex / 10 / 10.1 / 11 | Venus (GDI WSI) | Zink 2.1 / softpipe 3.3 | Native DWM composition, Retina DPI scaling, VirtIO-FS (`Z:`) |
@@ -107,10 +107,10 @@ When `dxgkrnl` creates the desktop primary allocation itself, `pCreateAllocation
 
 ## 7. Windows XP SP3 Native XPDM 3D Graphics Path (`vagvbe.sys` + `vagdisp.dll`)
 
-The XP SP3 x86 package (0.6.0.5, WDK 7.1) keeps the Microsoft graphics runtimes in place. DirectDraw and Direct3D use the XPDM HAL. OpenGL uses the system ICD (`vaggl.dll`) and a private D3D9 backend (`vagd3d9.dll`). Both paths reach the host through the Neptune transport (`xpnpt.sys`). See the [XP build guide](../Source/tools/WinGuestTools/XP-BUILD.md).
+Unlike app-local Direct3D wrapper DLLs, Windows XP SP3 runs a **native XPDM 3D driver** (`0.6.0.1`, WDK `7600.16385.1`, validated at release candidate `rev 0x11448`; see [DX-PATH-VALIDATION.md](../Source/drivers/xp-vbe/DX-PATH-VALIDATION.md)). Unmodified system `ddraw.dll`, `d3dim700.dll`, `d3d8.dll`, and `d3d9.dll` dispatch through `vagdisp.dll` and the `vagvbe.sys` miniport into the shared host Neptune/DXMT Metal backend:
 
 - **Display Driver (`Source/drivers/xp-vbe/vagdisp.c`, `vagdd.c`)**:
-  - Implements DirectDraw and Direct3D 7/8/9 XPDM DDI callbacks, including a `DP2` command-stream parser, fixed-function lighting/TSS, stateblock handling, and a 2D fullscreen flip-chain backing swap (`DD_SURFACE_GLOBAL` row-wise swap with ownership transfer to the old front buffer so independent front/back contents survive repeated flips).
+  - Implements DirectDraw and Direct3D 7/8/9 XPDM DDI callbacks, including a full `DP2` command-stream parser, fixed-function lighting/TSS, stateblock handling, and a 2D fullscreen flip-chain backing swap (`DD_SURFACE_GLOBAL` row-wise swap with ownership transfer to the old front buffer so independent front/back contents survive repeated flips).
   - Advertises `GUID_D3DExtendedCaps.dwFVFCaps = 8` for multi-UV `TEXCOORDINDEX` delivery on D3D7 fixed-function pipelines, and exposes immediate present via legacy `DDCAPS2_FLIPNOVSYNC` in both `DDCORECAPS` and the raw GDI2 `Caps2` bridge (so XP `d3d9.dll` reports `PresentationIntervals = 0x80000001` without warning dialogs or registry overrides).
 - **Shader Translation (`vag_triton_bridge.cpp`, `Source/probes/xp-neptune/triton9/`)**:
   - Bridges kernel-mode XP display driver execution (`VAG_KERNEL_TRITON`) to the shared Triton translator, compiling SM1.x/SM2.0/SM3.0 pixel & vertex shaders (including PS1.1 `TEXBEM`/`TEXBEML` live stage matrices and cube-sampler dimensions) and fixed-function vertex pipelines into SM4 DXBC for the host DXMT backend.
@@ -118,8 +118,10 @@ The XP SP3 x86 package (0.6.0.5, WDK 7.1) keeps the Microsoft graphics runtimes 
   - Transports GPU commands from `vagdisp.dll` through `vagvbe.sys` Neptune IOCTLs onto the host `virgl_render_server` DXMT Metal backend.
   - Uses a **48-entry RT cache pool** (`VAG_NPT_RT_POOL = 47` pooled + 1 active), GPU geometry VB/IB caching, GPU-side `StretchRect`, gated host notifications, and bounded teardown waits.
   - Handles texture/block-compressed/signed-bump uploads (DXT1/3/5, `XRGB`, `L16`, signed `V8U8`/`Q8W8V8U8`, `R32F` cube maps).
-- **Managed textures**. Full D3D9 2D `TEXBLT` uploads copy validated mip levels into destination-owned storage. Partial updates discard stale lower levels. Cube and volume mip chains and automatic mip generation remain outside this path.
-- **Validation**. The [native test log](../Source/drivers/xp-vbe/DX-PATH-VALIDATION.md) covers DxDiag, pixel probes and 3DMark. Revision `0x1144D` passed the managed mip tests (6/6), texture-factor tests (2/2) and OpenGL probes (10/10). Depth bias and some advanced pixel shaders still have known limitations.
+- **Validation & Known Boundaries (`rev 0x11448`, clean isolated XP SP3 COW VM)**:
+  - **DirectDraw / D3D7 / D3D8 / D3D9**: DxDiag DirectDraw 3/3 and Direct3D 7/8/9 rotating cubes passed visually; native `ddrawprobe` 7/7 (unsupported `SRCINVERT` explicitly skipped), `d3d7probe` 2/2, `d3d8probe` 5/5, `sm2probe` full regression (`--bump` 4/4, `--flip` 6/6, `--immediate` 6/6, zero leaks on shutdown).
+  - **Benchmarks**: Cold-launched 3DMark06 Advanced Edition 1.2 without warnings or overrides (SM2/HDR/CPU 2/2 selectable; GT1 Return to Proxycon 67.868 FPS @ 1280×1024); earlier optimization checkpoints recorded SM2.0 GT1/GT2 62.6/48.6 FPS (`rev 0x1141D`) and HDR1/HDR2 96/74 FPS (`rev 0x1142B`). 3DMark2001 SE standard Pixel Shader water and 3DMark2000 Adventure High Detail courtyard render cleanly.
+  - **Limitations**: Hardware OpenGL on XP is a separate next phase (currently software); AGP texture acceleration is not advertised; 3DMark2001 SE Advanced Pixel Shader (PS1.4 BEM/projection) still produces visually incorrect output.
 
 ---
 

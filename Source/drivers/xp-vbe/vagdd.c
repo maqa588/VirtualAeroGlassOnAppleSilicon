@@ -565,7 +565,7 @@ typedef struct {
     ULONG attached, sysDrop, owned, ownedKiB, peakKiB, allocFail;
     ULONG tokens, ctxLive, destroyFail, shaderReleases, liveSurfaces;
 } VAG_DETAIL;
-static VAG_DETAIL g_detail = { 0x1144AUL };
+static VAG_DETAIL g_detail = { 0x1144BUL };
 ULONG g_snapEx[32] = {0};
 ULONG g_ffSkip[8] = {0};
 ULONG g_hudDiag[8] = {0};
@@ -5180,6 +5180,16 @@ static BOOL VagMetalNeedsTssPs(VAG_D3D_CTX *ctx, BOOL hasTex0, BOOL hasTex1, BOO
     if (ctx->tss[0][VAG_TSS_TEXTURETRANSFORMFLAGS] ||
         ctx->tss[1][VAG_TSS_TEXTURETRANSFORMFLAGS] ||
         ctx->tss[2][VAG_TSS_TEXTURETRANSFORMFLAGS]) return TRUE;
+    /* With SELECTARG1 for both RGB and alpha, ARG2 is unused. The
+     * compact texture-only shader is exact for this one-stage case;
+     * avoid a generated TSS variant (e.g. unused SPECULAR) that can
+     * lose an otherwise valid textured alpha-blended quad. */
+    if (hasTex0 && op0 == VAG_D3DTOP_SELECTARG1 &&
+        a10 == VAG_D3DTA_TEXTURE &&
+        ctx->tss[0][VAG_TSS_ALPHAOP] == VAG_D3DTOP_SELECTARG1 &&
+        ctx->tss[0][VAG_TSS_ALPHAARG1] == VAG_D3DTA_TEXTURE &&
+        op1 == VAG_D3DTOP_DISABLE && (tci0 & 7UL) == 0UL)
+        return FALSE;
     if (op0 >= 2UL && op0 != VAG_D3DTOP_DISABLE) {
         if (hasTex0 && (tci0 & 7UL) != 0UL) return TRUE;
         if ((a10 & VAG_D3DTA_SELECTMASK) == VAG_D3DTA_TFACTOR ||

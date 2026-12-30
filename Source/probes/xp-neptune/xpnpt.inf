@@ -8,7 +8,7 @@ Signature="$Windows NT$"
 Class=Display
 ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Vendor%
-DriverVer=12/30/2026,0.6.0.2
+DriverVer=12/30/2026,0.6.0.3
 CatalogFile=xpnpt.cat
 
 [DestinationDirs]

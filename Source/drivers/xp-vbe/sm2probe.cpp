@@ -1172,6 +1172,37 @@ int main(int argc, char **argv)
         printf("[14] FF XYZ/UV XRGB(64,128,255) hr=0x%08lx pixel=(%d,%d,%d) %s\n",
                (unsigned long)hr, r, g, b,
                SUCCEEDED(hr) && r == 64 && g == 128 && b == 255 ? "PASS" : "FAIL");
+        /* One-stage SELECTARG1 texture RGB + alpha ignores ARG2. Test
+         * the native HUD state with an actual translucent ARGB texel. */
+        {
+            IDirect3DTexture9 *argb = NULL;
+            HRESULT ahr = dev->CreateTexture(2, 2, 1, D3DUSAGE_DYNAMIC,
+                                            D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &argb, NULL);
+            if (SUCCEEDED(ahr)) ahr = argb->LockRect(0, &lr, NULL, 0);
+            if (SUCCEEDED(ahr)) {
+                DWORD *row = (DWORD *)((BYTE *)lr.pBits + lr.Pitch);
+                ((DWORD *)lr.pBits)[0] = ((DWORD *)lr.pBits)[1] = row[0] = row[1] = 0x8080C0FFu;
+                ahr = argb->UnlockRect(0);
+            }
+            if (SUCCEEDED(ahr)) ahr = dev->Clear(0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1, 0);
+            if (SUCCEEDED(ahr)) ahr = dev->BeginScene();
+            if (SUCCEEDED(ahr)) {
+                dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR);
+                dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_SPECULAR);
+                dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+                ahr = dev->SetTexture(0, argb);
+                if (SUCCEEDED(ahr)) ahr = dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(XyzUv));
+                dev->EndScene();
+            }
+            sample_bb(dev, 160, 120, &r, &g, &b);
+            printf("[14a] FF texture-only ignored SPECULAR (64,96,128) hr=0x%08lx pixel=(%d,%d,%d) %s\n",
+                   (unsigned long)ahr, r, g, b,
+                   SUCCEEDED(ahr) && r >= 63 && r <= 65 && g >= 95 && g <= 97 && b >= 127 && b <= 129 ? "PASS" : "FAIL");
+            dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_CURRENT);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
+            dev->SetTexture(0, t);
+            if (argb) argb->Release();
+        }
         if (SUCCEEDED(hr)) {
             /* Shift the colored quadrant from x=240 to x=80. */
             D3DMATRIX world = {0};

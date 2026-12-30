@@ -99,7 +99,7 @@ static LRESULT CALLBACK WndProc(HWND h,UINT msg,WPARAM wp,LPARAM lp)
         SetWindowTextW(titleCtl,Good(finalCode)?T(L"Guest Tools update complete",L"客户机工具更新完成"):T(L"Setup did not complete",L"客户机工具未能完成安装"));
         _snwprintf(summary,ARRAYSIZE(summary),L"%ls %ls\r\n%ls %ls\r\n%ls",
             T(L"Display Driver (XPDM 3D):",L"显卡驱动（XPDM 3D）："),
-            noDriver?T(L"Skipped",L"已跳过"):(Good(driverCode)?T(L"0.6.0.2 installed",L"0.6.0.2 已安装"):T(L"Failed",L"安装失败")),
+            noDriver?T(L"Skipped",L"已跳过"):(Good(driverCode)?T(L"0.6.0.3 installed",L"0.6.0.3 已安装"):T(L"Failed",L"安装失败")),
             T(L"Guest Agent:",L"客户机代理："),driverOnly?T(L"Skipped",L"已跳过"):
                 (!Good(driverCode)?T(L"Not run",L"未执行"):(Good(coreCode)?T(L"Updated",L"已更新"):T(L"Failed",L"更新失败"))),
             finalCode==ERROR_SUCCESS_REBOOT_REQUIRED?T(L"Restart Windows to activate the driver.",L"请重启 Windows 以启用显卡驱动。"):

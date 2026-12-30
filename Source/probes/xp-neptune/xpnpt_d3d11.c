@@ -1480,7 +1480,7 @@ BOOL npt11_flush(NPT11_CLIENT *c)
 
 BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
                           ULONG w_px, ULONG h_px, unsigned char *out_bgra,
-                          ULONG *out_pitch)
+                          ULONG *out_pitch, BOOL defer_unmap)
 {
     NPT_CMD_MAP map_cmd;
     NPT_MAP_REPLY map_rep;
@@ -1534,6 +1534,19 @@ BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
     unmap_cmd.context_id = c->ctx_obj_id;
     unmap_cmd.resource_id = stg_tex_id;
     unmap_cmd.shmem_res_id = c->read_res_id;
+    /* A successful Present has copied the read-only mapping to private
+     * guest memory. The paired UNMAP performs no SHM writeback; host
+     * resource ordering is preserved by the FIFO. Next MAP/Copy and
+     * release are ordered behind it, and npt11_close drains the ring.
+     * Retain synchronous UNMAP for explicit readback and failure cleanup. */
+    if (defer_unmap) {
+        if (!c->ring_created || (*c->status & NPT_RING_STATUS_FATAL_BIT)) return FALSE;
+        unmap_cmd.header.cmd_flags = 0;
+        if (!ring_reserve(c, sizeof(unmap_cmd)) ||
+            !ring_write(c, &unmap_cmd, sizeof(unmap_cmd))) return FALSE;
+        ring_maybe_publish(c);
+        return (*c->status & NPT_RING_STATUS_FATAL_BIT) == 0;
+    }
     return ring_sync(c, &unmap_cmd, sizeof(unmap_cmd), &unmap_rep, sizeof(unmap_rep));
 }
 

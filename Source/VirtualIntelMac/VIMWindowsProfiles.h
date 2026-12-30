@@ -1091,10 +1091,15 @@ static inline BOOL VIMWindowsDefaultAutoDisplayScalingEnabled(NSString * _Nullab
 }
 
 /// Out-of-the-box default `DisplayRefreshRate` for Windows guests:
-/// - `< 8102` (XP / Vista / Win7): `"60"` (matches VBE 60 Hz & Win7 DWM pacing)
+/// - XP x86 Neptune: `"auto"` (nominal host refresh); other pre-WDDM: `"60"`
+/// - Vista / Win7: `"60"` (matches Win7 DWM pacing)
 /// - `>= 8102` (Win8.0 / Win8.1 / Win10 / Win11+): `"auto"` (tracks host ProMotion)
 static inline NSString *VIMWindowsDefaultDisplayRefreshRate(NSString * _Nullable guest, NSDictionary * _Nullable config) {
-    return VIMWindowsCapabilitiesForConfiguration(guest, config).hasInboxXHCI ? @"auto" : @"60";
+    VIMWindowsCapabilities caps = VIMWindowsCapabilitiesForConfiguration(guest, config);
+    if (!caps.is64Bit && caps.version.major == 5 && caps.version.minor == 1 &&
+        caps.version.build == 2600 && [VIMWindowsGPUModel(guest,config) isEqual:@"neptune"])
+        return @"auto";
+    return caps.hasInboxXHCI ? @"auto" : @"60";
 }
 
 /// Canonical `DisplayScalingFilter = "auto"` resolution for Windows guests:

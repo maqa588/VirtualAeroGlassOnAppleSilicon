@@ -66,6 +66,7 @@ typedef struct VIMDisplay {
     void (*metal_release)(void *);
     uint32_t metal_x, metal_y, metal_w, metal_h;
     uint32_t req_width, req_height, req_scale, req_refresh_mhz;
+    bool xp_refresh_host_only;
 #ifdef CONFIG_OPENGL
     EGLDisplay egl_dpy;
     EGLConfig egl_cfg;
@@ -342,7 +343,7 @@ static void vim_read(void *opaque)
                 s->active_interval_ns = 1000000000000ULL / s->req_refresh_mhz;
                 vim_apply_refresh_interval(s, vim_target_refresh_ns(s,
                     qemu_clock_get_ns(QEMU_CLOCK_REALTIME)));
-                if (qemu_console_ui_info_supported(s->dcl.con)) {
+                if (!s->xp_refresh_host_only && qemu_console_ui_info_supported(s->dcl.con)) {
                     uint32_t w = s->req_width;
                     uint32_t h = s->req_height;
                     if ((!w || !h) && s->metal_handle && s->metal_w && s->metal_h) {
@@ -937,6 +938,14 @@ void vim_display_init(void)
         return;
     }
     VIMDisplay *s = g_new0(VIMDisplay, 1);
+    /* Legacy XP handles mode/rate metadata through its separate guest
+     * display agent. A refresh request changes only the host publisher
+     * interval; never reannounce VirtIO UI-info (config interrupt). */
+    const char *xp_refresh_marker = getenv("VIM_DISPLAY_XP_REFRESH_ONLY_MARKER");
+    if (xp_refresh_marker && *xp_refresh_marker &&
+        g_file_set_contents(xp_refresh_marker, "1\n", 2, NULL)) {
+        s->xp_refresh_host_only = true;
+    }
     s->timing = g_strcmp0(getenv("VIM_DISPLAY_TIMING"), "1") == 0;
     s->event_driven = g_strcmp0(getenv("VIM_DISPLAY_EVENT_DRIVEN"), "1") == 0;
     s->idle_throttle = g_strcmp0(getenv("VIM_DISPLAY_IDLE_THROTTLE"), "0") != 0;

@@ -3,6 +3,8 @@
 #include <winddi.h>
 #include <ntddvdeo.h>
 #include "vagcursor.h"
+#include "vagdisplaymode.h"
+#define IOCTL_VIDEO_VAGVBE_SET_CUSTOM_MODE CTL_CODE(FILE_DEVICE_VIDEO, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define VAG_TAG 'DgaV'
 #define VAG_MAX_MODES 40
@@ -395,13 +397,28 @@ static BOOL APIENTRY AssertMode(DHPDEV handle, BOOL enable)
 static ULONG APIENTRY VagEscape(SURFOBJ *surface, ULONG escape, ULONG inBytes, PVOID in,
                                 ULONG outBytes, PVOID out)
 {
-    UNREFERENCED_PARAMETER(surface);
     if (escape == QUERYESCSUPPORT) {
         if (in && inBytes >= sizeof(ULONG)) {
             ULONG code = *(ULONG *)in;
-            if (code == OPENGL_GETINFO || code == OPENGL_CMD) return 1;
+            if (code == OPENGL_GETINFO || code == OPENGL_CMD || code == VAG_ESCAPE_CUSTOM_MODE || code == VAG_ESCAPE_CUSTOM_MODE_REFRESH) return 1;
         }
         return 0;
+    }
+    if (escape == VAG_ESCAPE_CUSTOM_MODE || escape == VAG_ESCAPE_CUSTOM_MODE_REFRESH) {
+        VAG_PDEV *pdev;
+        VAG_DISPLAY_MODE_REQUEST_EX req;
+        ULONG expected = (escape == VAG_ESCAPE_CUSTOM_MODE_REFRESH) ? sizeof(req) : sizeof(VAG_DISPLAY_MODE_REQUEST);
+        if (!surface || !surface->dhpdev || !in || inBytes != expected) return 0;
+        pdev = (VAG_PDEV *)surface->dhpdev;
+        ClearMemory(&req, sizeof(req));
+        req.RefreshHz = 60;
+        CopyBytes(&req, in, expected);
+        if (req.Width < 640 || req.Width > 4096 || req.Height < 480 ||
+            req.Height > 2160 || (req.BitsPerPel != 16 && req.BitsPerPel != 32) ||
+            req.RefreshHz < 24 || req.RefreshHz > 240)
+            return 0;
+        return VideoIo(pdev->miniport, IOCTL_VIDEO_VAGVBE_SET_CUSTOM_MODE,
+                       &req, sizeof(req), NULL, 0) ? 1 : 0;
     }
     if (escape == OPENGL_GETINFO) {
         if (in && inBytes >= sizeof(ULONG) && *(ULONG *)in == OPENGL_GETINFO_DRVNAME &&

@@ -61,6 +61,39 @@
 #ifndef GL_GENERATE_MIPMAP
 #define GL_GENERATE_MIPMAP                0x8191
 #endif
+#ifndef GL_MAX_3D_TEXTURE_SIZE
+#define GL_MAX_3D_TEXTURE_SIZE            0x8073
+#endif
+#ifndef GL_MAX_CUBE_MAP_TEXTURE_SIZE
+#define GL_MAX_CUBE_MAP_TEXTURE_SIZE      0x851C
+#endif
+#ifndef GL_MAX_ELEMENTS_VERTICES
+#define GL_MAX_ELEMENTS_VERTICES          0x80E8
+#endif
+#ifndef GL_MAX_ELEMENTS_INDICES
+#define GL_MAX_ELEMENTS_INDICES           0x80E9
+#endif
+#ifndef GL_SMOOTH_POINT_SIZE_RANGE
+#define GL_SMOOTH_POINT_SIZE_RANGE        0x0B12
+#endif
+#ifndef GL_SMOOTH_LINE_WIDTH_RANGE
+#define GL_SMOOTH_LINE_WIDTH_RANGE        0x0B22
+#endif
+#ifndef GL_ALIASED_POINT_SIZE_RANGE
+#define GL_ALIASED_POINT_SIZE_RANGE       0x846D
+#endif
+#ifndef GL_ALIASED_LINE_WIDTH_RANGE
+#define GL_ALIASED_LINE_WIDTH_RANGE       0x846E
+#endif
+#ifndef GL_TEXTURE_BINDING_2D
+#define GL_TEXTURE_BINDING_2D             0x8069
+#endif
+#ifndef GL_CURRENT_TEXTURE_COORDS
+#define GL_CURRENT_TEXTURE_COORDS         0x0B03
+#endif
+#ifndef GL_ACTIVE_TEXTURE_ARB
+#define GL_ACTIVE_TEXTURE_ARB             0x84E0
+#endif
 
 static HMODULE g_hGLMod = NULL;
 static HMODULE g_hD3D9Mod = NULL;
@@ -223,13 +256,21 @@ struct XpGLVertex {
 #define XPGL_FVF (D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | D3DFVF_TEX2)
 
 /* ---- Textures ---- */
+/* 4096 maximum dimension gives 13 levels including level zero. */
+#define XPGL_MAX_MIPS 13u
+struct XpGLTexLevel {
+    UINT width, height;
+    GLint internalFormat;
+    BYTE *pixels; /* converted BGRA8 (D3DFMT_A8R8G8B8) */
+    RECT dirtyRect;
+    bool dirty;
+};
 struct XpGLTexture {
     GLuint id;
-    UINT width, height;
     GLint minFilter, magFilter, wrapS, wrapT;
-    BYTE *pixels; /* RGBA8 -> BGRA8 (D3DFMT_A8R8G8B8) */
+    XpGLTexLevel image[XPGL_MAX_MIPS];
     IDirect3DTexture9 *tex9;
-    bool dirty;
+    UINT gpuWidth, gpuHeight, gpuLevels;
     XpGLTexture *next;
 };
 
@@ -384,9 +425,28 @@ struct XpGLContext {
     GLenum recordingMode;
     GLuint listBase;
     XpGLDisplayList *recPtr;
+
+    XpGLContext *nextCtx;   /* process-wide live context list */
 };
 
-static XpGLContext *g_curCtx = NULL;
+/* The current context is thread-local: wglMakeCurrent only affects the
+ * calling thread, and ICD entry points may be called from worker threads. */
+static DWORD g_ctxTlsIndex = TLS_OUT_OF_INDEXES;
+static XpGLContext *g_ctxFallback = NULL;
+static XpGLContext **cur_ctx_slot(void) {
+    if (g_ctxTlsIndex != TLS_OUT_OF_INDEXES) {
+        XpGLContext **slot = (XpGLContext **)TlsGetValue(g_ctxTlsIndex);
+        if (!slot) {
+            slot = (XpGLContext **)calloc(1, sizeof(XpGLContext *));
+            if (slot) TlsSetValue(g_ctxTlsIndex, slot);
+            else return &g_ctxFallback;
+        }
+        return slot;
+    }
+    return &g_ctxFallback;
+}
+#define g_curCtx (*cur_ctx_slot())
+static XpGLContext *g_ctxList = NULL;
 static int g_curPixelFormat = 1;
 
 static XpGLTexture *find_tex(XpGLContext *c, GLuint id) {
@@ -413,6 +473,58 @@ static XpGLTexture *get_or_create_tex(XpGLContext *c, GLuint id) {
     c->texHash[id & 1023u] = t;
     if (id >= c->nextTexId) c->nextTexId = id + 1;
     return t;
+}
+
+static void gl_error(XpGLContext *c, GLenum error) {
+    if (c && c->lastError == GL_NO_ERROR) c->lastError = error;
+}
+
+static void tex_dirty_rect(XpGLTexLevel &l, LONG x, LONG y, LONG w, LONG h) {
+    RECT r = { x, y, x + w, y + h };
+    if (!l.dirty) l.dirtyRect = r;
+    else {
+        if (r.left < l.dirtyRect.left) l.dirtyRect.left = r.left;
+        if (r.top < l.dirtyRect.top) l.dirtyRect.top = r.top;
+        if (r.right > l.dirtyRect.right) l.dirtyRect.right = r.right;
+        if (r.bottom > l.dirtyRect.bottom) l.dirtyRect.bottom = r.bottom;
+    }
+    l.dirty = true;
+}
+
+static void invalidate_tex_bindings(XpGLContext *c, XpGLTexture *t) {
+    for (UINT u = 0; u < XPGL_MAX_TEX_UNITS; ++u) {
+        if (c->boundTex[u] == t->id || (t->tex9 && c->sentTex9[u] == t->tex9)) {
+            c->sentTexInit[u] = false;
+            c->sentTex9[u] = NULL;
+        }
+    }
+    c->texDirty = true;
+}
+
+static void release_tex_gpu(XpGLContext *c, XpGLTexture *t) {
+    invalidate_tex_bindings(c, t);
+    if (t->tex9) t->tex9->Release();
+    t->tex9 = NULL;
+    t->gpuWidth = t->gpuHeight = t->gpuLevels = 0;
+}
+
+static void free_tex_images(XpGLTexture *t) {
+    for (UINT i=0; i<XPGL_MAX_MIPS; ++i) free(t->image[i].pixels);
+}
+
+/* D3D allocates a contiguous chain. Keep explicitly defined GL levels and
+ * use every dimension-compatible level from zero. For missing levels keep
+ * the existing fallback using the contiguous subset; do not invent mip contents. */
+static UINT tex_contiguous_levels(const XpGLTexture *t) {
+    UINT w=t->image[0].width, h=t->image[0].height;
+    if (!w || !h || !t->image[0].pixels) return 0;
+    UINT n=1;
+    while (n < XPGL_MAX_MIPS && (w > 1 || h > 1)) {
+        w=w>1?w>>1:1; h=h>1?h>>1:1;
+        if (!t->image[n].pixels || t->image[n].width != w || t->image[n].height != h) break;
+        ++n;
+    }
+    return n;
 }
 
 static XpGLBuffer *find_buf(XpGLContext *c, GLuint id) {
@@ -504,7 +616,7 @@ static void sync_texture(XpGLContext *c, UINT unit) {
         return;
     }
     XpGLTexture *t = find_tex(c, c->boundTex[unit]);
-    if (!t || !t->pixels) {
+    if (!t || !t->image[0].pixels) {
         if (!c->sentTexInit[unit] || c->sentTexEnabled[unit] || c->sentTex9[unit] != NULL) {
             c->dev9->SetTexture(unit, NULL);
             c->dev9->SetTextureStageState(unit, D3DTSS_COLOROP, D3DTOP_DISABLE);
@@ -515,19 +627,32 @@ static void sync_texture(XpGLContext *c, UINT unit) {
         }
         return;
     }
+    UINT levels=tex_contiguous_levels(t);
+    if (!levels) return;
+    UINT w=t->image[0].width, h=t->image[0].height;
+    if (t->tex9 && (t->gpuWidth!=w || t->gpuHeight!=h || t->gpuLevels!=levels))
+        release_tex_gpu(c,t);
     if (!t->tex9) {
-        if (FAILED(c->dev9->CreateTexture(t->width, t->height, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t->tex9, NULL)) || !t->tex9)
-            return;
-        t->dirty = true;
+        if (FAILED(c->dev9->CreateTexture(w,h,levels,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&t->tex9,NULL)) || !t->tex9) {
+            gl_error(c,GL_OUT_OF_MEMORY); return;
+        }
+        t->gpuWidth=w; t->gpuHeight=h; t->gpuLevels=levels;
+        for (UINT i=0;i<levels;++i) {
+            XpGLTexLevel &l=t->image[i];
+            tex_dirty_rect(l,0,0,l.width,l.height);
+        }
     }
-    if (t->dirty) {
-        D3DLOCKED_RECT lr;
-        if (SUCCEEDED(t->tex9->LockRect(0, &lr, NULL, 0))) {
-            UINT rowBytes = t->width * 4;
-            for (UINT y = 0; y < t->height; ++y)
-                memcpy((BYTE *)lr.pBits + y * lr.Pitch, t->pixels + y * rowBytes, rowBytes);
-            t->tex9->UnlockRect(0);
-            t->dirty = false;
+    for (UINT i=0;i<levels;++i) {
+        XpGLTexLevel &l=t->image[i];
+        if (!l.dirty) continue;
+        RECT r=l.dirtyRect; D3DLOCKED_RECT lr={};
+        if (SUCCEEDED(t->tex9->LockRect(i,&lr,&r,0))) {
+            UINT rowBytes=(UINT)(r.right-r.left)*4, pitch=l.width*4;
+            const BYTE *src=l.pixels+(size_t)r.top*pitch+(size_t)r.left*4;
+            for (LONG y=r.top;y<r.bottom;++y) {
+                memcpy((BYTE *)lr.pBits+(y-r.top)*lr.Pitch,src+(y-r.top)*pitch,rowBytes);
+            }
+            if (SUCCEEDED(t->tex9->UnlockRect(i))) l.dirty=false;
         }
     }
     if (!c->sentTexInit[unit] || c->sentTex9[unit] != t->tex9) {
@@ -805,11 +930,13 @@ static void init_context_defaults(XpGLContext *c) {
 extern "C" {
 
 int WINAPI wglChoosePixelFormat(HDC, CONST PIXELFORMATDESCRIPTOR *ppfd) {
-    (void)ppfd;
-    return 1;
+    return ppfd ? 1 : 0;
 }
 
 int WINAPI wglDescribePixelFormat(HDC, int iPixelFormat, UINT nBytes, LPPIXELFORMATDESCRIPTOR ppfd) {
+    /* Only one format exists. Returning 1 for every index makes enumeration
+     * loops (for (i = 1; DescribePixelFormat(...); ++i)) run forever. */
+    if (iPixelFormat != 1) return 0;
     if (ppfd && nBytes >= sizeof(PIXELFORMATDESCRIPTOR)) {
         memset(ppfd, 0, sizeof(*ppfd));
         ppfd->nSize = sizeof(*ppfd);
@@ -829,12 +956,22 @@ int WINAPI wglDescribePixelFormat(HDC, int iPixelFormat, UINT nBytes, LPPIXELFOR
         ppfd->cStencilBits = 8;
         ppfd->iLayerType = PFD_MAIN_PLANE;
     }
-    (void)iPixelFormat;
     return 1;
 }
 
 int WINAPI wglGetPixelFormat(HDC) { return g_curPixelFormat; }
-BOOL WINAPI wglSetPixelFormat(HDC, int iPF, CONST PIXELFORMATDESCRIPTOR *) { g_curPixelFormat = iPF ? iPF : 1; return TRUE; }
+BOOL WINAPI wglSetPixelFormat(HDC, int iPF, CONST PIXELFORMATDESCRIPTOR *) {
+#ifdef VAG_GL_ICD
+    /* System opengl32.dll validates the index against its own format table. */
+    if (iPF < 1) return FALSE;
+    g_curPixelFormat = iPF;
+    return TRUE;
+#else
+    if (iPF != 1) return FALSE;
+    g_curPixelFormat = 1;
+    return TRUE;
+#endif
+}
 
 HGLRC WINAPI wglCreateContext(HDC hdc) {
     HMODULE h9 = load_local_d3d9();
@@ -870,17 +1007,40 @@ HGLRC WINAPI wglCreateContext(HDC hdc) {
         hr = d3d9->CreateDevice(0, D3DDEVTYPE_HAL, hwnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev9);
     }
     if (FAILED(hr) || !dev9) {
-        traceGL("wglCreateContext CreateDevice %ux%u FAIL hr=0x%08lx\n", w, h, (unsigned long)hr);
+        /* The XP Neptune transport exposes a single context per process.
+         * Reuse the live device for additional WGL contexts instead of
+         * failing creation, which breaks multi-context applications. */
+        XpGLContext *donor = NULL;
+        for (XpGLContext *p = g_ctxList; p; p = p->nextCtx) {
+            if (p->dev9 && p->d3d9) { donor = p; break; }
+        }
+        if (donor) {
+            traceGL("wglCreateContext CreateDevice %ux%u FAIL hr=0x%08lx; sharing live device %ux%u\n",
+                    w, h, (unsigned long)hr, donor->width, donor->height);
+            d3d9->Release();
+            d3d9 = donor->d3d9; d3d9->AddRef();
+            dev9 = donor->dev9; dev9->AddRef();
+            w = donor->width; h = donor->height;
+        } else {
+            traceGL("wglCreateContext CreateDevice %ux%u FAIL hr=0x%08lx\n", w, h, (unsigned long)hr);
+            d3d9->Release();
+            return NULL;
+        }
+    }
+    XpGLContext *c = (XpGLContext *)calloc(1, sizeof(XpGLContext));
+    if (!c) {
+        if (dev9) dev9->Release();
         d3d9->Release();
         return NULL;
     }
-    XpGLContext *c = (XpGLContext *)calloc(1, sizeof(XpGLContext));
     c->hdc = hdc; c->hwnd = hwnd; c->width = w; c->height = h;
     c->d3d9 = d3d9; c->dev9 = dev9;
     c->vpW = (GLint)w; c->vpH = (GLint)h;
     c->scW = (GLint)w; c->scH = (GLint)h;
     init_context_defaults(c);
     sync_viewport(c);
+    c->nextCtx = g_ctxList;
+    g_ctxList = c;
     traceGL("wglCreateContext %ux%u -> OK (Neptune d3d9.dll)\n", w, h);
     return (HGLRC)c;
 }
@@ -902,10 +1062,17 @@ BOOL WINAPI wglDeleteContext(HGLRC hglrc) {
     XpGLContext *c = (XpGLContext *)hglrc;
     if (!c) return FALSE;
     if (g_curCtx == c) g_curCtx = NULL;
+    {
+        XpGLContext **pp = &g_ctxList;
+        while (*pp) {
+            if (*pp == c) { *pp = c->nextCtx; break; }
+            pp = &(*pp)->nextCtx;
+        }
+    }
     for (XpGLTexture *t = c->texList; t; ) {
         XpGLTexture *nx = t->next;
         if (t->tex9) t->tex9->Release();
-        free(t->pixels); free(t); t = nx;
+        free_tex_images(t); free(t); t = nx;
     }
     for (XpGLBuffer *b = c->bufList; b; ) {
         XpGLBuffer *nx = b->next;
@@ -927,10 +1094,28 @@ BOOL WINAPI wglDeleteContext(HGLRC hglrc) {
 }
 
 BOOL WINAPI wglMakeCurrent(HDC hdc, HGLRC hglrc) {
-    if (!hglrc) { g_curCtx = NULL; return TRUE; }
     XpGLContext *c = (XpGLContext *)hglrc;
+    XpGLContext *old = g_curCtx;
+    if (!hglrc) { g_curCtx = NULL; return TRUE; }
+    if (old && old != c && old->dev9 && c->dev9 == old->dev9) {
+        flush_tri_batch(old);
+        if (old->inScene) { old->dev9->EndScene(); old->inScene = false; }
+    }
     c->hdc = hdc;
     c->hwnd = WindowFromDC(hdc);
+    if (old != c) {
+        /* Contexts may share one D3D device; re-sync all device state. */
+        c->statesDirty = true;
+        c->mtxDirty = true;
+        c->texDirty = true;
+        c->fvfSet = false;
+        for (UINT u = 0; u < XPGL_MAX_TEX_UNITS; ++u) {
+            c->sentTexInit[u] = false;
+            c->sentTex9[u] = NULL;
+            c->sentTexEnabled[u] = false;
+        }
+        if (c->dev9) sync_viewport(c);
+    }
     g_curCtx = c;
     return TRUE;
 }
@@ -1125,6 +1310,12 @@ static void APIENTRY xp_glBlendEquation(GLenum) {}
 static void APIENTRY xp_glBlendFuncSeparate(GLenum srgb, GLenum drgb, GLenum, GLenum) { glBlendFunc(srgb, drgb); }
 static BOOL WINAPI xp_wglSwapIntervalEXT(int interval) { if (g_curCtx) g_curCtx->swapInterval = interval; return TRUE; }
 static int WINAPI xp_wglGetSwapIntervalEXT(void) { return g_curCtx ? g_curCtx->swapInterval : 0; }
+static const char * WINAPI xp_wglGetExtensionsStringARB(HDC) {
+    return "WGL_ARB_extensions_string WGL_EXT_swap_control";
+}
+static const char * WINAPI xp_wglGetExtensionsStringEXT(void) {
+    return "WGL_ARB_extensions_string WGL_EXT_swap_control";
+}
 
 PROC WINAPI wglGetProcAddress(LPCSTR name) {
     if (!name) return NULL;
@@ -1163,6 +1354,8 @@ PROC WINAPI wglGetProcAddress(LPCSTR name) {
     if (!strcmp(name, "glBlendFuncSeparate") || !strcmp(name, "glBlendFuncSeparateEXT")) return (PROC)xp_glBlendFuncSeparate;
     if (!strcmp(name, "wglSwapIntervalEXT")) return (PROC)xp_wglSwapIntervalEXT;
     if (!strcmp(name, "wglGetSwapIntervalEXT")) return (PROC)xp_wglGetSwapIntervalEXT;
+    if (!strcmp(name, "wglGetExtensionsStringARB")) return (PROC)xp_wglGetExtensionsStringARB;
+    if (!strcmp(name, "wglGetExtensionsStringEXT")) return (PROC)xp_wglGetExtensionsStringEXT;
     traceGL("wglGetProcAddress MISS: %s\n", name);
     return NULL;
 }
@@ -1484,7 +1677,8 @@ void APIENTRY glGenTextures(GLsizei n, GLuint *textures) {
     }
 }
 void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
-    if (!g_curCtx || !textures) return;
+    if (!g_curCtx || !textures || n <= 0) return;
+    flush_tri_batch(g_curCtx);
     for (GLsizei i = 0; i < n; ++i) {
         if (g_curCtx->texHash[textures[i] & 1023u] && g_curCtx->texHash[textures[i] & 1023u]->id == textures[i])
             g_curCtx->texHash[textures[i] & 1023u] = NULL;
@@ -1492,10 +1686,10 @@ void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
         while (*pp) {
             if ((*pp)->id == textures[i]) {
                 XpGLTexture *d = *pp; *pp = d->next;
+                release_tex_gpu(g_curCtx,d);
                 for (UINT u = 0; u < XPGL_MAX_TEX_UNITS; ++u)
-                    if (g_curCtx->sentTex9[u] == d->tex9) g_curCtx->sentTex9[u] = NULL;
-                if (d->tex9) d->tex9->Release();
-                free(d->pixels); free(d); break;
+                    if (g_curCtx->boundTex[u] == d->id) g_curCtx->boundTex[u] = 0;
+                free_tex_images(d); free(d); break;
             }
             pp = &(*pp)->next;
         }
@@ -1510,7 +1704,7 @@ void APIENTRY glBindTexture(GLenum target, GLuint texture) {
 }
 GLboolean APIENTRY glIsTexture(GLuint id) { return (g_curCtx && find_tex(g_curCtx, id)) ? GL_TRUE : GL_FALSE; }
 
-static void unpack_to_bgra(BYTE *dst, UINT w, UINT h, GLenum format, const BYTE *src, UINT align, UINT rowLen, UINT skipRows, UINT skipPixels) {
+static void unpack_to_bgra(BYTE *dst, UINT dstPitch, UINT w, UINT h, GLenum format, const BYTE *src, UINT align, UINT rowLen, UINT skipRows, UINT skipPixels) {
     UINT comps = 4;
     if (format == GL_RGB || format == GL_BGR_EXT) comps = 3;
     else if (format == GL_LUMINANCE_ALPHA) comps = 2;
@@ -1521,7 +1715,7 @@ static void unpack_to_bgra(BYTE *dst, UINT w, UINT h, GLenum format, const BYTE 
     const BYTE *base = src + (size_t)skipRows * stride + (size_t)skipPixels * comps;
     for (UINT y = 0; y < h; ++y) {
         const BYTE *sr = base + y * stride;
-        DWORD *dr = (DWORD *)(dst + y * w * 4);
+        DWORD *dr = (DWORD *)(dst + y * dstPitch);
         for (UINT x = 0; x < w; ++x) {
             BYTE r = 255, g = 255, b = 255, a = 255;
             const BYTE *p = sr + x * comps;
@@ -1537,57 +1731,82 @@ static void unpack_to_bgra(BYTE *dst, UINT w, UINT h, GLenum format, const BYTE 
     }
 }
 
-void APIENTRY glTexImage2D(GLenum target, GLint level, GLint intFmt, GLsizei width, GLsizei height, GLint, GLenum format, GLenum type, const GLvoid *pixels) {
-    if (g_cntTex < 12) {
-        traceGL("glTexImage2D lvl=%d intFmt=0x%x %dx%d fmt=0x%x type=0x%x pix=%d\n",
-                level, intFmt, width, height, format, type, pixels ? 1 : 0);
+static UINT gl_upload_components(GLenum format) {
+    switch(format) {
+    case GL_RGBA: case GL_BGRA_EXT: return 4;
+    case GL_RGB: case GL_BGR_EXT: return 3;
+    case GL_LUMINANCE_ALPHA: return 2;
+    case GL_LUMINANCE: case GL_ALPHA: case GL_INTENSITY: return 1;
+    default: return 0;
     }
-    ++g_cntTex;
-    if (!g_curCtx || target != GL_TEXTURE_2D || level != 0 || width <= 0 || height <= 0) return;
-    UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    XpGLTexture *t = get_or_create_tex(g_curCtx, g_curCtx->boundTex[u]);
-    if (!t) return;
-    if (t->tex9 && (t->width != (UINT)width || t->height != (UINT)height)) { t->tex9->Release(); t->tex9 = NULL; }
-    t->width = (UINT)width; t->height = (UINT)height;
-    free(t->pixels);
-    t->pixels = (BYTE *)calloc((size_t)width * height * 4, 1);
-    if (t->pixels && pixels) unpack_to_bgra(t->pixels, (UINT)width, (UINT)height, format, (const BYTE *)pixels,
-                                            (UINT)g_curCtx->unpackAlign, (UINT)g_curCtx->unpackRowLen,
-                                            (UINT)g_curCtx->unpackSkipRows, (UINT)g_curCtx->unpackSkipPixels);
-    t->dirty = true;
-    g_curCtx->texDirty = true;
 }
 
-void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei width, GLsizei height, GLenum format, GLenum, const GLvoid *pixels) {
-    if (!g_curCtx || target != GL_TEXTURE_2D || level != 0 || !pixels || width <= 0 || height <= 0) return;
-    UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    XpGLTexture *t = get_or_create_tex(g_curCtx, g_curCtx->boundTex[u]);
-    if (!t || !t->pixels) return;
-    BYTE *tmp = (BYTE *)malloc((size_t)width * height * 4);
-    if (!tmp) return;
-    unpack_to_bgra(tmp, (UINT)width, (UINT)height, format, (const BYTE *)pixels,
-                   (UINT)g_curCtx->unpackAlign, (UINT)g_curCtx->unpackRowLen,
-                   (UINT)g_curCtx->unpackSkipRows, (UINT)g_curCtx->unpackSkipPixels);
-    for (GLsizei y = 0; y < height && (UINT)(yoff + y) < t->height; ++y) {
-        UINT copyW = ((UINT)(xoff + width) <= t->width) ? (UINT)width : (t->width - (UINT)xoff);
-        memcpy(t->pixels + ((UINT)(yoff + y) * t->width + (UINT)xoff) * 4, tmp + y * width * 4, copyW * 4);
-    }
-    free(tmp);
-    t->dirty = true;
-    g_curCtx->texDirty = true;
+/* Validate integer calculations before unpacking user rows/offsets. */
+static bool gl_upload_valid(XpGLContext *c, UINT w, UINT h, GLenum format, GLenum type) {
+    UINT comps=gl_upload_components(format);
+    if (!comps || type!=GL_UNSIGNED_BYTE) { gl_error(c,GL_INVALID_ENUM); return false; }
+    if (!w || !h) return true;
+    UINT row=c->unpackRowLen?(UINT)c->unpackRowLen:w;
+    const UINT max=0x7fffffffu;
+    UINT a=(UINT)c->unpackAlign;
+    if (!a || row>(max-(a-1))/comps) { gl_error(c,GL_INVALID_VALUE); return false; }
+    UINT pitch=(row*comps+a-1)&~(a-1);
+    UINT skipRows=(UINT)c->unpackSkipRows, skipPixels=(UINT)c->unpackSkipPixels;
+    if (!pitch || skipRows>max/pitch || h-1>(max-skipRows*pitch)/pitch ||
+        skipPixels>max/comps || w>(max-skipPixels*comps)/comps ||
+        (skipRows+h-1)*pitch>max-(skipPixels+w)*comps) { gl_error(c,GL_INVALID_VALUE); return false; }
+    return true;
+}
+
+void APIENTRY glTexImage2D(GLenum target, GLint level, GLint intFmt, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels) {
+    if (g_cntTex < 24) traceGL("glTexImage2D lvl=%d intFmt=0x%x %dx%d fmt=0x%x type=0x%x pix=%d\n",level,intFmt,width,height,format,type,pixels?1:0);
+    ++g_cntTex;
+    XpGLContext *c=g_curCtx;
+    if (!c) return;
+    if (target!=GL_TEXTURE_2D) { gl_error(c,GL_INVALID_ENUM);return; }
+    if (level<0 || (UINT)level>=XPGL_MAX_MIPS || width<0 || height<0 || width>4096 || height>4096 || border!=0) {gl_error(c,GL_INVALID_VALUE);return;}
+    if (!gl_upload_valid(c,width,height,format,type)) return;
+    UINT u=(c->activeTexUnit>=GL_TEXTURE0_ARB&&c->activeTexUnit<GL_TEXTURE0_ARB+XPGL_MAX_TEX_UNITS)?c->activeTexUnit-GL_TEXTURE0_ARB:0;
+    XpGLTexture *t=get_or_create_tex(c,c->boundTex[u]);if(!t)return;
+    BYTE *data=NULL; if(width&&height){data=(BYTE *)calloc((size_t)width*height*4,1);if(!data){gl_error(c,GL_OUT_OF_MEMORY);return;}}
+    if(data&&pixels)unpack_to_bgra(data,width*4,width,height,format,(const BYTE *)pixels,c->unpackAlign,c->unpackRowLen,c->unpackSkipRows,c->unpackSkipPixels);
+    /* All earlier queued draws see the old image and sampler definition. */
+    flush_tri_batch(c);
+    XpGLTexLevel &l=t->image[level];free(l.pixels);memset(&l,0,sizeof(l));
+    l.width=width;l.height=height;l.internalFormat=intFmt;l.pixels=data;
+    if(data)tex_dirty_rect(l,0,0,width,height);
+    c->texDirty=true;
+}
+
+void APIENTRY glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *pixels) {
+    XpGLContext *c=g_curCtx;if(!c)return;
+    if(target!=GL_TEXTURE_2D){gl_error(c,GL_INVALID_ENUM);return;}
+    if(level<0||(UINT)level>=XPGL_MAX_MIPS||xoff<0||yoff<0||width<0||height<0){gl_error(c,GL_INVALID_VALUE);return;}
+    if(!gl_upload_valid(c,width,height,format,type))return;
+    UINT u=(c->activeTexUnit>=GL_TEXTURE0_ARB&&c->activeTexUnit<GL_TEXTURE0_ARB+XPGL_MAX_TEX_UNITS)?c->activeTexUnit-GL_TEXTURE0_ARB:0;
+    XpGLTexture *t=find_tex(c,c->boundTex[u]);
+    if(!t||!t->image[level].pixels){gl_error(c,GL_INVALID_OPERATION);return;}
+    XpGLTexLevel &l=t->image[level];
+    if((UINT)xoff>l.width||(UINT)yoff>l.height||(UINT)width>l.width-(UINT)xoff||(UINT)height>l.height-(UINT)yoff){gl_error(c,GL_INVALID_VALUE);return;}
+    if(!width||!height)return;
+    if(!pixels){gl_error(c,GL_INVALID_VALUE);return;}
+    flush_tri_batch(c);
+    /* Decode directly into the actual level's rows. Avoid allocating a
+     * temporary rectangle and then copying every row a second time. */
+    unpack_to_bgra(l.pixels+((size_t)yoff*l.width+xoff)*4,l.width*4,width,height,format,(const BYTE *)pixels,c->unpackAlign,c->unpackRowLen,c->unpackSkipRows,c->unpackSkipPixels);
+    tex_dirty_rect(l,xoff,yoff,width,height);c->texDirty=true;
 }
 
 void APIENTRY glTexParameteri(GLenum target, GLenum pname, GLint param) {
-    if (!g_curCtx || target != GL_TEXTURE_2D) return;
-    UINT u = (g_curCtx->activeTexUnit >= GL_TEXTURE0_ARB && g_curCtx->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS) ? (g_curCtx->activeTexUnit - GL_TEXTURE0_ARB) : 0;
-    XpGLTexture *t = get_or_create_tex(g_curCtx, g_curCtx->boundTex[u]);
-    if (!t) return;
-    if (pname == GL_TEXTURE_MIN_FILTER) t->minFilter = param;
-    else if (pname == GL_TEXTURE_MAG_FILTER) t->magFilter = param;
-    else if (pname == GL_TEXTURE_WRAP_S) t->wrapS = param;
-    else if (pname == GL_TEXTURE_WRAP_T) t->wrapT = param;
-    g_curCtx->sentTexInit[u] = false;
-    g_curCtx->texDirty = true;
+    XpGLContext *c=g_curCtx;if(!c||target!=GL_TEXTURE_2D)return;
+    UINT u=(c->activeTexUnit>=GL_TEXTURE0_ARB&&c->activeTexUnit<GL_TEXTURE0_ARB+XPGL_MAX_TEX_UNITS)?c->activeTexUnit-GL_TEXTURE0_ARB:0;
+    XpGLTexture *t=get_or_create_tex(c,c->boundTex[u]);if(!t)return;
+    GLint *slot=NULL;
+    if(pname==GL_TEXTURE_MIN_FILTER)slot=&t->minFilter;
+    else if(pname==GL_TEXTURE_MAG_FILTER)slot=&t->magFilter;
+    else if(pname==GL_TEXTURE_WRAP_S)slot=&t->wrapS;
+    else if(pname==GL_TEXTURE_WRAP_T)slot=&t->wrapT;
+    if(slot&&*slot!=param){flush_tri_batch(c);*slot=param;invalidate_tex_bindings(c,t);}
 }
 void APIENTRY glTexParameterf(GLenum t, GLenum p, GLfloat v) { glTexParameteri(t, p, (GLint)v); }
 void APIENTRY glTexParameteriv(GLenum t, GLenum p, const GLint *v) { if (v) glTexParameteri(t, p, *v); }
@@ -2029,50 +2248,193 @@ void APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLen
     bb->Release();
 }
 
+static UINT gl_active_tex_unit(XpGLContext *c) {
+    if (c && c->activeTexUnit >= GL_TEXTURE0_ARB &&
+        c->activeTexUnit < GL_TEXTURE0_ARB + XPGL_MAX_TEX_UNITS)
+        return (UINT)(c->activeTexUnit - GL_TEXTURE0_ARB);
+    return 0;
+}
+
+static int gl_state_int(GLenum pname, GLint *p) {
+    XpGLContext *c = g_curCtx;
+    UINT unit = gl_active_tex_unit(c);
+    switch (pname) {
+    case 0x0B71: /* GL_DEPTH_TEST */ p[0] = c && c->depthTest; return 1;
+    case 0x0BE2: /* GL_BLEND */ p[0] = c && c->blend; return 1;
+    case 0x0BC0: /* GL_ALPHA_TEST */ p[0] = c && c->alphaTest; return 1;
+    case 0x0B44: /* GL_CULL_FACE */ p[0] = c && c->cullFace; return 1;
+    case 0x0C11: /* GL_SCISSOR_TEST */ p[0] = c && c->scissorTest; return 1;
+    case 0x0B90: /* GL_STENCIL_TEST */ p[0] = c && c->stencilTest; return 1;
+    case 0x0B50: /* GL_LIGHTING */ p[0] = c && c->lighting; return 1;
+    case 0x0BA1: /* GL_NORMALIZE */ p[0] = c && c->normalize; return 1;
+    case 0x0B60: /* GL_FOG */ p[0] = c && c->fog; return 1;
+    case 0x0B57: /* GL_COLOR_MATERIAL */ p[0] = c && c->colorMaterial; return 1;
+    case GL_TEXTURE_2D: p[0] = c && c->tex2D[unit]; return 1;
+    case 0x0B72: /* GL_DEPTH_WRITEMASK */ p[0] = !c || c->depthMask; return 1;
+    case 0x0C23: /* GL_COLOR_WRITEMASK */
+        if (c) {
+            p[0] = c->colorMaskR != 0; p[1] = c->colorMaskG != 0;
+            p[2] = c->colorMaskB != 0; p[3] = c->colorMaskA != 0;
+        } else {
+            p[0] = p[1] = p[2] = p[3] = 1;
+        }
+        return 4;
+    case 0x0B45: /* GL_CULL_FACE_MODE */ p[0] = c ? (GLint)c->cullMode : (GLint)GL_BACK; return 1;
+    case 0x0B46: /* GL_FRONT_FACE */ p[0] = c ? (GLint)c->frontFace : (GLint)GL_CCW; return 1;
+    case 0x0B54: /* GL_SHADE_MODEL */ p[0] = c ? (GLint)c->shadeModel : (GLint)GL_SMOOTH; return 1;
+    case 0x0BA0: /* GL_MATRIX_MODE */ p[0] = c ? (GLint)c->matrixMode : (GLint)GL_MODELVIEW; return 1;
+    case 0x0BE1: /* GL_BLEND_SRC */ p[0] = c ? (GLint)c->blendSrc : (GLint)GL_ONE; return 1;
+    case 0x0BE0: /* GL_BLEND_DST */ p[0] = c ? (GLint)c->blendDst : (GLint)GL_ZERO; return 1;
+    case 0x0B74: /* GL_DEPTH_FUNC */ p[0] = c ? (GLint)c->depthFunc : (GLint)GL_LESS; return 1;
+    case 0x0BC1: /* GL_ALPHA_TEST_FUNC */ p[0] = c ? (GLint)c->alphaFunc : (GLint)GL_ALWAYS; return 1;
+    case 0x0BC2: /* GL_ALPHA_TEST_REF */ p[0] = c ? (GLint)(c->alphaRef * 255.0f + 0.5f) : 255; return 1;
+    case 0x0B92: /* GL_STENCIL_FUNC */ p[0] = c ? (GLint)c->stencilFunc : (GLint)GL_ALWAYS; return 1;
+    case 0x0B97: /* GL_STENCIL_REF */ p[0] = c ? c->stencilRef : 0; return 1;
+    case 0x0B93: /* GL_STENCIL_VALUE_MASK */ p[0] = c ? (GLint)c->stencilMask : (GLint)0xFFFFFFFF; return 1;
+    case 0x0B98: /* GL_STENCIL_WRITEMASK */ p[0] = c ? (GLint)c->stencilWriteMask : (GLint)0xFFFFFFFF; return 1;
+    case 0x0B94: /* GL_STENCIL_FAIL */ p[0] = c ? (GLint)c->stencilFail : (GLint)GL_KEEP; return 1;
+    case 0x0B95: /* GL_STENCIL_PASS_DEPTH_FAIL */ p[0] = c ? (GLint)c->stencilZFail : (GLint)GL_KEEP; return 1;
+    case 0x0B96: /* GL_STENCIL_PASS_DEPTH_PASS */ p[0] = c ? (GLint)c->stencilZPass : (GLint)GL_KEEP; return 1;
+    case 0x0B91: /* GL_STENCIL_CLEAR_VALUE */ p[0] = c ? c->clearStencil : 0; return 1;
+    case 0x0B40: /* GL_POLYGON_MODE */
+        p[0] = GL_FRONT;
+        p[1] = c ? (GLint)(c->polyMode == GL_LINE ? GL_LINE : (c->polyMode == GL_POINT ? GL_POINT : GL_FILL)) : (GLint)GL_FILL;
+        return 2;
+    case 0x0C10: /* GL_SCISSOR_BOX */
+        if (c) { p[0] = c->scX; p[1] = c->scY; p[2] = c->scW; p[3] = c->scH; }
+        else { p[0] = p[1] = p[2] = p[3] = 0; }
+        return 4;
+    case GL_VIEWPORT:
+        if (c) { p[0] = c->vpX; p[1] = c->vpY; p[2] = c->vpW; p[3] = c->vpH; }
+        else { p[0] = p[1] = p[2] = p[3] = 0; }
+        return 4;
+    case 0x0C22: /* GL_COLOR_CLEAR_VALUE */
+        if (c) {
+            p[0] = (GLint)(c->clearR * 255.0f + 0.5f);
+            p[1] = (GLint)(c->clearG * 255.0f + 0.5f);
+            p[2] = (GLint)(c->clearB * 255.0f + 0.5f);
+            p[3] = (GLint)(c->clearA * 255.0f + 0.5f);
+        } else {
+            p[0] = p[1] = p[2] = p[3] = 0;
+        }
+        return 4;
+    case 0x0B73: /* GL_DEPTH_CLEAR_VALUE */ p[0] = c ? (GLint)c->clearDepth : 1; return 1;
+    case 0x0B70: /* GL_DEPTH_RANGE */
+        if (c) { p[0] = (GLint)c->depthNear; p[1] = (GLint)c->depthFar; }
+        else { p[0] = 0; p[1] = 1; }
+        return 2;
+    case 0x0CF5: /* GL_UNPACK_ALIGNMENT */ p[0] = c ? c->unpackAlign : 4; return 1;
+    case 0x0D05: /* GL_PACK_ALIGNMENT */ p[0] = 4; return 1;
+    case GL_TEXTURE_BINDING_2D: p[0] = c ? (GLint)c->boundTex[unit] : 0; return 1;
+    case GL_ACTIVE_TEXTURE_ARB: p[0] = c ? (GLint)c->activeTexUnit : GL_TEXTURE0_ARB; return 1;
+    case GL_MAX_VIEWPORT_DIMS: p[0] = 4096; p[1] = 4096; return 2;
+    case GL_SUBPIXEL_BITS: p[0] = 4; return 1;
+    case GL_MAX_TEXTURE_SIZE: p[0] = 4096; return 1;
+    case GL_MAX_TEXTURE_UNITS_ARB: p[0] = XPGL_MAX_TEX_UNITS; return 1;
+    case GL_MAX_LIGHTS: p[0] = XPGL_MAX_LIGHTS; return 1;
+    case GL_MAX_CLIP_PLANES: p[0] = 6; return 1;
+    case GL_MAX_ATTRIB_STACK_DEPTH: p[0] = 16; return 1;
+    case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: p[0] = 16; return 1;
+    case GL_MAX_MODELVIEW_STACK_DEPTH: p[0] = XPGL_MTX_STACK_MAX; return 1;
+    case GL_MAX_PROJECTION_STACK_DEPTH: p[0] = XPGL_MTX_STACK_MAX; return 1;
+    case GL_MAX_TEXTURE_STACK_DEPTH: p[0] = XPGL_MTX_STACK_MAX; return 1;
+    case GL_MAX_NAME_STACK_DEPTH: p[0] = 64; return 1;
+    case GL_MAX_LIST_NESTING: p[0] = 64; return 1;
+    case GL_MAX_PIXEL_MAP_TABLE: p[0] = 256; return 1;
+    case GL_MAX_EVAL_ORDER: p[0] = 8; return 1;
+    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: p[0] = 16; return 1;
+    case GL_MAX_3D_TEXTURE_SIZE: p[0] = 0; return 1;
+    case GL_MAX_CUBE_MAP_TEXTURE_SIZE: p[0] = 0; return 1;
+    case GL_MAX_ELEMENTS_VERTICES: p[0] = 4096; return 1;
+    case GL_MAX_ELEMENTS_INDICES: p[0] = 4096; return 1;
+    case GL_DEPTH_BITS: p[0] = 24; return 1;
+    case GL_STENCIL_BITS: p[0] = 8; return 1;
+    case GL_ALPHA_BITS: case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: p[0] = 8; return 1;
+    default: p[0] = 0; return 1;
+    }
+}
+
+static int gl_state_float(GLenum pname, GLfloat *p) {
+    XpGLContext *c = g_curCtx;
+    UINT unit = gl_active_tex_unit(c);
+    switch (pname) {
+    case GL_MODELVIEW_MATRIX:
+        if (c) memcpy(p, c->mvStack[c->mvTop], 64);
+        else { for (int i = 0; i < 16; ++i) p[i] = (i % 5 == 0) ? 1.0f : 0.0f; }
+        return 16;
+    case GL_PROJECTION_MATRIX:
+        if (c) memcpy(p, c->projStack[c->projTop], 64);
+        else { for (int i = 0; i < 16; ++i) p[i] = (i % 5 == 0) ? 1.0f : 0.0f; }
+        return 16;
+    case 0x0BA8: /* GL_TEXTURE_MATRIX */
+        if (c) memcpy(p, c->texStack[unit][c->texTop[unit]], 64);
+        else { for (int i = 0; i < 16; ++i) p[i] = (i % 5 == 0) ? 1.0f : 0.0f; }
+        return 16;
+    case 0x0C22: /* GL_COLOR_CLEAR_VALUE */
+        if (c) { p[0] = c->clearR; p[1] = c->clearG; p[2] = c->clearB; p[3] = c->clearA; }
+        else { p[0] = p[1] = p[2] = p[3] = 0.0f; }
+        return 4;
+    case 0x0B73: /* GL_DEPTH_CLEAR_VALUE */ p[0] = c ? (GLfloat)c->clearDepth : 1.0f; return 1;
+    case 0x0B70: /* GL_DEPTH_RANGE */
+        if (c) { p[0] = (GLfloat)c->depthNear; p[1] = (GLfloat)c->depthFar; }
+        else { p[0] = 0.0f; p[1] = 1.0f; }
+        return 2;
+    case GL_POINT_SIZE_RANGE: case GL_ALIASED_POINT_SIZE_RANGE:
+        p[0] = 1.0f; p[1] = 64.0f; return 2;
+    case GL_POINT_SIZE_GRANULARITY: p[0] = 0.125f; return 1;
+    case GL_LINE_WIDTH_RANGE: case GL_ALIASED_LINE_WIDTH_RANGE:
+        p[0] = 1.0f; p[1] = 10.0f; return 2;
+    case GL_LINE_WIDTH_GRANULARITY: p[0] = 0.125f; return 1;
+    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: p[0] = 16.0f; return 1;
+    case 0x0B00: /* GL_CURRENT_COLOR */
+        if (c) { p[0] = c->curR; p[1] = c->curG; p[2] = c->curB; p[3] = c->curA; }
+        else { p[0] = p[1] = p[2] = p[3] = 1.0f; }
+        return 4;
+    case 0x0B03: /* GL_CURRENT_TEXTURE_COORDS */
+        if (c) { p[0] = c->curTC[unit][0]; p[1] = c->curTC[unit][1]; }
+        else { p[0] = p[1] = 0.0f; }
+        p[2] = 0.0f; p[3] = 1.0f;
+        return 4;
+    case 0x0B53: /* GL_LIGHT_MODEL_AMBIENT */
+        if (c) memcpy(p, c->lightModelAmbient, 16);
+        else { p[0] = p[1] = p[2] = p[3] = 0.0f; }
+        return 4;
+    case 0x0B11: /* GL_POINT_SIZE */ p[0] = 1.0f; return 1;
+    case 0x0B21: /* GL_LINE_WIDTH */ p[0] = 1.0f; return 1;
+    case 0x0BC2: /* GL_ALPHA_TEST_REF */ p[0] = c ? c->alphaRef : 1.0f; return 1;
+    case 0x0B66: /* GL_FOG_COLOR */
+        if (c) memcpy(p, c->fogColor, 16);
+        else { p[0] = p[1] = p[2] = p[3] = 0.0f; }
+        return 4;
+    case 0x0B63: /* GL_FOG_START */ p[0] = c ? c->fogStart : 0.0f; return 1;
+    case 0x0B64: /* GL_FOG_END */ p[0] = c ? c->fogEnd : 1.0f; return 1;
+    case 0x0B62: /* GL_FOG_DENSITY */ p[0] = c ? c->fogDensity : 1.0f; return 1;
+    default: p[0] = 0.0f; return 1;
+    }
+}
+
 void APIENTRY glGetIntegerv(GLenum pname, GLint *params) {
     if (!params) return;
-    switch (pname) {
-    case GL_VIEWPORT:
-        if (g_curCtx) { params[0] = g_curCtx->vpX; params[1] = g_curCtx->vpY; params[2] = g_curCtx->vpW; params[3] = g_curCtx->vpH; }
-        else { params[0] = params[1] = 0; params[2] = params[3] = 0; }
-        break;
-    case GL_MAX_VIEWPORT_DIMS: params[0] = 4096; params[1] = 4096; break;
-    case GL_SUBPIXEL_BITS: *params = 4; break;
-    case GL_MAX_TEXTURE_SIZE: *params = 4096; break;
-    case GL_MAX_TEXTURE_UNITS_ARB: *params = XPGL_MAX_TEX_UNITS; break;
-    case GL_MAX_LIGHTS: *params = XPGL_MAX_LIGHTS; break;
-    case GL_MAX_CLIP_PLANES: *params = 6; break;
-    case GL_MAX_ATTRIB_STACK_DEPTH: *params = 16; break;
-    case GL_MAX_CLIENT_ATTRIB_STACK_DEPTH: *params = 16; break;
-    case GL_MAX_MODELVIEW_STACK_DEPTH: *params = XPGL_MTX_STACK_MAX; break;
-    case GL_MAX_PROJECTION_STACK_DEPTH: *params = XPGL_MTX_STACK_MAX; break;
-    case GL_MAX_TEXTURE_STACK_DEPTH: *params = XPGL_MTX_STACK_MAX; break;
-    case GL_MAX_NAME_STACK_DEPTH: *params = 64; break;
-    case GL_MAX_LIST_NESTING: *params = 64; break;
-    case GL_MAX_PIXEL_MAP_TABLE: *params = 256; break;
-    case GL_MAX_EVAL_ORDER: *params = 8; break;
-    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: *params = 16; break;
-    case GL_DEPTH_BITS: *params = 24; break;
-    case GL_STENCIL_BITS: *params = 8; break;
-    case GL_ALPHA_BITS: case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: *params = 8; break;
-    default: *params = 0; break;
-    }
+    gl_state_int(pname, params);
 }
 void APIENTRY glGetFloatv(GLenum pname, GLfloat *params) {
-    if (!params || !g_curCtx) return;
-    switch (pname) {
-    case GL_MODELVIEW_MATRIX: memcpy(params, g_curCtx->mvStack[g_curCtx->mvTop], 64); break;
-    case GL_PROJECTION_MATRIX: memcpy(params, g_curCtx->projStack[g_curCtx->projTop], 64); break;
-    case GL_POINT_SIZE_RANGE: params[0] = 1.0f; params[1] = 64.0f; break;
-    case GL_POINT_SIZE_GRANULARITY: *params = 0.125f; break;
-    case GL_LINE_WIDTH_RANGE: params[0] = 1.0f; params[1] = 10.0f; break;
-    case GL_LINE_WIDTH_GRANULARITY: *params = 0.125f; break;
-    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: *params = 16.0f; break;
-    default: *params = 0.0f; break;
-    }
+    if (!params) return;
+    gl_state_float(pname, params);
 }
-void APIENTRY glGetBooleanv(GLenum, GLboolean *p) { if (p) *p = GL_FALSE; }
-void APIENTRY glGetDoublev(GLenum, GLdouble *p) { if (p) *p = 0.0; }
+void APIENTRY glGetBooleanv(GLenum pname, GLboolean *params) {
+    GLint iv[16];
+    int n, i;
+    if (!params) return;
+    n = gl_state_int(pname, iv);
+    for (i = 0; i < n; ++i) params[i] = iv[i] ? GL_TRUE : GL_FALSE;
+}
+void APIENTRY glGetDoublev(GLenum pname, GLdouble *params) {
+    GLfloat fv[16];
+    int n, i;
+    if (!params) return;
+    n = gl_state_float(pname, fv);
+    for (i = 0; i < n; ++i) params[i] = (GLdouble)fv[i];
+}
 
 /* ---- Stubs for remaining GL 1.1 exports ---- */
 #define STUB0(name) void APIENTRY name(void) {}
@@ -2296,7 +2658,13 @@ BOOL APIENTRY DrvSwapLayerBuffers(HDC hdc, UINT planes) {
 BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hGLMod = hMod;
+        g_ctxTlsIndex = TlsAlloc();
         DisableThreadLibraryCalls(hMod);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_ctxTlsIndex != TLS_OUT_OF_INDEXES) {
+            TlsFree(g_ctxTlsIndex);
+            g_ctxTlsIndex = TLS_OUT_OF_INDEXES;
+        }
     }
     return TRUE;
 }

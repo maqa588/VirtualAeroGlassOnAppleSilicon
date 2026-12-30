@@ -251,7 +251,7 @@ BOOL npt11_flush(NPT11_CLIENT *c);
 /* Staging texture readback (copies w*h BGRA8 rows into out_bgra) */
 BOOL npt11_map_read_tex2d(NPT11_CLIENT *c, ULONGLONG stg_tex_id,
                           ULONG w, ULONG h, unsigned char *out_bgra,
-                          ULONG *out_pitch);
+                          ULONG *out_pitch, BOOL defer_unmap);
 
 /* Zero-copy host-side Metal scanout blob export & presentation */
 BOOL npt11_export_scanout_blob(NPT11_CLIENT *c, ULONGLONG tex_id,

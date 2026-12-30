@@ -547,6 +547,7 @@ int main(int argc, const char *argv[]) {
         EXPECT(!VIMWindowsDefaultRetinaEnabled(@"winxp", @{}), "XP Retina OFF");
         EXPECT(!VIMWindowsDefaultAutoDisplayScalingEnabled(@"winxp", @{}), "XP AutoScale OFF");
         EXPECT([VIMWindowsDefaultDisplayRefreshRate(@"winxp", @{}) isEqual:@"60"], "XP 60Hz");
+        EXPECT([VIMWindowsDefaultDisplayRefreshRate(@"winxp", @{@"WindowsGPU":@"neptune",@"GuestArch":@"x86"}) isEqual:@"auto"], "XP Neptune auto host nominal Hz");
         EXPECT(VIMWindowsMaxRetinaScaleForConfiguration(@"winxp", @{}) == 1.0, "XP max 1.0x");
         EXPECT(VIMWindowsDesiredDPIForConfiguration(@"winxp", @{}, YES, 2.0) == 96u, "XP DPI always 96");
         EXPECT([VIMAutomaticDisplayScalingFilter(@{@"Guest": @"winxp", @"RetinaEnabled": @NO}, YES) isEqual:@"nearest"], "XP Retina OFF -> nearest");

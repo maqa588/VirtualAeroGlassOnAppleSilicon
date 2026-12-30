@@ -565,7 +565,7 @@ typedef struct {
     ULONG attached, sysDrop, owned, ownedKiB, peakKiB, allocFail;
     ULONG tokens, ctxLive, destroyFail, shaderReleases, liveSurfaces;
 } VAG_DETAIL;
-static VAG_DETAIL g_detail = { 0x11448UL };
+static VAG_DETAIL g_detail = { 0x1144AUL };
 ULONG g_snapEx[32] = {0};
 ULONG g_ffSkip[8] = {0};
 ULONG g_hudDiag[8] = {0};

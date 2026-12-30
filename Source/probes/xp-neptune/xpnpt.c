@@ -298,6 +298,22 @@ static BOOLEAN SendCmd(DEVICE *dev, ULONG type, ULONG context,
     ++q->avail;
     KeMemoryBarrier();
     WRITE16(dev->notify, 0, 0);
+    /* A normal SET_SCANOUT_BLOB reply often arrives within a few dozen
+     * microseconds. Avoid paying an XP timer tick for that fast case.
+     * Only this per-frame ioctl gets a bounded 100-us early check;
+     * all commands retain the original sleep, validation and timeout. */
+    if (type == CMD_SET_SCANOUT_BLOB && q->used != q->avail) {
+        LARGE_INTEGER start, freq, now;
+        ULONG poll;
+        start = KeQueryPerformanceCounter(&freq);
+        if (freq.QuadPart > 0) {
+            for (poll = 0; poll < 20 && q->used != q->avail; ++poll) {
+                now = KeQueryPerformanceCounter(NULL);
+                if (now.QuadPart - start.QuadPart >= freq.QuadPart / 10000) break;
+                KeStallExecutionProcessor(5);
+            }
+        }
+    }
     for (i = 0; i < 3000; ++i) {
         if (q->used == q->avail) {
             KeMemoryBarrier();

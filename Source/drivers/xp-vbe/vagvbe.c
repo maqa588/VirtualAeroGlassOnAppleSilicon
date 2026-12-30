@@ -62,12 +62,14 @@ typedef struct _VAGVBE_CUSTOM_MODE_REQ {
     ULONG Width;
     ULONG Height;
     ULONG BitsPerPel;
+    ULONG RefreshHz; /* present only for the extended request */
 } VAGVBE_CUSTOM_MODE_REQ, *PVAGVBE_CUSTOM_MODE_REQ;
 
 typedef struct _VAGVBE_MODE_ENTRY {
     USHORT Width;
     USHORT Height;
     USHORT Bpp;
+    USHORT Frequency; /* nominal mode metadata; DISPI has no Hz register */
 } VAGVBE_MODE_ENTRY;
 
 #define VAGVBE_MAX_ACCESS_RANGES        6
@@ -76,14 +78,15 @@ typedef struct _VAGVBE_MODE_ENTRY {
 typedef struct _VAGVBE_DEVICE_EXTENSION {
     PHYSICAL_ADDRESS FbPhysAddr;
     ULONG FbBarLength;
-    ULONG VramSize;
+    ULONG VramSize;           /* actual VGA LFB, never the shared aperture */
+    ULONG SharedApertureSize; /* reported adapter memory only */
 
     PVOID MmioBase;          /* Mapped PCI BAR2 (4 KiB), or NULL if I/O fallback */
     PVOID IoBase;            /* Mapped I/O port 0x01CE (2 ports), or NULL */
     BOOLEAN UseMmio;
 
     ULONG ModeCount;
-    BOOLEAN HasCustomMode;
+    ULONG DefaultModeCount;
     VAGVBE_MODE_ENTRY Modes[VAGVBE_MAX_MODES];
 
     ULONG CurrentModeIndex;
@@ -166,9 +169,9 @@ static VOID VagVbeBuildModeList(PVAGVBE_DEVICE_EXTENSION Ext)
     ULONG i;
     ULONG count = (ULONG)(sizeof(g_DefaultModes) / sizeof(g_DefaultModes[0]));
     Ext->ModeCount = 0;
-    Ext->HasCustomMode = FALSE;
+    Ext->DefaultModeCount = 0;
 
-    for (i = 0; i < count && Ext->ModeCount < (VAGVBE_MAX_MODES - 1); i++) {
+    for (i = 0; i < count && Ext->ModeCount < (VAGVBE_MAX_MODES - 2); i++) {
         ULONG bytes = VagVbeModeBytes(g_DefaultModes[i].Width,
                                       g_DefaultModes[i].Height,
                                       g_DefaultModes[i].Bpp);
@@ -177,8 +180,10 @@ static VOID VagVbeBuildModeList(PVAGVBE_DEVICE_EXTENSION Ext)
             Ext->Modes[dst].Width = g_DefaultModes[i].Width;
             Ext->Modes[dst].Height = g_DefaultModes[i].Height;
             Ext->Modes[dst].Bpp = g_DefaultModes[i].Bpp;
+            Ext->Modes[dst].Frequency = 60;
         }
     }
+    Ext->DefaultModeCount = Ext->ModeCount;
 }
 
 static VOID VagVbeFillModeInfo(const VAGVBE_DEVICE_EXTENSION *Ext,
@@ -197,7 +202,7 @@ static VOID VagVbeFillModeInfo(const VAGVBE_DEVICE_EXTENSION *Ext,
     Info->ScreenStride = stride;
     Info->NumberOfPlanes = 1;
     Info->BitsPerPlane = bpp;
-    Info->Frequency = 60;
+    Info->Frequency = m->Frequency ? m->Frequency : 60;
     /* Nominal 96 DPI physical dimensions in mm */
     Info->XMillimeter = ((ULONG)m->Width * 254U) / 960U;
     Info->YMillimeter = ((ULONG)m->Height * 254U) / 960U;
@@ -338,6 +343,21 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         }
     }
 
+    Ext->SharedApertureSize = 0;
+    if (IsVirtioVga) {
+        ULONG candidate = 0;
+        ULONG matches = 0;
+        for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
+            ULONG size = AccessRanges[i].RangeLength;
+            if (!AccessRanges[i].RangeInIoSpace &&
+                (size == 0x04000000UL || size == 0x10000000UL ||
+                 size == 0x20000000UL || size == 0x40000000UL)) {
+                candidate = size;
+                matches++;
+            }
+        }
+        if (matches == 1) Ext->SharedApertureSize = candidate;
+    }
     for (i = 0; i < VAGVBE_MAX_ACCESS_RANGES; i++) {
         if (AccessRanges[i].RangeLength == 0 || AccessRanges[i].RangeInIoSpace) {
             continue;
@@ -467,7 +487,10 @@ static VP_STATUS VAG_STDCALL VagVbeFindAdapter(
         static WCHAR ChipStr[] = L"QEMU Bochs VBE DISPI";
         static WCHAR DacStr[] = L"Internal 32-bit DAC";
         static WCHAR BiosStr[] = L"SeaBIOS VBE";
-        ULONG memBytes = Ext->VramSize;
+        /* DxDiag adapter memory is the configured Neptune shared-memory aperture,
+         * not the physical VGA scanout LFB. Do not use this for allocation, mode
+         * limits or VIDEOMEMORY heap bounds. */
+        ULONG memBytes = Ext->SharedApertureSize ? Ext->SharedApertureSize : Ext->VramSize;
 
         VideoPortSetRegistryParameters(Ext, L"HardwareInformation.AdapterString",
                                        AdapterStr, sizeof(AdapterStr));
@@ -704,30 +727,45 @@ static BOOLEAN VAG_STDCALL VagVbeStartIO(
         break;
 
     case IOCTL_VIDEO_VAGVBE_SET_CUSTOM_MODE:
-        if (RequestPacket->InputBufferLength < sizeof(VAGVBE_CUSTOM_MODE_REQ)) {
+        if (RequestPacket->InputBufferLength < sizeof(ULONG)*3) {
             Status = ERROR_INSUFFICIENT_BUFFER;
         } else {
             PVAGVBE_CUSTOM_MODE_REQ custom = (PVAGVBE_CUSTOM_MODE_REQ)RequestPacket->InputBuffer;
             ULONG w = custom->Width & ~7U;
             ULONG h = custom->Height;
-            ULONG bpp = (custom->BitsPerPel == 16) ? 16U : 32U;
-            if (w < 640 || h < 480 || w > 4096 || h > 2160) {
+            ULONG bpp = custom->BitsPerPel;
+            ULONG hz = RequestPacket->InputBufferLength >= sizeof(*custom) ? custom->RefreshHz : 60;
+            if (w < 640 || h < 480 || w > 4096 || h > 2160 ||
+                (bpp != 16 && bpp != 32) || hz < 24 || hz > 240) {
                 Status = ERROR_INVALID_PARAMETER;
             } else if (VagVbeModeBytes((USHORT)w, (USHORT)h, (USHORT)bpp) > Ext->VramSize) {
                 Status = ERROR_NOT_ENOUGH_MEMORY;
             } else {
-                ULONG slot;
-                if (Ext->HasCustomMode) {
-                    slot = Ext->ModeCount - 1;
-                } else if (Ext->ModeCount < VAGVBE_MAX_MODES) {
-                    slot = Ext->ModeCount++;
-                    Ext->HasCustomMode = TRUE;
-                } else {
-                    slot = VAGVBE_MAX_MODES - 1;
+                ULONG slot, i;
+                /* Return an existing mode without replacing the active mode. */
+                slot = Ext->ModeCount;
+                for (i = 0; i < Ext->ModeCount; ++i) {
+                    if (Ext->Modes[i].Width == w && Ext->Modes[i].Height == h &&
+                        Ext->Modes[i].Bpp == bpp && Ext->Modes[i].Frequency == hz) {
+                        slot = i;
+                        break;
+                    }
                 }
-                Ext->Modes[slot].Width = (USHORT)w;
-                Ext->Modes[slot].Height = (USHORT)h;
-                Ext->Modes[slot].Bpp = (USHORT)bpp;
+                if (slot == Ext->ModeCount) {
+                    if (Ext->ModeCount < Ext->DefaultModeCount + 2 &&
+                        Ext->ModeCount < VAGVBE_MAX_MODES) {
+                        slot = Ext->ModeCount++;
+                    } else {
+                        /* Two reserved slots. Never overwrite the current mode,
+                         * even if the requested new mode subsequently fails. */
+                        slot = Ext->DefaultModeCount;
+                        if (slot == Ext->CurrentModeIndex) ++slot;
+                    }
+                    Ext->Modes[slot].Width = (USHORT)w;
+                    Ext->Modes[slot].Height = (USHORT)h;
+                    Ext->Modes[slot].Bpp = (USHORT)bpp;
+                    Ext->Modes[slot].Frequency = (USHORT)hz;
+                }
                 Status = NO_ERROR;
             }
         }

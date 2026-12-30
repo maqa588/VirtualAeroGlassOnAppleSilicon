@@ -2142,7 +2142,7 @@ if ($sig64.Thumbprint -ne $sigWin864.Thumbprint -or
 # 5e. Windows XP SP3 x86 XDDM package (xp-x86):
 #   Preferred: unified XP Neptune 2D/3D package (xpnpt.inf + vagdisp.dll + vagvbe.sys + xpnpt.sys +
 #   vaggl.dll + vagd3d9.dll + app-local/*.dll), supplied via -XpNeptunePackageDir (contains driver\ and app-local\)
-#   or auto-built with WDK 7.1 via probes/xp-neptune/build.cmd.
+#   or auto-built with WDK 7.1 via probes/xp-neptune/build-package.cmd.
 #   Fallback: legacy 2D-only package (vagvbe.sys + viogpu_xp.inf) when WDK 7.1 / package is unavailable.
 $PkgDirXp86 = Join-Path $OutDir 'xp-x86'
 if (Test-Path -LiteralPath $PkgDirXp86) { Remove-Item -Recurse -Force -LiteralPath $PkgDirXp86 }
@@ -2157,18 +2157,18 @@ if ($XpNeptunePackageDir) {
   }
   $XpNeptunePkg = $cand
 } elseif ((Test-Path -LiteralPath (Join-Path $Wdk7Path 'bin\setenv.bat')) -and
-          (Test-Path -LiteralPath (Join-Path $SourceDir 'probes\xp-neptune\build.cmd'))) {
+          (Test-Path -LiteralPath (Join-Path $SourceDir 'probes\xp-neptune\build-package.cmd'))) {
   Write-Host "Building XP Neptune 2D/3D package with WDK 7.1 ($Wdk7Path)..."
-  $xpBuildCmd = Join-Path $SourceDir 'probes\xp-neptune\build.cmd'
+  $xpBuildCmd = Join-Path $SourceDir 'probes\xp-neptune\build-package.cmd'
+  $autoPkg = Join-Path $BuildRoot ('xp-neptune-' + [Guid]::NewGuid().ToString('N'))
   $oldKit = $env:KIT
   try {
     $env:KIT = $Wdk7Path
-    & cmd.exe /c "`"$xpBuildCmd`""
-    if ($LASTEXITCODE -ne 0) { throw "XP Neptune build.cmd failed with exit code $LASTEXITCODE" }
+    & cmd.exe /d /s /c ('""{0}" "{1}""' -f $xpBuildCmd, $autoPkg)
+    if ($LASTEXITCODE -ne 0) { throw "XP Neptune build-package.cmd failed with exit code $LASTEXITCODE" }
   } finally {
     if ($null -eq $oldKit) { Remove-Item Env:KIT -ErrorAction SilentlyContinue } else { $env:KIT = $oldKit }
   }
-  $autoPkg = 'C:\xpnpt\package'
   if (-not (Test-Path -LiteralPath (Join-Path $autoPkg 'driver\vagdisp.dll'))) {
     throw "XP Neptune build completed but package not found at $autoPkg"
   }
@@ -2194,9 +2194,12 @@ if ($XpNeptunePkg) {
     if (-not (Test-Path -LiteralPath $src)) { throw "XP Neptune package missing app-local file: $src" }
     Copy-Item -Force $src (Join-Path $xpAppLocalDst $f)
   }
-  (Get-Content -LiteralPath $XpInfDst) |
-    ForEach-Object { if ($_ -match '^DriverVer\s*=') { "DriverVer=$Date,$XpDrvVer" } else { $_ } } |
-    Set-Content -LiteralPath $XpInfDst -Encoding ascii
+  # Unified source packages embed the version resource matching their INF.
+  # Keep that source version; only the legacy 2D-only track is re-versioned.
+  $xpDisplayAgentSrc = Join-Path $xpDriverSrc 'vagxpdisplay.exe'
+  if (Test-Path -LiteralPath $xpDisplayAgentSrc) {
+    Copy-Item -Force $xpDisplayAgentSrc (Join-Path $PkgDirXp86 'vagxpdisplay.exe')
+  }
   $xpRoleMap = [ordered]@{
     'vagdisp.dll'          = 'xp_vagdisp_dll'
     'vagvbe.sys'           = 'xp_neptune_vagvbe_sys'
@@ -2208,6 +2211,7 @@ if ($XpNeptunePkg) {
     'app-local\ddraw.dll'  = 'xp_ddraw_dll'
     'app-local\opengl32.dll' = 'xp_opengl32_dll'
   }
+  if (Test-Path -LiteralPath (Join-Path $PkgDirXp86 'vagxpdisplay.exe')) { $xpRoleMap['vagxpdisplay.exe'] = 'setup' }
   foreach ($rel in $xpRoleMap.Keys) {
     $pePath = Join-Path $PkgDirXp86 $rel
     [void](Sign-PeBinaryDual -Wdk $Wdk -SignContext $SignContext -PePath $pePath)

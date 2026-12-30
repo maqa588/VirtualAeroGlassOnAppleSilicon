@@ -297,6 +297,10 @@ def extract_guest_tools_metadata_from_iso(iso_path: Path, out_json: Path) -> Non
             'root_cert_count': int(kv['RootCertCount']) if kv.get('RootCertCount', '').isdigit() else 0,
             'root_cert_bundle_version': bundle_ver,
         }
+        if kv.get('DriverVerXpX86'):
+            xp = kv['DriverVerXpX86']
+            meta['driver_ver_xp_x86'] = xp
+            meta['driver_version_xp_x86'] = xp.split(',', 1)[1].strip() if ',' in xp else xp
         if kv.get('DriverCertMode'):
             meta['driver_cert_mode'] = kv['DriverCertMode']
         if kv.get('DriverCertThumbprint'):

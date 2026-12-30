@@ -508,6 +508,7 @@ ROLE_SPECS: dict[str, RoleSpec] = {
             'shlwapi.dll',
             'setupapi.dll',
             'cfgmgr32.dll',
+            'newdev.dll',
         )),
     ),
     'd3dprobe': RoleSpec(
@@ -684,6 +685,9 @@ ROLE_SPECS: dict[str, RoleSpec] = {
 # Expected relative POSIX paths (lowercased) inside VirtualAeroGlassTools.iso staging dir.
 ISO_STAGING_PE_MAP: dict[str, tuple[str, str]] = {
     'setup.exe': ('setup', 'x86'),
+    'setupfull.exe': ('setup', 'x86'),
+    'setupcore.exe': ('setup', 'x86'),
+    'drivers/xp-x86/vagxpdisplay.exe': ('setup', 'x86'),
     'agent/vag-agent.exe': ('vag_agent', 'x64'),
     'agent/vag-agent-x86.exe': ('vag_agent', 'x86'),
     'drivers/viogpu3d/neptune_umd.dll': ('neptune_umd', 'x64'),

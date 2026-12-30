@@ -1,6 +1,6 @@
 # Virtual Aero Glass on Apple silicon
 
-Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Enjoy real **Windows Vista & Windows 7 Aero Glass**, modern **3D games (DirectX 8–12, Vulkan 1.4, OpenGL)**, **one-click Windows installation**, **fast shared folders**, and **Windows 11 TPM 2.0** right out of the box.
+Run **Windows XP through Windows 11** on your Apple silicon Mac — fast, native, and with **no Rosetta 2**. Enjoy real **Windows Vista & Windows 7 Aero Glass**, modern and retro **3D games (DirectX 7–12, Vulkan 1.4, OpenGL)**, **one-click Windows installation**, **fast shared folders**, and **Windows 11 TPM 2.0** right out of the box.
 
 <p align="center">
   <a href="https://github.com/HongyuS/VirtualAeroGlassOnAppleSilicon/releases"><img width="250" src="Source/screenshots/assets/download.svg" alt="Download Virtual Aero Glass"></a>
@@ -45,9 +45,13 @@ Virtual Aero Glass is a community fork and is not affiliated with UTM, VirtualBu
 | **Windows 8 / 8.1** | 64-bit & 32-bit | DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Crisp Retina scaling · Fast `Z:` shared folders |
 | **Windows 7 SP1** | 64-bit & 32-bit | **Real Aero Glass** (no hacks, Windows Experience Index **7.9**) · DirectX 8–11, Vulkan 1.4, OpenGL 2.1 · Fast `Z:` shared folders · Optional modern HTTPS fix |
 | **Windows Vista SP2** | 64-bit & 32-bit | **Real Aero Glass** (WinSAT **5.9**) · DirectX 8–10 (+ DirectX 11 with Microsoft Platform Update) · `Z:` shared folders · Audio out of the box |
-| **Windows XP SP3** | 32-bit | 2D display acceleration · Hands-free Express Install · `Z:` shared folders |
+| **Windows XP SP3** | 32-bit | Native XPDM DirectDraw / Direct3D 7, 8, 9 · OpenGL 1.1–1.5 (tested) · Hands-free Express Install · `Z:` shared folders |
 
 ## How 3D Graphics Work
+
+**Windows XP graphics:** The XP SP3 x86 Guest Tools package installs the XPDM miniport and display HAL, Neptune transport, and a system OpenGL ICD. Native DirectDraw and Direct3D 7/8/9 were validated with DXDiag and pixel probes; OpenGL Extension Viewer 1.1–1.5 rendering tests and offline Counter-Strike 1.6 were also verified. This is a separate DXMT/Metal-backed path from Vista and later WDDM; OpenGL 2.x and universal game/API conformance are not claimed.
+See the [XP build and installation guide](Source/tools/WinGuestTools/XP-BUILD.md)
+and [native DirectX validation](Source/drivers/xp-vbe/DX-PATH-VALIDATION.md).
 
 Virtual Aero Glass handles **DirectX**, **Vulkan**, and **OpenGL** as separate pieces so you get hardware 3D right after install — with an optional upgrade if you want DirectX 12 games:
 

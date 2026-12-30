@@ -788,6 +788,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 @property VIMSMBService *smbService;
 @property VIMSharedFolderServer *sharedFolderServer;
 @property VIMWindowsGuestAgent *windowsAgent;
+/* XP Neptune companion is a narrow COM3 display-only channel, independent
+ * of the full guest agent on COM2. */
+@property VIMWindowsGuestAgent *xpDisplayAgent;
+@property BOOL xpDisplayAgentWasConnected;
+@property NSSize xpResizePending;
+@property NSSize xpResizeInFlight;
+@property uint32_t xpBackendRefreshMHz;
+@property NSInteger xpResizeInFlightHz;
+@property NSInteger xpLastRequestedHz;
+@property NSString *xpResizeRequestID;
+@property VIMWindowsGuestAgent *xpResizeRequestAgent;
 @property BOOL windowsSharesSyncPending;
 @property BOOL windowsSharesSyncInFlight;
 @property(strong,nullable) NSMutableArray<void (^)(BOOL, NSString *_Nullable)> *pendingSharesSyncCompletions;
@@ -2590,7 +2601,11 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             self.tpmDeviceAttached=YES;
         }
         if(windowsPreWDDMNeptune) {
-            uint32_t initialRefreshMHz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+            VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,config);
+            BOOL xp=!caps.is64Bit&&caps.version.major==5&&caps.version.minor==1&&caps.version.build==2600;
+            uint32_t initialRefreshMHz=xp?VIMXpConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen):
+                VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+            if(xp)self.xpBackendRefreshMHz=initialRefreshMHz;
             self.lastRequestedRefreshMHz=initialRefreshMHz;
             self.displayView.asynchronousDrawableAcquisition=YES;
             self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
@@ -2620,6 +2635,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             @"-device",@"isa-serial,chardev=vagagent,index=1",
             @"-monitor",@"none",
             @"-action",@"reboot=shutdown"]];
+        VIMWindowsCapabilities xpCaps=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,config);
+        if(windowsPreWDDMNeptune&&!xpCaps.is64Bit&&xpCaps.version.major==5&&xpCaps.version.minor==1&&xpCaps.version.build==2600) {
+            [baseArguments addObjectsFromArray:@[
+                @"-chardev",[NSString stringWithFormat:@"socket,id=xpdisplay,path=%@,server=on,wait=off",
+                    VIMOptionPath([self.runtimeDirectory stringByAppendingPathComponent:@"xp-display"])],
+                @"-device",@"isa-serial,chardev=xpdisplay,index=2"]];
+        }
         if(VIMGuestSupportsBatteryPassthrough(self.machine.guest)&&[config[@"PassPowerStatus"] boolValue]&&VIMHostHasInternalBattery())
             [baseArguments addObjectsFromArray:@[@"-device",@"acpi-battery,id=acpi-battery0"]];
         self.ephemeralUpdatesSlot=NSNotFound;
@@ -3080,6 +3102,13 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             uint64_t refreshNs=1000000000000ULL/MAX(24000u,refreshMHz);
             environment[@"VIM_DISPLAY_REFRESH_NS"]=[NSString stringWithFormat:@"%llu",(unsigned long long)refreshNs];
             environment[@"VIM_DISPLAY_INITIAL_REFRESH_MHZ"]=[NSString stringWithFormat:@"%u",refreshMHz];
+            if(self.xpBackendRefreshMHz) {
+                // Matching QEMU source writes this marker before accepting a
+                // host-only refresh request. Old runtime ignores it; boot
+                // cadence is retained until restart (avoid VirtIO config IRQ).
+                environment[@"VIM_DISPLAY_XP_REFRESH_ONLY_MARKER"]=[self.runtimeDirectory stringByAppendingPathComponent:@"xp-refresh-ready"];
+            }
+
             if(!self.screenParamsObserver) {
                 __weak VIMSession *weakSession=self;
                 self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
@@ -6144,6 +6173,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     return VIMDisplayRefreshRatePreference(self.machine.editableConfiguration);
 }
 - (NSUInteger)activeRefreshRateHz {
+    if ([self usesXpDisplayCompanion] && self.xpBackendRefreshMHz) return (self.xpBackendRefreshMHz+500)/1000;
     uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
     return (mhz+500)/1000;
 }
@@ -6160,8 +6190,23 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self updateInputCoalescerInterval];
     if(!self.machine.windowsGuest||!self.task.running)return;
     self.displayView.autoRefreshRate=[self.displayRefreshRate isEqual:@"auto"];
-    uint32_t mhz=VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
+    BOOL xp=[self usesXpDisplayCompanion];
+    uint32_t mhz=xp?VIMXpConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen):
+        VIMConfiguredRefreshRateMHz(self.machine.editableConfiguration,self.window.screen?:NSScreen.mainScreen);
     self.displayView.targetRefreshRateHz=(mhz+500)/1000;
+    if(xp) {
+        if(!self.xpBackendRefreshMHz)self.xpBackendRefreshMHz=self.lastRequestedRefreshMHz?:60000;
+        NSString *marker=[self.runtimeDirectory stringByAppendingPathComponent:@"xp-refresh-ready"];
+        BOOL hostOnlyReady=[[NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil] isEqual:@"1\n"];
+        if(hostOnlyReady && mhz!=self.xpBackendRefreshMHz) {
+            [self.displayConnection requestRefreshRateMHz:mhz];
+            self.xpBackendRefreshMHz=mhz;
+            self.lastRequestedRefreshMHz=mhz;
+            [self scheduleResize];
+        }
+        [self updateInputCoalescerInterval];
+        return;
+    }
     [self updateInputCoalescerInterval];
     if(mhz==self.lastRequestedRefreshMHz)return;
     self.lastRequestedRefreshMHz=mhz;
@@ -6974,6 +7019,67 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
         [VIMSession sharedFoldersChangedForMachine:self.machine];
     }];
 }
+- (BOOL)usesXpDisplayCompanion {
+    VIMWindowsCapabilities c=VIMWindowsCapabilitiesForConfiguration(self.machine.guest,self.machine.configuration);
+    return [self usesLegacyNeptuneDisplay]&&!c.is64Bit&&c.version.major==5&&c.version.minor==1&&c.version.build==2600;
+}
+- (void)sendNextXpResize {
+    if(self.xpResizeRequestID.length||!self.task.running||!self.dynamicResolutionEnabled||
+       NSEqualSizes(self.xpResizePending,NSZeroSize))return;
+    VIMWindowsGuestAgent *channel=self.xpDisplayAgent.isConnected?self.xpDisplayAgent:self.windowsAgent;
+    if(!channel.isConnected)return;
+    NSSize target=self.xpResizePending;
+    self.xpResizePending=NSZeroSize;
+    NSInteger hz=channel==self.xpDisplayAgent?MAX(24,MIN(240,((self.xpBackendRefreshMHz?:60000)+500)/1000)):0;
+    // Ordinary COM2 fallback never claims to have changed the guest rate.
+    if(NSEqualSizes(target,self.lastRequestedSize)&&hz==self.xpLastRequestedHz)return;
+    NSString *requestID=NSUUID.UUID.UUIDString;
+    if(![channel sendSetDisplayModeWidth:(NSInteger)target.width height:(NSInteger)target.height bpp:32 requestID:requestID refreshHz:hz])return;
+    self.xpResizeRequestID=requestID;self.xpResizeInFlight=target;self.xpResizeInFlightHz=hz;self.xpResizeRequestAgent=channel;
+    __weak VIMSession *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(8*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        VIMSession *s=weakSelf;
+        if(!s||![s.xpResizeRequestID isEqual:requestID])return;
+        s.xpResizeRequestID=nil;s.xpResizeRequestAgent=nil;s.lastRequestedSize=NSZeroSize;
+        [s sendNextXpResize];
+    });
+}
+- (void)receiveXpResizeResult:(NSDictionary *)result channel:(VIMWindowsGuestAgent *)channel {
+    if(channel!=self.xpResizeRequestAgent||![result[@"id"] isEqual:self.xpResizeRequestID])return;
+    NSSize target=self.xpResizeInFlight;
+    BOOL ok=[result[@"ok"] boolValue];
+    self.xpResizeRequestID=nil;self.xpResizeRequestAgent=nil;
+    self.lastRequestedSize=ok?target:NSZeroSize;
+    // Cache only an observed guest rate, never the request itself. Older
+    // companions may omit this field or fall back to a different mode.
+    NSInteger reportedHz=[result[@"refreshHz"] integerValue];
+    self.xpLastRequestedHz=ok&&reportedHz>=24&&reportedHz<=240?reportedHz:0;
+    if(self.log) [self.log writeData:[[NSString stringWithFormat:@"\n[Virtual Aero Glass] XP resize %@ target %@ guest %@x%@ @%@ Hz (fallback=%@ rc=%@)\n",
+        ok?@"applied":@"failed",NSStringFromSize(target),result[@"width"],result[@"height"],result[@"refreshHz"]?:@"unknown",result[@"fallback"]?:@NO,result[@"dispChange"]] dataUsingEncoding:NSUTF8StringEncoding]];
+    [self sendNextXpResize];
+}
+- (void)startXpDisplayCompanion {
+    if(![self usesXpDisplayCompanion]||self.xpDisplayAgent)return;
+    VIMWindowsGuestAgent *agent=[VIMWindowsGuestAgent new];
+    agent.displayOnly=YES;agent.exchangeAllowed=^BOOL{return NO;};agent.receiveAllowed=^BOOL{return NO;};
+    self.xpDisplayAgent=agent;
+    __weak VIMSession *weakSelf=self;
+    __weak VIMWindowsGuestAgent *weakAgent=agent;
+    agent.onDisplayModeResult=^(NSDictionary *result){[weakSelf receiveXpResizeResult:result channel:weakAgent];};
+    agent.statusDidChange=^{
+        VIMSession *s=weakSelf;VIMWindowsGuestAgent *a=weakAgent;
+        if(!s||!a)return;
+        BOOL connected=a.isConnected;
+        if(connected&&!s.xpDisplayAgentWasConnected) {
+            s.lastRequestedSize=NSZeroSize;
+            [s scheduleResize];
+        } else if(!connected&&s.xpResizeRequestAgent==a) {
+            s.xpResizeRequestID=nil;s.xpResizeRequestAgent=nil;s.lastRequestedSize=NSZeroSize;
+        }
+        s.xpDisplayAgentWasConnected=connected;
+    };
+    [agent startWithSocketPath:[self.runtimeDirectory stringByAppendingPathComponent:@"xp-display"] error:nil];
+}
 - (void)startWindowsGuestAgent {
     if(!self.machine.windowsGuest||!self.task.running||self.windowsAgent)return;
     NSDictionary *settings=self.machine.editableConfiguration;
@@ -6982,7 +7088,10 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     VIMWindowsGuestAgent *agent=[VIMWindowsGuestAgent new];
     agent.devRpcAllowed=(self.diagnosticDirectory.length>0);
     self.windowsAgent=agent;
+    [self startXpDisplayCompanion];
     __weak VIMSession *weakSelf=self;
+    __weak VIMWindowsGuestAgent *weakAgent=agent;
+    agent.onDisplayModeResult=^(NSDictionary *result){[weakSelf receiveXpResizeResult:result channel:weakAgent];};
     agent.exchangeAllowed=^BOOL{
         VIMSession *s=weakSelf;
         if(!s||!s.task.running||s.displayView.displaySleeping||!s.clipboardSharingEnabled)return NO;
@@ -7205,11 +7314,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     NSData *plist=[NSPropertyListSerialization dataWithPropertyList:snapshot format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
     if(plist)[plist writeToURL:[self.machine.URL URLByAppendingPathComponent:@"State/GuestToolsStatus.plist"] options:NSDataWritingAtomic error:NULL];
 }
+static NSString *VIMBundledDriverVersionForMachine(NSDictionary *bundled, VIMMachine *machine) {
+    VIMWindowsCapabilities caps=VIMWindowsCapabilitiesForConfiguration(machine.guest,machine.configuration);
+    BOOL xp=!caps.is64Bit&&caps.version.major==5&&caps.version.minor==1&&caps.version.build==2600;
+    NSString *key=xp?@"driver_version_xp_x86":@"driver_version";
+    return [bundled[key] isKindOfClass:NSString.class]?bundled[key]:@"";
+}
 - (NSDictionary<NSString *, id> *)guestToolsUpdateState {
     NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
     if(!bundled)return @{@"Bundled":@{},@"Available":@NO,@"Signature":@""};
     NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
-    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledDriver=VIMBundledDriverVersionForMachine(bundled,self.machine);
     NSString *guestAgent=self.windowsAgent.agentVersion?:@"";
     NSString *guestDriver=self.windowsAgent.driverVersion?:@"";
     BOOL agentOutdated=bundledAgent.length&&guestAgent.length&&
@@ -7230,7 +7345,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     BOOL running=(session!=nil&&session.task.running);
     BOOL connected=(running&&session.windowsAgent.isConnected);
     NSDictionary *bundled=[self bundledGuestToolsVersionInfo];
-    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledDriver=VIMBundledDriverVersionForMachine(bundled,machine);
     NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
     NSString *bundledRootCert=[bundled[@"root_cert_bundle_version"] isKindOfClass:NSString.class]?bundled[@"root_cert_bundle_version"]:@"";
     NSDictionary *persisted=machine?[self readPersistedGuestToolsStatusForMachine:machine]:nil;
@@ -7391,7 +7506,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     if([dismissed isEqualToString:sig])return;
     self.windowsToolsUpdateAlertedSignature=sig;
     NSDictionary *bundled=state[@"Bundled"];
-    NSString *bundledDriver=[bundled[@"driver_version"] isKindOfClass:NSString.class]?bundled[@"driver_version"]:@"";
+    NSString *bundledDriver=VIMBundledDriverVersionForMachine(bundled,self.machine);
     NSString *bundledAgent=[bundled[@"agent_version"] isKindOfClass:NSString.class]?bundled[@"agent_version"]:@"";
     __weak VIMSession *weakSelf=self;
     [self showWindowsBannerWithID:@"guest-tools-update"
@@ -9192,6 +9307,9 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.sharedFolderServer stop];self.sharedFolderServer=nil;
     self.windowsAgent.devRpcAllowed=NO;
     [self.windowsAgent stop];self.windowsAgent=nil;
+    [self.xpDisplayAgent stop];self.xpDisplayAgent=nil;
+    self.xpDisplayAgentWasConnected=NO;self.xpResizeRequestID=nil;
+    self.xpResizeRequestAgent=nil;self.xpResizePending=NSZeroSize;self.xpBackendRefreshMHz=0;self.xpLastRequestedHz=0;
     self.windowsSharesSyncPending=NO;self.windowsSharesSyncInFlight=NO;
     [self finishPendingSharesSyncCompletionsWithOK:NO error:@"VM stopped"];
     self.windowsToolsUpdateChecked=NO;
@@ -9277,7 +9395,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification { [self.displayView updateWindowVisibility];[self.displayView refreshNativeCursor];[self updateVMActivity]; }
 - (void)windowDidResize:(NSNotification *)notification {
     if(self.suppressBannerResize)return;
-    if(self.machine.windowsGuest&&self.window.inLiveResize)return;
+    if(self.machine.windowsGuest&&self.window.inLiveResize&&![self usesXpDisplayCompanion])return;
     self.preservingPersistedAutoFitTarget=NO;
     [self scheduleResize];
 }
@@ -9884,7 +10002,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
     [self.resizeTimer invalidate];
     __weak VIMSession *weakSelf=self;
     NSTimeInterval delay=self.window.inLiveResize?0.35:0.08;
-    self.resizeTimer=[NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer){
+    self.resizeTimer=[NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer){
         VIMSession *session=weakSelf;
         if(!session.task.running)return;
         if(session.machine.windowsGuest&&!session.dynamicResolutionEnabled)return;
@@ -9917,6 +10035,17 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             pixels=VIMRequestedGuestPixelSizeWithin(session.displayView.bounds.size,factor,
                 session.machine.preMetalGuest,retina,session.openGLLargeResizeReady,session.machine.guestDisplayMaxWidth);
         }
+        if([session usesXpDisplayCompanion]) {
+            pixels.width=MAX(640,MIN(4096,(NSInteger)pixels.width)&~7);
+            pixels.height=MAX(480,MIN(2160,(NSInteger)pixels.height));
+            // Coalesce resize while the driver is performing a mode reset.
+            // Even a fallback reports actual dimensions; do not repeatedly retry it.
+            NSInteger hz=session.xpDisplayAgent.isConnected?((session.xpBackendRefreshMHz?:60000)+500)/1000:0;
+            if(!session.xpResizeRequestID.length&&NSEqualSizes(pixels,session.lastRequestedSize)&&hz==session.xpLastRequestedHz)return;
+            session.xpResizePending=pixels;
+            [session sendNextXpResize];
+            return;
+        }
         if(NSEqualSizes(pixels,session.lastRequestedSize))return;
         session.lastRequestedSize=pixels;
         BOOL legacyNeptune=[session usesLegacyNeptuneDisplay];
@@ -9930,6 +10059,7 @@ static NSMenu *WithToolbarMenuTitle(NSMenu *menu,NSString *title) {
             [session.windowsAgent sendSetDisplayModeWidth:(NSInteger)pixels.width height:(NSInteger)pixels.height bpp:32];
         }
     }];
+    [NSRunLoop.mainRunLoop addTimer:self.resizeTimer forMode:[self usesXpDisplayCompanion]?NSRunLoopCommonModes:NSDefaultRunLoopMode];
 }
 
 #pragma mark - Windows Express Install UX

@@ -341,6 +341,7 @@ struct WindowsNTVersion {
     DWORD major = 0;
     DWORD minor = 0;
     DWORD build = 0;
+    WORD servicePackMajor = 0;
     BYTE  productType = VER_NT_WORKSTATION;
     std::wstring versionString;
     std::wstring displayNameEn;
@@ -388,6 +389,7 @@ WindowsNTVersion GetWindowsNTVersion() {
         v.major = osvx.dwMajorVersion;
         v.minor = osvx.dwMinorVersion;
         v.build = osvx.dwBuildNumber;
+        v.servicePackMajor = osvx.wServicePackMajor;
         v.productType = osvx.wProductType ? osvx.wProductType : VER_NT_WORKSTATION;
         v.versionString = std::to_wstring(v.major) + L"." + std::to_wstring(v.minor);
         const bool isServer = (v.productType != VER_NT_WORKSTATION);
@@ -466,7 +468,7 @@ std::wstring ResolveDriverInfPath(const std::wstring& isoRoot, const WindowsNTVe
             : (isoRoot + L"\\drivers\\viogpu3d-x86\\viogpu3d.inf");
     }
     if (nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 5000)) {
-        if (!is64) {
+        if (!is64 && nt.major == 5 && nt.minor == 1 && nt.build == 2600 && nt.servicePackMajor >= 3) {
             std::wstring xpUnified = isoRoot + L"\\drivers\\xp-x86\\xpnpt.inf";
             if (FileExists(xpUnified)) return xpUnified;
         }
@@ -2218,6 +2220,24 @@ bool InstallXpNeptuneUnifiedPostInstall(const std::wstring& infPath, bool& needs
         detailLog += L"app-local copied=" + std::wstring(numBuf) + L" -> " + appDst + L"; ";
     }
 
+    std::wstring displayAgentSrc = infDir + L"\\vagxpdisplay.exe";
+    if (FileExists(displayAgentSrc)) {
+        std::wstring vgDir = NativeProgramFiles() + L"\\Virtual Aero Glass";
+        if (!DirExists(vgDir)) CreateDirectoryW(vgDir.c_str(), nullptr);
+        std::wstring displayAgentDst = vgDir + L"\\vagxpdisplay.exe";
+        if (!EnsureSystemFileUpdated(displayAgentSrc, displayAgentDst, true, needsReboot, detailLog)) return false;
+        HKEY runKey = nullptr;
+        LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
+            KEY_SET_VALUE | Native64RegFlag(), nullptr, &runKey, nullptr);
+        if (err != ERROR_SUCCESS) return false;
+        std::wstring value = L"\"" + displayAgentDst + L"\"";
+        err = RegSetValueExW(runKey, L"VAGXpDisplayAgent", 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(value.c_str()), (DWORD)((value.size()+1)*sizeof(wchar_t)));
+        RegCloseKey(runKey);
+        if (err != ERROR_SUCCESS) return false;
+    }
+
     if (!ApplyXpNeptuneDisplaySelection(detailLog)) {
         detailLog += L"warning: no active display registry key updated; ";
     }
@@ -2391,7 +2411,12 @@ void RunInstallationWorker() {
             return true;
         };
 
-        if (DirExists(certRootDir) || DirExists(certPubDir) || DirExists(certCaDir)) {
+        std::wstring xpCert = g_isoRoot + L"\\drivers\\xp-x86\\xpnpt.cer";
+        if (IsXpNeptuneUnifiedInf(drvInf) && FileExists(xpCert)) {
+            std::vector<std::wstring> xpCers{xpCert};
+            if (!importCertList(xpCers, L"ROOT", L"Trusted Root", L"受信任的根证书")) return;
+            if (!importCertList(xpCers, L"TrustedPublisher", L"Trusted Publishers", L"受信任的发布者")) return;
+        } else if (DirExists(certRootDir) || DirExists(certPubDir) || DirExists(certCaDir)) {
             auto rootCers = CollectCerFilesInDir(certRootDir);
             auto caCers = CollectCerFilesInDir(certCaDir);
             auto pubCers = CollectCerFilesInDir(certPubDir);
@@ -2750,7 +2775,7 @@ void RunInstallationWorker() {
             LogLine(L"  [WARN] Could not register VAGInstallUpdates task.");
         }
 
-        if (g_opts.scheduleWinSat) {
+        if (g_opts.scheduleWinSat && IsWin7OrVista()) {
             std::wstring cmdExe = NativeSystem32DisplayPath(L"cmd.exe");
             std::wstring winSatArgs = L"/c schtasks /Delete /F /TN VAGWinSATOnce & winsat formal";
             if (RegisterLogonTask(taskSvc.Get(), rootFolder.Get(), L"VAGWinSATOnce",
@@ -2977,6 +3002,12 @@ void UpdatePrimaryButtonForCompletePage() {
     }
 }
 
+// Present the 3D label only if this exact OS/architecture has the unified
+// XP Neptune INF selected. Legacy XDDM 2D media retain their own label.
+bool UsesXpNeptune3D(const WindowsNTVersion& nt) {
+    return IsXpNeptuneUnifiedInf(ResolveDriverInfPath(g_isoRoot, nt, Is64BitOS()));
+}
+
 std::wstring BuildCompletionSummary() {
     WindowsNTVersion nt = GetWindowsNTVersion();
     std::wstring s;
@@ -2991,8 +3022,10 @@ std::wstring BuildCompletionSummary() {
     const wchar_t* drvLabelEn = L"Display Driver (WDDM 1.1): ";
     const wchar_t* drvLabelZh = L"显卡驱动 (WDDM 1.1)：";
     if (nt.major < 6 || (nt.major == 6 && nt.minor == 0 && nt.build < 5000)) {
-        drvLabelEn = L"Display Driver (XDDM 2D): ";
-        drvLabelZh = L"显卡驱动 (XDDM 2D)：";
+        drvLabelEn = UsesXpNeptune3D(nt) ? L"Display Driver (XPDM 3D): "
+                                          : L"Display Driver (XDDM 2D): ";
+        drvLabelZh = UsesXpNeptune3D(nt) ? L"显卡驱动 (XPDM 3D)："
+                                          : L"显卡驱动 (XDDM 2D)：";
     } else if (nt.major == 6 && nt.minor == 0) {
         drvLabelEn = L"Display Driver (WDDM 1.0): ";
         drvLabelZh = L"显卡驱动 (WDDM 1.0)：";
@@ -3227,12 +3260,21 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
         L"• WDDM 1.1 Aero Glass 显卡驱动 (Direct3D 9Ex / 10.1 / 11)\r\n"
         L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
     if (ntComp.major < 6 || (ntComp.major == 6 && ntComp.minor == 0 && ntComp.build < 5000)) {
-        compEn =
-            L"• XDDM 2D Display Driver (Bochs VBE High-Resolution Support)\r\n"
-            L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
-        compZh =
-            L"• XDDM 2D 显卡驱动（Bochs VBE 高分辨率支持）\r\n"
-            L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+        if (UsesXpNeptune3D(ntComp)) {
+            compEn =
+                L"• XPDM 3D Display Driver (D3D7/8/9, OpenGL 1.1–1.5)\r\n"
+                L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+            compZh =
+                L"• XPDM 3D 显卡驱动（D3D7/8/9，OpenGL 1.1–1.5）\r\n"
+                L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+        } else {
+            compEn =
+                L"• XDDM 2D Display Driver (Bochs VBE High-Resolution Support)\r\n"
+                L"• Guest Agent (Clipboard, Shared Folders Z:, Drag & Drop, DPI & Clock Sync)";
+            compZh =
+                L"• XDDM 2D 显卡驱动（Bochs VBE 高分辨率支持）\r\n"
+                L"• 客户机代理（剪贴板、共享文件夹 Z:、文件拖放、DPI 与时钟同步）";
+        }
     } else if (ntComp.major == 6 && ntComp.minor == 0) {
         compEn =
             L"• WDDM 1.0 Aero Glass Display Driver (Direct3D 9Ex / 10 / 10.1 / 11)\r\n"
@@ -3296,10 +3338,13 @@ void CreateWizardControls(HWND hwnd, HINSTANCE hInst) {
         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
         S(20), S(246), S(480), S(22), hwnd, reinterpret_cast<HMENU>(IDC_CHK_WINSAT), hInst, nullptr);
     setFont(g_chkWinSat, g_fontNormal);
-    SendMessageW(g_chkWinSat, BM_SETCHECK, g_opts.scheduleWinSat ? BST_CHECKED : BST_UNCHECKED, 0);
+    const bool winSatSupported = IsWin7OrVista();
+    SendMessageW(g_chkWinSat, BM_SETCHECK, winSatSupported && g_opts.scheduleWinSat ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(g_chkWinSat, winSatSupported);
 
     g_lblWinSatNote = CreateWindowExW(0, L"STATIC",
-        g_hasWinSatFormal
+        !winSatSupported ? L(L"Aero assessment is not supported on this version of Windows.", L"此版本 Windows 不支持 Aero 性能评估。")
+        : g_hasWinSatFormal
             ? L(L"An Aero performance rating already exists on this VM (unchecked by default on upgrade).",
                 L"此虚拟机已完成过 Aero 性能评估（更新时默认不勾选）。")
             : L(L"Activates Windows 7 / Vista Aero Glass transparency automatically after reboot.",
@@ -3453,7 +3498,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (g_page == WizardPage::Welcome) {
                     g_opts.enableTlsFix = IsWin7OrVista() &&
                         (SendMessageW(g_chkTls, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    g_opts.scheduleWinSat =
+                    g_opts.scheduleWinSat = IsWin7OrVista() &&
                         (SendMessageW(g_chkWinSat, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     ShowWizardPage(WizardPage::Installing);
                     std::thread(RunInstallationWorker).detach();

@@ -685,6 +685,18 @@ static void fill_device_caps(D3DCAPS9 *c)
     c->PS20Caps.NumInstructionSlots = 512;
 }
 
+/* Report the active guest mode's nominal refresh rather than a fixed label.
+ * This does not change Present timing or emulate a hardware vblank. */
+static UINT xp_current_refresh_hz()
+{
+    DEVMODEW dm;
+    memset(&dm, 0, sizeof(dm)); dm.dmSize=sizeof(dm);
+    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) &&
+        dm.dmDisplayFrequency>=24 && dm.dmDisplayFrequency<=240)
+        return dm.dmDisplayFrequency;
+    return 60;
+}
+
 class XpD3D9Device;
 class XpTexture;
 
@@ -1478,7 +1490,7 @@ public:
     void ResetBoundState();
     BOOL InitDirectScanout();
     void ReleaseDirectScanout();
-    BOOL ReadbackBackbuffer();
+    BOOL ReadbackBackbuffer(BOOL deferUnmap=FALSE);
     ULONGLONG GetRsState();
     ULONGLONG GetDsState(BOOL hasActiveDsv);
     ULONGLONG GetBlendState();
@@ -1535,7 +1547,7 @@ public:
     }
     STDMETHOD(GetDisplayMode)(UINT, D3DDISPLAYMODE *pMode) {
         if (!pMode) return D3DERR_INVALIDCALL;
-        pMode->Width = width; pMode->Height = height; pMode->RefreshRate = 60; pMode->Format = D3DFMT_X8R8G8B8;
+        pMode->Width = width; pMode->Height = height; pMode->RefreshRate = xp_current_refresh_hz(); pMode->Format = D3DFMT_X8R8G8B8;
         return D3D_OK;
     }
     STDMETHOD(GetCreationParameters)(D3DDEVICE_CREATION_PARAMETERS *p) {
@@ -4513,12 +4525,11 @@ STDMETHODIMP XpD3D9Device::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE pt, UINT minV
     return D3D_OK;
 }
 
-BOOL XpD3D9Device::ReadbackBackbuffer() {
+BOOL XpD3D9Device::ReadbackBackbuffer(BOOL deferUnmap) {
     if (!ok) return FALSE;
-    npt11_copy_resource(&npt, stgTex, rtTex);
-    npt11_flush(&npt);
+    if (!npt11_copy_resource(&npt, stgTex, rtTex) || !npt11_flush(&npt)) return FALSE;
     ULONG pitch = 0;
-    return npt11_map_read_tex2d(&npt, stgTex, width, height, lastFrame, &pitch);
+    return npt11_map_read_tex2d(&npt, stgTex, width, height, lastFrame, &pitch, deferUnmap);
 }
 
 void XpD3D9Device::TracePresentedFrame()
@@ -4692,7 +4703,14 @@ STDMETHODIMP XpD3D9Device::Present(const RECT *, const RECT *, HWND hDest, const
     } else if ((presentCount % 60u) == 0u) {
         trace_adapter("Present #%u draws=%u\n", presentCount, drawCount);
     }
-    if (!ReadbackBackbuffer()) {
+    /* Read-only Present cleanup does not need a blocking round trip.
+     * Keep a runtime rollback switch for host compatibility/diagnosis. */
+    static int deferUnmap=-1;
+    if (deferUnmap<0) {
+        char e[8]={0};
+        deferUnmap=!(GetEnvironmentVariableA("VAG_XPD3D9_DEFER_READ_UNMAP",e,sizeof(e))==1 && e[0]=='0');
+    }
+    if (!ReadbackBackbuffer(deferUnmap ? TRUE : FALSE)) {
         if (!presentFailureLogged) {
             trace_adapter("Present readback failed -> D3DERR_DEVICELOST\n");
             presentFailureLogged = true;
@@ -4765,7 +4783,7 @@ public:
         if (idx > 0 || !pMode) return D3DERR_INVALIDCALL;
         pMode->Width = (UINT)GetSystemMetrics(SM_CXSCREEN);
         pMode->Height = (UINT)GetSystemMetrics(SM_CYSCREEN);
-        pMode->RefreshRate = 60;
+        pMode->RefreshRate = xp_current_refresh_hz();
         pMode->Format = fmt;
         return D3D_OK;
     }
@@ -4773,7 +4791,7 @@ public:
         if (!pMode) return D3DERR_INVALIDCALL;
         pMode->Width = (UINT)GetSystemMetrics(SM_CXSCREEN);
         pMode->Height = (UINT)GetSystemMetrics(SM_CYSCREEN);
-        pMode->RefreshRate = 60;
+        pMode->RefreshRate = xp_current_refresh_hz();
         pMode->Format = D3DFMT_X8R8G8B8;
         return D3D_OK;
     }

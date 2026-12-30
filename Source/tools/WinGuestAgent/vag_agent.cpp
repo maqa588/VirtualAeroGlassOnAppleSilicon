@@ -379,6 +379,7 @@ HANDLE g_sendEvent = nullptr;
 HANDLE g_stopEvent = nullptr;
 std::atomic<bool> g_stopping{false};
 std::atomic<bool> g_comConnected{false};
+std::atomic<bool> g_hostSeenOnCom2{false};
 std::atomic<bool> g_gdiplusReady{false};
 std::atomic<bool> g_serviceMode{false};
 std::atomic<bool> g_devRpcCliFlag{false};
@@ -959,20 +960,34 @@ void Com2TransportLoop();
 bool IsDevRpcEnabled();
 void DevExecServicePipeLoop();
 
-VOID WINAPI AgentServiceCtrlHandler(DWORD ctrlCode) {
-    if ((ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) && g_agentServiceStatusHandle) {
-        SERVICE_STATUS st = {};
-        st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-        st.dwCurrentState = SERVICE_STOP_PENDING;
-        st.dwWaitHint = 5000;
-        SetServiceStatus(g_agentServiceStatusHandle, &st);
+DWORD WINAPI AgentServiceCtrlHandlerEx(DWORD ctrlCode, DWORD eventType, LPVOID, LPVOID) {
+    if (ctrlCode == SERVICE_CONTROL_STOP || ctrlCode == SERVICE_CONTROL_SHUTDOWN) {
+        if (g_agentServiceStatusHandle) {
+            SERVICE_STATUS st = {};
+            st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+            st.dwCurrentState = SERVICE_STOP_PENDING;
+            st.dwWaitHint = 5000;
+            SetServiceStatus(g_agentServiceStatusHandle, &st);
+        }
         g_stopping.store(true);
         if (g_stopEvent) SetEvent(g_stopEvent);
+        return NO_ERROR;
     }
+    if (ctrlCode == SERVICE_CONTROL_POWEREVENT) {
+        if (eventType == PBT_APMRESUMEAUTOMATIC || eventType == PBT_APMRESUMESUSPEND) {
+            g_hostSeenOnCom2.store(false);
+        }
+        return NO_ERROR;
+    }
+    if (ctrlCode == SERVICE_CONTROL_INTERROGATE) {
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 VOID WINAPI AgentServiceMain(DWORD, LPWSTR*) {
-    g_agentServiceStatusHandle = RegisterServiceCtrlHandlerW(L"VAGGuestAgentService", AgentServiceCtrlHandler);
+    g_agentServiceStatusHandle = RegisterServiceCtrlHandlerExW(
+        L"VAGGuestAgentService", AgentServiceCtrlHandlerEx, nullptr);
     if (!g_agentServiceStatusHandle) return;
 
     SERVICE_STATUS st = {};
@@ -997,7 +1012,7 @@ VOID WINAPI AgentServiceMain(DWORD, LPWSTR*) {
     g_stopping.store(false);
 
     st.dwCurrentState = SERVICE_RUNNING;
-    st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT;
     st.dwWaitHint = 0;
     SetServiceStatus(g_agentServiceStatusHandle, &st);
 
@@ -2712,7 +2727,7 @@ std::string ReadInstalledDisplayDriverVersion() {
     return bestVersion;
 }
 
-void SendHelloAndStatus() {
+void SendHelloAndStatus(bool forceKbRefresh = true) {
     ResetStatusSignature();
     wchar_t host[256] = {}, user[256] = {};
     DWORD hLen = 256, uLen = 256;
@@ -2730,7 +2745,7 @@ void SendHelloAndStatus() {
     int activeDpi = ReadActiveSessionDpi();
     bool tls12 = isVistaPlus ? IsTls12Enabled() : false;
     bool kb7 = false, kbVista = false, kb4474419 = false, kb4490628 = false;
-    QueryAllKbStatus(true, kb7, kbVista, kb4474419, kb4490628);
+    QueryAllKbStatus(forceKbRefresh, kb7, kbVista, kb4474419, kb4490628);
     VirtioFsStatus vfs;
     {
         std::lock_guard<std::mutex> lock(g_virtioFsSyncMutex);
@@ -5865,13 +5880,14 @@ void HandleInstallUpdatesWorker(std::string reqId) {
 
 // ---------------- Host JSON message dispatch ----------------
 
-void DispatchIncomingLine(const std::string& line) {
-    if (line.empty()) return;
+bool DispatchIncomingLine(const std::string& line) {
+    if (line.empty()) return false;
     JsonValue msg;
     JsonParser parser(line);
-    if (!parser.Parse(msg) || msg.type != JsonValue::JObject) return;
+    if (!parser.Parse(msg) || msg.type != JsonValue::JObject) return false;
     std::string type = msg.Str("type");
     if (type.empty()) type = msg.Str("cmd");
+    if (type.empty()) return false;
     if (type == "ping") {
         EnqueueMessage("{\"type\":\"pong\",\"seq\":" + std::to_string(msg.Int("seq", 0)) + "}");
     } else if (type == "query-status") {
@@ -5962,7 +5978,7 @@ void DispatchIncomingLine(const std::string& line) {
             EnqueueMessage("{\"type\":\"rpc-result\",\"id\":" + JsonEscape(id) +
                            ",\"cmd\":" + JsonEscape(type) +
                            ",\"ok\":false,\"error\":\"dev-rpc-disabled\"}");
-            return;
+            return true;
         }
         if (type == "exec" || type == "dev-exec") {
             std::string cmd = msg.Str("command");
@@ -5987,7 +6003,10 @@ void DispatchIncomingLine(const std::string& line) {
             bool elevated = msg.Bool("elevated", true);
             std::thread(HandleInstallDriverWorker, std::move(id), std::move(inf), std::move(cert), elevated).detach();
         }
+    } else {
+        return false;
     }
+    return true;
 }
 
 // ---------------- Express Phase Reporting, Aero Setup & Finalization ----------------
@@ -6982,12 +7001,13 @@ void Com2TransportLoop() {
         }
 
         if (!yieldedToInteractive) {
+            g_hostSeenOnCom2.store(false);
             g_comConnected.store(true);
             {
                 std::lock_guard<std::mutex> lock(g_sendMutex);
                 g_sendQueue.clear();
             }
-            SendHelloAndStatus();
+            SendHelloAndStatus(true);
             if (!lastExpressComplete) {
                 // Relay current express-progress.json immediately on connect if Express is still in progress.
                 WIN32_FILE_ATTRIBUTE_DATA fad = {};
@@ -7013,6 +7033,12 @@ void Com2TransportLoop() {
         bool readPending = false;
         DWORD lastStatusCheck = GetTickCount();
         DWORD lastExpressPoll = lastStatusCheck;
+        DWORD lastHelloBeacon = lastStatusCheck;
+        // First retry after 5s handles short startup/socket attach races; subsequent retries
+        // use 12s (> host's 10s ping keepalive interval) so repeated hello beacons cannot
+        // starve a host that only replies via its periodic ping timer.
+        DWORD helloBeaconIntervalMs = 5000;
+        bool prevHostSeen = false;
 
         while (!g_stopping.load() && !yieldedToInteractive) {
             if (g_serviceMode.load() && g_yieldToInteractiveEvent &&
@@ -7105,10 +7131,27 @@ void Com2TransportLoop() {
                 std::string line = rxBuffer.substr(0, nl);
                 rxBuffer.erase(0, nl + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                DispatchIncomingLine(line);
+                if (DispatchIncomingLine(line)) {
+                    g_hostSeenOnCom2.store(true);
+                }
             }
 
             DWORD now = GetTickCount();
+            bool hostSeen = g_hostSeenOnCom2.load();
+            bool sentHelloBeacon = false;
+            if (hostSeen) {
+                prevHostSeen = true;
+            } else {
+                bool resumed = prevHostSeen;
+                prevHostSeen = false;
+                if (resumed || (now - lastHelloBeacon >= helloBeaconIntervalMs)) {
+                    lastHelloBeacon = now;
+                    helloBeaconIntervalMs = resumed ? 5000 : 12000;
+                    SendHelloAndStatus(false);
+                    sentHelloBeacon = true;
+                }
+            }
+
             bool pollExpressNow = expressWake || (!lastExpressComplete && (now - lastExpressPoll >= 2000));
             if (pollExpressNow) {
                 lastExpressPoll = now;
@@ -7150,9 +7193,11 @@ void Com2TransportLoop() {
                 if (!g_serviceMode.load() && !g_ownsInteractiveMutex) {
                     AcquireInteractiveCom2Priority();
                 }
-                bool changed = false;
-                std::string st = BuildStatusJson(changed);
-                if (changed) EnqueueMessage(st);
+                if (!sentHelloBeacon) {
+                    bool changed = false;
+                    std::string st = BuildStatusJson(changed);
+                    if (changed) EnqueueMessage(st);
+                }
             }
         }
 
@@ -7161,6 +7206,7 @@ void Com2TransportLoop() {
             DWORD ignored = 0;
             GetOverlappedResult(hCom, &readOv, &ignored, TRUE);
         }
+        g_hostSeenOnCom2.store(false);
         g_comConnected.store(false);
         CloseHandle(hCom);
         if (!g_stopping.load() && !yieldedToInteractive) {
@@ -7213,6 +7259,13 @@ LRESULT CALLBACK AgentWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_APP_APPLY_CLIPBOARD:
             ApplyHostClipboardOnWindowThread(hwnd, reinterpret_cast<ClipboardApplyPayload*>(lParam));
             return 0;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                // Re-enable the COM2 hello beacon after sleep/hibernate resume so a
+                // newly attached host discovers this resident agent without probing.
+                g_hostSeenOnCom2.store(false);
+            }
+            return TRUE;
         case WM_APP_QUIT_AGENT:
             PostQuitMessage(0);
             return 0;

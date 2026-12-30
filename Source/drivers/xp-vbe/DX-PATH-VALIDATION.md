@@ -46,7 +46,7 @@ A genuine COM3 custom desktop (1384x818) followed by 1280x800 native
 white HUD background/black labels while retaining the blue values. The
 same defect existed in earlier standard-mode screenshots. Trace: the
 1024x64 ARGB panel uses fixed-function XYZ+UV, one stage, both COLOROP and
-ALPHAOP SELECTARG1(TEXTURE), unused ARG2=SPECULAR, standard SRCALPHA blend.
+ALPHAOP SELECTARG1(TEXTURE), unused ARG2=TFACTOR (numeric 3), standard SRCALPHA blend. The independent [14a] probe used SPECULAR (numeric 4).
 A simple alpha routing change did not fix the real scene. The equivalent
 compact texture-only route avoids the unnecessarily generated TSS variant,
 preserving coordinate/transform and multi-stage checks. No app-specific
@@ -92,3 +92,60 @@ candidate did not improve CPU or frame pacing. No error/fallback appeared;
 nevertheless the candidate was not merged. A single pair is not proof
 of a small performance change. The release retains the old sizing and
 only the independently validated HUD correctness change.
+
+## XPDM 0x1144D (0.6.0.5) — loading texture and managed mip chains
+
+3DMark06 black loading artwork used pretransformed XYZRHW vertices, one
+1024x1024 XRGB texture, and both COLOROP and ALPHAOP MODULATE(TEXTURE,TFACTOR).
+The old general TSS shader was incompatible with the legacy compact TL
+varying linkage. The exact single-stage compact equivalent multiplies
+texture by actual constant factor (including alpha); no app-specific
+shader handling. Native [14b] changed 0/2 to 2/2. Real loading now displays
+the artwork, title, logos and progress.
+
+GT1 1280x800 had pronounced gold/black interference and granularity over
+minified floor and rail materials. Trace: native system D3D9 sent 169
+TEXBLT commands (no DP2 BLT); managed system-memory source roots had 8–12
+mips with attachments, but destination lightweight surfaces had only
+level zero allocated. Actual BC1/2/3 material samplers requested mip linear.
+The opt-in diagnostic copied 146/146 full 2D chains, 1,345 lower levels,
+23,370,061 bytes; real floor texture/lighting became substantially smoother.
+Exact [13m] A8R8G8B8 and DXT1 seven-level pixel tests pass 6/6 (old 2/6):
+NONE samples red base, POINT/LINEAR minification sample green last level.
+No fabricated mip content: attachment format, pitch, logical dimensions
+(and BC storage dimensions), count and bounded size checked; bytes copied
+into destination-owned shadow during TEXBLT. Resource cache includes mip
+count/version; D3D11 real subresources, NONE clamps LOD zero. Unsupported
+partial copy or CPU update drops stale lower chain. Supported scope is
+full managed 2D TEXBLT chains, not complete partial mip, cube, volume or
+autogeneration semantics. No AA used; not a full conformance claim.
+
+### Rejected 0x1144C depth-bias experiment — NOT shipped
+
+In isolation the advertised D3D9 depth bias omission appeared correctable
+by normalized UNORM signed integer and slope bits, native exact D16/D24S8
+8/12→12/12. Actual GT1 trace had no nonzero bias. But full 1144C combined
+production benchmark exposed a regression: GT2 Firefly Forest at 14.64s
+large black sky polygon, absent in prior 1144B at 14.36s. Same diagnostic
+DLL with only bias flag off (mips and loading on) had normal sky throughout
+13.55–18.04s (at 14.70s matched scene). Thus the apparently successful
+synthetic depth-bias fix was rejected. Its source is preserved separately,
+not part of 1144D. Prior depth-bias behavior retained until actual DXMT
+semantics are addressed; no new depth-bias conformance claim.
+
+### Clean 0x1144D native regression
+
+Fresh WDK7.1 signed mixed ISO, all 247 file hashes checked, actual
+Setup.exe returned 3010 and rebooted isolated XP SP3 x86 COW guest.
+Installed vagdisp.dll SHA256 matches ISO; system d3d9.dll rev1144D.
+Full SM2 no failures, mip6/6, TFACTOR2/2, DD7/7 (unadvertised SRCINVERT
+skipped), D3D7 2/2, D3D8 5/5, native GL10/10, unmap stress 256/256
+visible pixels and 38/38 explicit reads, IMMEDIATE6/6, fullscreen flip
+six frames, TEXBEM4/4. No fallback/read/present/shader/texture failure,
+zero live allocations, contexts, surfaces or destroy failure at end.
+
+Production actual 3DMark06: genuine custom 1384x818 desktop to 1280x800
+AA None/Optimal VS/PS3.0. Signed 1144D GT2 normal sky at 12.13–17.90s
+including 14.44s; GT1 complete loading art and corrected lit floor at
+26.54s and 27.69s, HUD retained. Both targeted runs stopped manually
+after relevant evidence; no new aggregate benchmark score claimed.

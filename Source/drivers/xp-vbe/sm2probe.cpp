@@ -1129,6 +1129,43 @@ int main(int argc, char **argv)
         if (uvd) uvd->Release();
     }
 
+    /* Managed native 2D mip chain, exact last level under minification. */
+    {
+        struct V { float x,y,z,rhw,u,v; };
+        const V q[4]={{0,0,.5f,1,0,0},{320,0,.5f,1,4096,0},
+                      {0,240,.5f,1,0,4096},{320,240,.5f,1,4096,4096}};
+        D3DFORMAT fmts[2]={D3DFMT_A8R8G8B8,D3DFMT_DXT1};
+        for(int f=0;f<2;++f){
+            IDirect3DTexture9 *mt=NULL;
+            HRESULT mh=dev->CreateTexture(64,64,7,0,fmts[f],D3DPOOL_MANAGED,&mt,NULL);
+            if(SUCCEEDED(mh))for(UINT k=0;k<7;++k){
+                D3DLOCKED_RECT ml; UINT w=64>>k;
+                mh=mt->LockRect(k,&ml,NULL,0); if(FAILED(mh))break;
+                if(f){for(UINT y=0;y<(w+3)/4;++y){WORD *p=(WORD*)((BYTE*)ml.pBits+y*ml.Pitch);
+                    for(UINT x=0;x<(w+3)/4;++x){p[4*x]=p[4*x+1]=k==6?0x07e0:0xf800;p[4*x+2]=p[4*x+3]=0;}}}
+                else {for(UINT y=0;y<w;++y){DWORD *p=(DWORD*)((BYTE*)ml.pBits+y*ml.Pitch);for(UINT x=0;x<w;++x)p[x]=k==6?0xff00ff00:0xffff0000;}}
+                mh=mt->UnlockRect(k); if(FAILED(mh))break;
+            }
+            dev->SetVertexShader(NULL);dev->SetPixelShader(NULL);
+            dev->SetRenderState(D3DRS_LIGHTING,FALSE);dev->SetRenderState(D3DRS_ZENABLE,FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE,FALSE);dev->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE);
+            dev->SetFVF(D3DFVF_XYZRHW|D3DFVF_TEX1);dev->SetTexture(0,mt);
+            dev->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1);dev->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_TEXTURE);
+            dev->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1);dev->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_TEXTURE);
+            dev->SetTextureStageState(1,D3DTSS_COLOROP,D3DTOP_DISABLE);dev->SetTextureStageState(1,D3DTSS_ALPHAOP,D3DTOP_DISABLE);
+            dev->SetSamplerState(0,D3DSAMP_ADDRESSU,D3DTADDRESS_WRAP);dev->SetSamplerState(0,D3DSAMP_ADDRESSV,D3DTADDRESS_WRAP);
+            dev->SetSamplerState(0,D3DSAMP_MINFILTER,D3DTEXF_POINT);dev->SetSamplerState(0,D3DSAMP_MAGFILTER,D3DTEXF_POINT);
+            for(int m=0;m<3;++m){
+                dev->SetSamplerState(0,D3DSAMP_MIPFILTER,m);dev->Clear(0,NULL,D3DCLEAR_TARGET,0xff000000,1,0);
+                dev->BeginScene(); HRESULT dh=dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,q,sizeof(V));dev->EndScene();
+                sample_bb(dev,160,120,&r,&g,&b);
+                printf("[13m.%d.%d] managed mip hr=%08lx draw=%08lx pixel=(%d,%d,%d) %s\n",f,m,mh,dh,r,g,b,SUCCEEDED(mh)&&SUCCEEDED(dh)&&b<5&&(m?(g>250&&r<5):(r>250&&g<5))?"PASS":"FAIL");
+            }
+            dev->SetTexture(0,NULL);if(mt)mt->Release();
+        }
+        dev->SetSamplerState(0,D3DSAMP_MIPFILTER,D3DTEXF_NONE);dev->SetSamplerState(0,D3DSAMP_ADDRESSU,D3DTADDRESS_CLAMP);dev->SetSamplerState(0,D3DSAMP_ADDRESSV,D3DTADDRESS_CLAMP);
+    }
+
     /* DX9 fixed function, stride 20, POSITION float3 and TEXCOORD at 12.
      * Only the bottom right texel is colored. XRGB has a zero unused byte. */
     {
@@ -1202,6 +1239,40 @@ int main(int argc, char **argv)
             dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
             dev->SetTexture(0, t);
             if (argb) argb->Release();
+        }
+        /* Reproduce 3DMark06 loading state's TL texture factor multiply:
+         * XRGB unused byte must be opaque, factor applies to RGB and alpha. */
+        {
+            struct TlUv { float x,y,z,rhw,u,v; };
+            static const TlUv tl[]={{0,0,.5f,1,0,0},{320,0,.5f,1,1,0},{0,240,.5f,1,0,1},{320,240,.5f,1,1,1}};
+            DWORD factors[]={0xffffffffu,0x8080ff40u};
+            int ex[2][3]={{64,128,255},{16,64,32}};
+            for(int k=0;k<2;++k){
+                HRESULT qhr=dev->Clear(0,NULL,D3DCLEAR_TARGET,0xff000000u,1,0);
+                if(SUCCEEDED(qhr))qhr=dev->BeginScene();
+                if(SUCCEEDED(qhr)){
+                    dev->SetFVF(D3DFVF_XYZRHW|D3DFVF_TEX1);
+                    dev->SetTexture(0,t);
+                    dev->SetRenderState(D3DRS_TEXTUREFACTOR,factors[k]);
+                    dev->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_MODULATE);
+                    dev->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_TEXTURE);
+                    dev->SetTextureStageState(0,D3DTSS_COLORARG2,D3DTA_TFACTOR);
+                    dev->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_MODULATE);
+                    dev->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_TEXTURE);
+                    dev->SetTextureStageState(0,D3DTSS_ALPHAARG2,D3DTA_TFACTOR);
+                    dev->SetTextureStageState(1,D3DTSS_COLOROP,D3DTOP_DISABLE);
+                    qhr=dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,tl,sizeof(TlUv));
+                    dev->EndScene();
+                }
+                sample_bb(dev,240,180,&r,&g,&b);
+                printf("[14b.%d] TL XRGB*TFACTOR %08lx expected=(%d,%d,%d) got=(%d,%d,%d) hr=%08lx %s\n",k,(unsigned long)factors[k],ex[k][0],ex[k][1],ex[k][2],r,g,b,(unsigned long)qhr,SUCCEEDED(qhr)&&abs(r-ex[k][0])<=1&&abs(g-ex[k][1])<=1&&abs(b-ex[k][2])<=1?"PASS":"FAIL");
+            }
+            dev->SetFVF(D3DFVF_XYZ|D3DFVF_TEX1);
+            dev->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_TEXTURE);
+            dev->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_TEXTURE);
+            dev->SetRenderState(D3DRS_TEXTUREFACTOR,0xffffffffu);
         }
         if (SUCCEEDED(hr)) {
             /* Shift the colored quadrant from x=240 to x=80. */

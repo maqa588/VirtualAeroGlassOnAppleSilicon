@@ -102,6 +102,8 @@ typedef struct _VAG_NPT_TEX_ENTRY {
     ULONG     versions[6];
     ULONG     faceGen[6];
     ULONG     texHash;
+    ULONG     mipCount;
+    ULONG     mipVersion;
     ULONGLONG texId;
     ULONGLONG srvId;
 } VAG_NPT_TEX_ENTRY;
@@ -489,6 +491,8 @@ VOID VagNptCmdRelease(VAG_NPT_RING *r, ULONGLONG objId);
 BOOL VagNptCmdCreateDevice(VAG_NPT_RING *r, ULONG *outFl);
 BOOL VagNptCmdCreateTex2d(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG dxgiFmt,
                           ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId);
+BOOL VagNptCmdCreateTex2dMips(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG levels, ULONG dxgiFmt,
+                              ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId);
 BOOL VagNptCmdCreateTex3d(VAG_NPT_RING *r, ULONG w, ULONG h, ULONG d,
                           ULONG mips, ULONG dxgiFmt, ULONG usage,
                           ULONG bindFlags, ULONG cpuAccess, ULONG miscFlags,
@@ -529,7 +533,7 @@ BOOL VagNptCmdUpdateTex3dSlice(VAG_NPT_RING *r, ULONGLONG texId, ULONG subres,
                                 const UCHAR *src, LONG pitch, ULONG encoding);
 BOOL VagNptCmdCreateSrv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId);
 BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
-                            ULONG addrV, ULONG maxAniso, ULONG borderColor,
+                            ULONG addrV, ULONG maxAniso, ULONG borderColor, BOOL noMip,
                             ULONGLONG *outId);
 BOOL VagNptCmdPsSetSrv(VAG_NPT_RING *r, ULONG startSlot, ULONG count, ULONGLONG srvId);
 BOOL VagNptCmdPsSetSampler(VAG_NPT_RING *r, ULONG startSlot, ULONG count,

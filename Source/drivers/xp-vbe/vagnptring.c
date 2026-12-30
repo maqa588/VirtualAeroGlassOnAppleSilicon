@@ -932,6 +932,12 @@ BOOL VagNptCmdCreateDevice(VAG_NPT_RING *r, ULONG *outFl)
 BOOL VagNptCmdCreateTex2d(VAG_NPT_RING *r, ULONG w_px, ULONG h_px, ULONG dxgiFmt,
                           ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId)
 {
+    return VagNptCmdCreateTex2dMips(r, w_px, h_px, 1UL, dxgiFmt, usage, bindFlags, cpuAccess, cube, outId);
+}
+
+BOOL VagNptCmdCreateTex2dMips(VAG_NPT_RING *r, ULONG w_px, ULONG h_px, ULONG levels, ULONG dxgiFmt,
+                              ULONG usage, ULONG bindFlags, ULONG cpuAccess, BOOL cube, ULONGLONG *outId)
+{
     UCHAR buf[128];
     VAG_NPT_WRITER w;
     ULONGLONG id = AllocObjId(r);
@@ -940,7 +946,7 @@ BOOL VagNptCmdCreateTex2d(VAG_NPT_RING *r, ULONG w_px, ULONG h_px, ULONG dxgiFmt
     WPtr(&w, 1);
     WU32(&w, w_px);
     WU32(&w, h_px);
-    WU32(&w, 1UL);
+    WU32(&w, levels);
     WU32(&w, cube ? 6UL : 1UL);
     WU32(&w, dxgiFmt);
     WU32(&w, 1UL);
@@ -1815,7 +1821,7 @@ static BOOL RingUpdateTexRegion(VAG_NPT_RING *r, ULONGLONG texId, ULONG subres,
         return FALSE;
     }
     rows = (h_px + unit - 1UL) / unit;
-    if ((ULONG)pitch > 0x7fffffffUL / rows || (!is3d && subres >= 6UL)) return FALSE;
+    if ((ULONG)pitch > 0x7fffffffUL / rows || (!is3d && subres >= 14UL)) return FALSE;
     rowPitch = lum ? w_px * 4UL : (l16 ? w_px * 8UL : (ULONG)pitch);
     if (rowPitch > 0x7fffffffUL / rows) return FALSE;
     maxRows = 32768UL / rowPitch;
@@ -2058,7 +2064,7 @@ BOOL VagNptCmdCreateSrv(VAG_NPT_RING *r, ULONGLONG texId, ULONGLONG *outId)
 }
 
 BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
-                            ULONG addrV, ULONG maxAniso, ULONG borderColor,
+                            ULONG addrV, ULONG maxAniso, ULONG borderColor, BOOL noMip,
                             ULONGLONG *outId)
 {
     UCHAR buf[256];
@@ -2087,7 +2093,7 @@ BOOL VagNptCmdCreateSampler(VAG_NPT_RING *r, ULONG filter, ULONG addrU,
     WU32(&w, bb);
     WU32(&w, ba);
     WU32(&w, 0UL);          /* min_lod */
-    WU32(&w, 0x7F7FFFFFUL); /* max_lod */
+    WU32(&w, noMip ? 0UL : 0x7F7FFFFFUL); /* max_lod */
     WU64(&w, id);
     r->curSyncTag = VAG_WAIT_CREATE_STATE;
     if (!RingSyncHr(r, &w)) return FALSE;

@@ -392,6 +392,8 @@ typedef struct {
     ULONG neptuneResId;
     ULONG gen;          /* unique generation id for Metal texture cache */
     ULONG version;      /* bumped whenever CPU-visible content changes */
+    PUCHAR mipData; /* packed copied lower levels, owned with this surface */
+    ULONG mipCount, mipVersion, mipBytes;
 } VAG_SURF_ENTRY;
 
 typedef struct {
@@ -565,7 +567,7 @@ typedef struct {
     ULONG attached, sysDrop, owned, ownedKiB, peakKiB, allocFail;
     ULONG tokens, ctxLive, destroyFail, shaderReleases, liveSurfaces;
 } VAG_DETAIL;
-static VAG_DETAIL g_detail = { 0x1144BUL };
+static VAG_DETAIL g_detail = { 0x1144DUL };
 ULONG g_snapEx[32] = {0};
 ULONG g_ffSkip[8] = {0};
 ULONG g_hudDiag[8] = {0};
@@ -2521,6 +2523,17 @@ failed:
     return DDHAL_DRIVER_HANDLED;
 }
 
+static VOID VagDropMipChain(VAG_SURF_ENTRY *se)
+{
+    ULONG kb;
+    if (!se || !se->mipData) return;
+    kb=(se->mipBytes+1023UL)>>10;
+    EngFreeUserMem(se->mipData);
+    se->mipData=NULL; se->mipCount=se->mipBytes=0;
+    if (g_detail.owned) --g_detail.owned;
+    g_detail.ownedKiB=kb<g_detail.ownedKiB?g_detail.ownedKiB-kb:0;
+}
+
 /* A destroyed surface cannot remain an eligible readback destination. */
 static VOID VagForgetSurface(VAG_SURF_ENTRY *se)
 {
@@ -2587,6 +2600,7 @@ static VOID VagForgetSurface(VAG_SURF_ENTRY *se)
             ZeroBytes(be, sizeof(*be));
         }
     }
+    VagDropMipChain(se);
     SurfHashRemove((ULONG)(se - g_surfaces));
     --g_detail.liveSurfaces;
     ZeroBytes(se, sizeof(*se));
@@ -2698,6 +2712,7 @@ static DWORD APIENTRY VagDD_Unlock(PDD_UNLOCKDATA d)
     if (d->lpDDSurface && d->lpDDSurface->lpGbl) {
         VAG_SURF_ENTRY *se = FindSurfaceByGbl(d->lpDDSurface->lpGbl);
         if (se && se->locked) {
+            VagDropMipChain(se);
             se->version++;
             se->locked = FALSE;
             se->everUnlocked = TRUE;
@@ -4810,14 +4825,14 @@ static BOOL VagMetalGetSamplerIdFromTss(VAG_D3D_CTX *ctx, DWORD *t, ULONGLONG *o
     if (addrV < 1UL || addrV > 5UL) addrV = 3UL;
     border = t[VAG_TSS_BORDERCOLOR];
     hash = (border ^ (border >> 8) ^ (border >> 16) ^ (border >> 24)) & 0x1FFFUL;
-    key = filter | (addrU << 8) | (addrV << 11) | (aniso << 14) | (hash << 19);
+    key = filter | (mipF == 0UL ? 0x80UL : 0UL) | (addrU << 8) | (addrV << 11) | (aniso << 14) | (hash << 19);
     for (i = 0; i < 16UL; ++i) {
         if (r->sampId[i] && r->sampKey[i] == key) {
             *outId = r->sampId[i];
             return TRUE;
         }
     }
-    if (!VagNptCmdCreateSampler(r, filter, addrU, addrV, aniso, border, &id)) {
+    if (!VagNptCmdCreateSampler(r, filter, addrU, addrV, aniso, border, mipF == 0UL, &id)) {
         return FALSE;
     }
     slot = r->sampNext & 15UL;
@@ -4843,7 +4858,7 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
                                   ULONGLONG *outSrvId)
 {
     VAG_NPT_RING *r = &ctx->nptRing;
-    ULONG bppBytes, dxgiFmt, i, slot, depth;
+    ULONG bppBytes, dxgiFmt, i, slot, depth, mips;
     BOOL cube, isVol;
     VAG_NPT_TEX_ENTRY *e = NULL;
     if (!r->devReady || !tex || !tex->width || !tex->height ||
@@ -4916,17 +4931,18 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
         return FALSE;
     }
     if (tex->pitch < (LONG)((tex->bc ? (tex->width + 3UL) / 4UL : tex->width) * bppBytes)) return FALSE;
+    mips = (!cube && !isVol && tex->mipData) ? tex->mipCount : 1UL;
     if (tex->texCacheIdx >= 0 && (ULONG)tex->texCacheIdx < VAG_NPT_TEX_CACHE) {
         VAG_NPT_TEX_ENTRY *cand = &r->texCache[tex->texCacheIdx];
         if (cand->texId && cand->gen == tex->gen && cand->dxgiFmt == dxgiFmt &&
-            cand->d == depth) {
+            cand->d == depth && cand->mipCount == mips) {
             e = cand;
         }
     }
     if (!e) {
         for (i = 0; i < VAG_NPT_TEX_CACHE; ++i) {
             if (r->texCache[i].texId && r->texCache[i].gen == tex->gen &&
-                r->texCache[i].dxgiFmt == dxgiFmt && r->texCache[i].d == depth) {
+                r->texCache[i].dxgiFmt == dxgiFmt && r->texCache[i].d == depth && r->texCache[i].mipCount == mips) {
                 e = &r->texCache[i];
                 tex->texCacheIdx = (SHORT)i;
                 break;
@@ -4946,7 +4962,7 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
                                       VAG_D3D11_BIND_SHADER_RESOURCE, 0UL, 0UL, &e->texId)) {
                 return FALSE;
             }
-        } else if (!VagNptCmdCreateTex2d(r, tex->width, tex->height, dxgiFmt,
+        } else if (!VagNptCmdCreateTex2dMips(r, tex->width, tex->height, mips, dxgiFmt,
                                          VAG_D3D11_USAGE_DEFAULT,
                                          VAG_D3D11_BIND_SHADER_RESOURCE, 0UL, cube, &e->texId)) {
             return FALSE;
@@ -4961,6 +4977,7 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
         e->w = tex->width;
         e->h = tex->height;
         e->d = depth;
+        e->mipCount = mips;
         e->bppBytes = bppBytes;
         e->dxgiFmt = dxgiFmt;
         tex->texCacheIdx = (SHORT)slot;
@@ -5039,6 +5056,19 @@ static BOOL VagMetalEnsureTexture(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *tex,
             return FALSE;
         e->versions[i] = face->version;
         e->faceGen[i] = face->gen;
+    }
+    if (mips > 1UL && e->mipVersion != tex->mipVersion) {
+        ULONG w = tex->width, h = tex->height, off = 0;
+        for (i = 1UL; i < mips; ++i) {
+            ULONG pitch, rows;
+            w = w > 1UL ? w >> 1 : 1UL;
+            h = h > 1UL ? h >> 1 : 1UL;
+            pitch = (tex->bc ? ((w+3UL)/4UL) : w) * bppBytes;
+            rows = tex->bc ? ((h+3UL)/4UL) : h;
+            if (!VagNptCmdUpdateTex2d(r,e->texId,w,h,bppBytes,tex->mipData+off,(LONG)pitch,i,tex->encoding)) return FALSE;
+            off += pitch*rows;
+        }
+        e->mipVersion = tex->mipVersion;
     }
     *outSrvId = e->srvId;
     return TRUE;
@@ -5902,13 +5932,26 @@ static BOOL VagMetalEnsureFfTssLitVs(VAG_D3D_CTX *ctx, const VAG_VTX_LAYOUT *lay
     return TRUE;
 }
 
+/* A pretransformed one-stage TEXTURE*TFACTOR RGB+alpha operation has
+ * an exact compact equivalent: replace per-vertex diffuse with the
+ * constant factor and multiply the sampled texture. This preserves
+ * animated factor alpha without the incompatible general TSS linkage
+ * in the legacy TL CPU-conversion path. */
+static BOOL VagMetalTlTextureFactorCompact(VAG_D3D_CTX *ctx, const VAG_VTX_LAYOUT *lay,BOOL hasTex)
+{
+    DWORD *t=ctx->tss[0];
+    return hasTex&&!lay->xyz&&lay->hasUv&&
+        t[VAG_TSS_COLOROP]==VAG_D3DTOP_MODULATE&&t[VAG_TSS_COLORARG1]==VAG_D3DTA_TEXTURE&&t[VAG_TSS_COLORARG2]==VAG_D3DTA_TFACTOR&&
+        t[VAG_TSS_ALPHAOP]==VAG_D3DTOP_MODULATE&&t[VAG_TSS_ALPHAARG1]==VAG_D3DTA_TEXTURE&&t[VAG_TSS_ALPHAARG2]==VAG_D3DTA_TFACTOR&&
+        ctx->tss[1][VAG_TSS_COLOROP]==VAG_D3DTOP_DISABLE&&!t[VAG_TSS_TEXCOORDINDEX]&&!t[VAG_TSS_TEXTURETRANSFORMFLAGS];
+}
 static BOOL VagMetalDraw(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                          const VAG_DRAW_CALL *dc, const VAG_VTX_LAYOUT *lay)
 {
     VAG_NPT_RING *r = &ctx->nptRing;
     ULONG done = 0;
     ULONG texHandle, mode, func, ref;
-    BOOL hasTex, useTex, useTssPs = FALSE, wantTex1 = FALSE, wantTex2 = FALSE, useLit = FALSE;
+    BOOL hasTex, useTex, useTssPs = FALSE, wantTex1 = FALSE, wantTex2 = FALSE, useLit = FALSE, useTfCompact=FALSE;
     VAG_SURF_ENTRY *texSurf = NULL;
     ULONGLONG srvId = 0, sampId = 0, srvId2 = 0, sampId2 = 0, psId = 0, dsvId = 0;
 
@@ -6112,6 +6155,8 @@ static BOOL VagMetalDraw(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
             if (ltypes) g_dp2Diag.litLightTypes = ltypes;
         }
         useTssPs = (useLit || VagMetalNeedsTssPs(ctx, hasTex, hasTex1, hasTex2)) ? TRUE : FALSE;
+        useTfCompact = !useLit && VagMetalTlTextureFactorCompact(ctx, lay, hasTex);
+        if (useTfCompact) useTssPs = FALSE;
         func = VagMetalAlphaFuncIndex(ctx);
         if (useTssPs) {
             useTex = hasTex;
@@ -6445,6 +6490,18 @@ static BOOL VagMetalDraw(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *rt,
                 VagMetalConvertVertex(&verts[i * 3UL + 0UL], lay, p0, rt->width, rt->height);
                 VagMetalConvertVertex(&verts[i * 3UL + 1UL], lay, p1, rt->width, rt->height);
                 VagMetalConvertVertex(&verts[i * 3UL + 2UL], lay, p2, rt->width, rt->height);
+            }
+            if (useTfCompact) {
+                DWORD tf = ctx->rs[VAG_D3DRS_TEXTUREFACTOR];
+                DWORD red = VagByteToFloatBits((tf >> 16) & 255UL);
+                DWORD green = VagByteToFloatBits((tf >> 8) & 255UL);
+                DWORD blue = VagByteToFloatBits(tf & 255UL);
+                DWORD alpha = VagByteToFloatBits(tf >> 24);
+                ULONG j;
+                for (j = 0; j < vcount; ++j) {
+                    verts[j].r = red; verts[j].g = green;
+                    verts[j].b = blue; verts[j].a = alpha;
+                }
             }
             if (lay->xyz && !VagTr_ProjectXyz(&ctx->transforms, (UCHAR *)verts,
                                                sizeof(VAG_VTX4), vcount)) {
@@ -8330,6 +8387,69 @@ static VOID VagCopyBC(VAG_SURF_ENTRY *dst, VAG_SURF_ENTRY *src, const DWORD *tb)
     g_bcDiag[0] = 0x200;
 }
 
+/* Only full managed 2D uploads into lightweight video textures.  Copy
+ * the validated system-memory chain during TEXBLT, never retain its pointers. */
+static BOOL VagCopyMipChain(VAG_SURF_ENTRY *dst, VAG_SURF_ENTRY *src, const DWORD *tb)
+{
+    PDD_SURFACE_LOCAL node, seen[14];
+    const UCHAR *data[14];
+    ULONG pitches[14], widths[14], rows[14];
+    ULONG n,w,h,level,bytes,total=0,off=0,i;
+    PUCHAR copy;
+    if (!dst || !src || dst==src ||
+        !(dst->caps2 & 0x00400000UL) || (dst->caps2 & (DDSCAPS2_CUBEMAP|DDSCAPS2_VOLUME)) ||
+        !(src->ddsCaps & DDSCAPS_SYSTEMMEMORY) || !(src->ddsCaps & DDSCAPS_MIPMAP) ||
+        (src->caps2 & (DDSCAPS2_CUBEMAP|DDSCAPS2_VOLUME)) ||
+        !src->lcl || !src->lcl->lpSurfMore || !dst->width || !dst->height ||
+        dst->width>8192UL || dst->height>8192UL || src->dxgiFmt!=dst->dxgiFmt ||
+        src->encoding!=dst->encoding || src->bpp!=dst->bpp || src->bc!=dst->bc ||
+        tb[2] || tb[3] || tb[4] || tb[5] || tb[6]!=dst->width || tb[7]!=dst->height) return FALSE;
+    n=src->lcl->lpSurfMore->dwMipMapCount;
+    if (n<2UL || n>14UL) return FALSE;
+    w=dst->width; h=dst->height;
+    bytes=dst->bc?(dst->bc==71UL?8UL:16UL):dst->bpp/8UL;
+    if (!bytes || bytes>16UL) return FALSE;
+    node=src->lcl; seen[0]=node;
+    for(level=1;level<n;++level){
+        PDD_ATTACHLIST a; PDD_SURFACE_LOCAL candidate=NULL;
+        ULONG pitch, r, k, count=0;
+        if(w==1UL && h==1UL)return FALSE;
+        w=w>1UL?w>>1:1UL; h=h>1UL?h>>1:1UL;
+        pitch=(dst->bc?(w+3UL)/4UL:w)*bytes; r=dst->bc?(h+3UL)/4UL:h;
+        for(a=node->lpAttachList;a && count++<16UL;a=a->lpLink){
+            PDD_SURFACE_LOCAL l=a->lpAttached; PDD_SURFACE_GLOBAL g; ULONG fmt,bpp,bc,enc;
+            if(!l || !l->lpSurfMore || !(g=l->lpGbl) ||
+               !(l->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) || !(l->ddsCaps.dwCaps & DDSCAPS_MIPMAP) ||
+               !(l->lpSurfMore->ddsCapsEx.dwCaps2 & 0x00010000UL) ||
+               g->fpVidMem<0x10000UL || g->lPitch<(LONG)pitch || (ULONG)g->lPitch>0x7fffffffUL/r)continue;
+            for(k=0;k<level;++k)if(seen[k]==l)break;
+            if(k<level)continue;
+            VagSurfaceFormatInfo(g,32UL,&fmt,&bpp,&bc,&enc);
+            if(fmt!=dst->dxgiFmt || bpp!=dst->bpp || bc!=dst->bc || enc!=dst->encoding)continue;
+            if(!((g->wWidth==w && g->wHeight==h) ||
+                 (dst->bc && g->wWidth==(ULONG)g->lPitch && g->wHeight==r)))continue;
+            if(candidate)return FALSE;
+            candidate=l;
+        }
+        if(!candidate)return FALSE;
+        node=candidate;seen[level]=node;
+        data[level]=(const UCHAR *)node->lpGbl->fpVidMem;
+        pitches[level]=(ULONG)node->lpGbl->lPitch;
+        widths[level]=pitch;rows[level]=r;
+        if(pitch>0x4000000UL/r || total>0x4000000UL-pitch*r)return FALSE;
+        total+=pitch*r;
+    }
+    if(!total || !(copy=(PUCHAR)EngAllocUserMem(total,'mgaV')))return FALSE;
+    for(level=1;level<n;++level){for(i=0;i<rows[level];++i){
+        CopyBytesDD(copy+off,data[level]+i*pitches[level],widths[level]);off+=widths[level];}}
+    VagDropMipChain(dst);
+    dst->mipData=copy;dst->mipCount=n;dst->mipBytes=total;
+    ++g_detail.owned;g_detail.ownedKiB+=(total+1023UL)>>10;
+    if(g_detail.ownedKiB>g_detail.peakKiB)g_detail.peakKiB=g_detail.ownedKiB;
+    if(!++dst->mipVersion)++dst->mipVersion;
+    return TRUE;
+}
+
 static VOID VagCopyTexRect(VAG_D3D_CTX *ctx, VAG_SURF_ENTRY *dst,
                            VAG_SURF_ENTRY *src, const DWORD *tb)
 {
@@ -8484,7 +8604,7 @@ static BOOL VagMetalStretchRect2d(VAG_D3D_CTX *ctx,
         r->stretchLastValid = FALSE;
     }
     if (!r->stretchSampId) {
-        if (!VagNptCmdCreateSampler(r, 0x15UL, 3UL, 3UL, 1UL, 0UL, &r->stretchSampId))
+        if (!VagNptCmdCreateSampler(r, 0x15UL, 3UL, 3UL, 1UL, 0UL, TRUE, &r->stretchSampId))
             return FALSE;
     }
     if (!r->stretchLastValid ||
@@ -8583,7 +8703,7 @@ static VOID VagDp2Blt(VAG_D3D_CTX *ctx, const DWORD *b)
                 BOOL full = (b[1] == 0 && b[2] == 0 && b[3] == src->width && b[4] == src->height &&
                              b[7] == 0 && b[8] == 0 && b[9] == dst->width && b[10] == dst->height);
                 BOOL ok;
-                if (full) {
+                if (full && (!src->mipData || src->mipCount<=1UL)) {
                     ok = VagNptCmdCopyResource(&ctx->nptRing, dTex, sTex);
                 } else {
                     RECT box;
@@ -9590,7 +9710,10 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                             if (!mask || (mask & (DDSCAPS2_CUBEMAP_POSITIVEX << f)))
                                 VagCopyTexRect(ctx, VagCubeFace(dst, f), VagCubeFace(src, f), tb);
                     } else {
+                        ULONG before = dst ? dst->version : 0;
                         VagCopyTexRect(ctx, dst, src, tb);
+                        if(dst && dst->version!=before && !VagCopyMipChain(dst,src,tb))
+                            VagDropMipChain(dst);
                     }
                 }
                 advance = cnt * 36;
@@ -9602,7 +9725,13 @@ static DWORD APIENTRY VagD3D_DrawPrimitives2(LPD3DNTHAL_DRAWPRIMITIVES2DATA d)
                 advance = cnt * 52;
                 if (advance > end - pos) break;
                 for (i = 0; i < cnt; ++i)
-                    VagDp2Blt(ctx, (const DWORD *)(cmdBase + pos + i * 52));
+                    {
+                        const DWORD *b=(const DWORD *)(cmdBase+pos+i*52);
+                        VAG_SURF_ENTRY *dst=FindSurface(ctx->ddlcl,b[6]);
+                        ULONG before=dst?dst->version:0;
+                        VagDp2Blt(ctx,b);
+                        if(dst && dst->version!=before) VagDropMipChain(dst);
+                    }
             }
             break;
         case VAG_DP2OP_COLORFILL:

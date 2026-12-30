@@ -70,3 +70,25 @@ tests; shader compile misses totaled 0.113s, readback map/unmap/copy about
 0.7ms per flip. This indicates significant CPU submission/constant traffic
 rather than compilation stalls. Host publisher cadence is not actual
 benchmark frame time. No general stutter fix is claimed by this HUD patch.
+
+Additional installed 0x1144B checks: actual interactive DxDiag DirectDraw
+all three tests (stripes, windowed and fullscreen moving square) and
+D3D7/8/9 textured cubes were observed and all passed. DxDiag displayed
+0.06.0000.0003, estimated 256.0MB and the actual restored custom
+1384x818/32-bit/60Hz mode.
+
+### Constant-buffer size experiment (rejected; not shipped)
+
+A separate diagnostic DLL toggled current coarse 8/16/32/64/128/full
+constant-buffer size classes and finer 4–240 register classes, preserving
+shader values and invalidation. Identical standalone native GT1
+1280x800 runs gave 64.972 vs 63.719 FPS. A native flip callback histogram
+after the first full-size programmable VS+PS draw gave p50 12.5 vs 13.0ms,
+p95 26.5 vs 28.0ms and p99 32.5 vs 34.0ms (callback spacing, not GPU
+completion). QEMU CPU was 116.63% vs 117.57%, render-worker CPU 26.49% vs
+26.02% (100% one CPU core). Exact PS/VS float bytes declined from
+3,542,237,696 to 3,270,580,864 (7.7%; normalized per draw 5.4%), but the
+candidate did not improve CPU or frame pacing. No error/fallback appeared;
+nevertheless the candidate was not merged. A single pair is not proof
+of a small performance change. The release retains the old sizing and
+only the independently validated HUD correctness change.

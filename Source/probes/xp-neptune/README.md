@@ -1,8 +1,12 @@
-# XP x86 Neptune 传输与局部 D3D9 实验
+# XP x86 Neptune 传输与图形探针
 
 [当前 XP 图形兼容性、dxdiag 与 3DMark 测试范围](COMPATIBILITY.md)
 
-仅用于有快照的隔离测试副本。Neptune 驱动包安装自研 XPDM 显示 DLL `vagdisp.dll`，默认使用 XP 自带的 `framebuf.dll`。D3D9、D3D8、DirectDraw/D3D7 和 OpenGL 仍从应用目录加载，共用 `xpnpt.sys` 的 Neptune 传输。
+当前 XP SP3 x86 Guest Tools 使用原生 XPDM 显示驱动和系统 OpenGL ICD，无需向游戏目录复制 DLL。构建与安装请参阅 [XP-BUILD.md](../../tools/WinGuestTools/XP-BUILD.md)。
+
+## 早期应用局部 DLL 实验记录
+
+以下步骤仅用于有快照的隔离测试副本。早期Neptune 驱动包安装自研 XPDM 显示 DLL `vagdisp.dll`，默认使用 XP 自带的 `framebuf.dll`。D3D9、D3D8、DirectDraw/D3D7 和 OpenGL 仍从应用目录加载，共用 `xpnpt.sys` 的 Neptune 传输。
 
 - **v0.3**：`xpnpt.sys` 常驻 WDM VirtIO-GPU/Neptune 传输驱动（`\\.\XpNeptune0`，IOCTL ABI v1）+ `xptri.exe`（直连 Neptune v2 D3D11 离屏渲染与 `StretchDIBits` 窗口显示）。
 - **v0.4（P4）**：抽取无 WDDM 依赖的 Triton D3D9 核心（`triton9/`），封装可复用 Neptune v2 D3D11 客户端（`xpnpt_d3d11.{h,c}`），实现应用目录内局部 `d3d9.dll`（`Direct3DCreate9` → `IDirect3D9` → `IDirect3DDevice9` → `Clear` / `DrawPrimitive` / `DrawPrimitiveUP` / `DrawIndexedPrimitive` / `Present`），并通过标准 `<d3d9.h>` 程序 `d3d9test.exe` 在 XP SP3 x86 真机虚拟环境实测通过。

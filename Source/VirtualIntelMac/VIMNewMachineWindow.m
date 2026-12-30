@@ -308,16 +308,15 @@ static NSTextField *AlertParagraph(NSView *view,NSString *copy) {
     [fill setFill];
     NSRectFillUsingOperation(self.bounds,NSCompositingOperationSourceOver);
     if(self.eraTag.length) {
-        NSColor *tagColor=(!self.mutedEra&&[self.eraTag isEqual:@"3D"])?NSColor.controlAccentColor:NSColor.secondaryLabelColor;
         NSDictionary *tagAttrs=@{
             NSFontAttributeName:[NSFont systemFontOfSize:9.0 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName:tagColor,
+            NSForegroundColorAttributeName:NSColor.secondaryLabelColor,
         };
         NSSize ts=[self.eraTag sizeWithAttributes:tagAttrs];
         CGFloat pw=ceil(ts.width)+8.0,ph=14.0;
         NSRect pr=NSMakeRect(NSWidth(self.bounds)-pw-6.0,6.0,pw,ph);
         NSBezierPath *pill=[NSBezierPath bezierPathWithRoundedRect:pr xRadius:ph/2 yRadius:ph/2];
-        [[tagColor colorWithAlphaComponent:0.16] setFill];
+        [[NSColor.secondaryLabelColor colorWithAlphaComponent:0.13] setFill];
         [pill fill];
         [self.eraTag drawInRect:NSMakeRect(NSMinX(pr)+4.0,NSMinY(pr)+(ph-ceil(ts.height))/2,ceil(ts.width),ceil(ts.height)) withAttributes:tagAttrs];
     }
@@ -2063,12 +2062,12 @@ static NSString *const VIMDevelopmentTestPassword=@"123456";
         AddAssistantView(page,supportedHeading);
 
         NSArray<NSDictionary<NSString *, id> *> *eraItems=@[
+            @{@"guest":@"winxp", @"title":@"Windows XP",      @"muted":@NO, @"tip":VIMLocalized(@"creation.hero.xp-note", @"Windows XP SP3 x86 (XPDM 3D)")},
             @{@"guest":@"vista", @"title":@"Windows Vista",   @"muted":@NO},
             @{@"guest":@"win7",  @"title":@"Windows 7",       @"muted":@NO},
             @{@"guest":@"win81", @"title":@"Windows 8 / 8.1", @"muted":@NO},
             @{@"guest":@"win10", @"title":@"Windows 10",      @"muted":@NO},
             @{@"guest":@"win11", @"title":@"Windows 11",      @"muted":@NO},
-            @{@"guest":@"winxp", @"title":@"Windows XP",      @"muted":@NO, @"tag":@"3D", @"tip":VIMLocalized(@"creation.hero.xp-note", @"Windows XP SP3 x86 (XPDM 3D)")},
         ];
         NSMutableArray<NSView *> *eraViews=[NSMutableArray arrayWithCapacity:eraItems.count];
         for(NSDictionary<NSString *, id> *item in eraItems) {
